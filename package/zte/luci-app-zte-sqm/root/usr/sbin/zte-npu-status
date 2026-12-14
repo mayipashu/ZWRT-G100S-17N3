@@ -12,17 +12,24 @@ CPU_POL="/sys/devices/system/cpu/cpufreq/policy0"
 TCP_CFG="/etc/sysctl.d/95-g100s-opt.conf"
 
 json_escape() {
-	printf '%s' "${1:-}" | awk '
-		BEGIN { ORS = "" }
-		{
-			gsub(/\\/, "\\\\")
-			gsub(/"/, "\\\"")
-			gsub(/\r/, "")
-			gsub(/\t/, "\\t")
-			if (NR > 1) printf "\\n"
-			printf "%s", $0
-		}
-	'
+	case "${1:-}" in
+		*[!a-zA-Z0-9_.:/+,\ -]*)
+			printf '%s' "${1:-}" | awk '
+				BEGIN { ORS = "" }
+				{
+					gsub(/\\/, "\\\\")
+					gsub(/"/, "\\\"")
+					gsub(/\r/, "")
+					gsub(/\t/, "\\t")
+					if (NR > 1) printf "\\n"
+					printf "%s", $0
+				}
+			'
+			;;
+		*)
+			printf '%s' "${1:-}"
+			;;
+	esac
 }
 
 read_kv() {
@@ -37,20 +44,43 @@ read_kv() {
 	}' "$1" 2>/dev/null || true
 }
 
-read_hwmon_temp() {
-	local target="$1" h name raw
+format_mdeg() {
+	local r="${1:-}" sign="" a
+	case "$r" in
+		''|*[!0-9-]*) printf 'null'; return 0 ;;
+		-*) sign="-"; a="${r#-}" ;;
+		*) a="$r" ;;
+	esac
+	case "$a" in ''|*[!0-9]*) printf 'null'; return 0 ;; esac
+	a=$(( (a + 50) / 100 ))
+	printf '%s%d.%d' "$sign" "$((a / 10))" "$((a % 10))"
+}
+
+# Single-pass hwmon reader using shell builtins (zero cat/awk forks).
+read_hwmon_temps() {
+	local h name raw=""
+	t_cpu="null"; t_w24="null"; t_w5="null"
 	for h in /sys/class/hwmon/hwmon*; do
-		[ -r "$h/name" ] || continue
-		name="$(cat "$h/name" 2>/dev/null || true)"
-		if [ "$name" = "$target" ] && [ -r "$h/temp1_input" ]; then
-			raw="$(cat "$h/temp1_input" 2>/dev/null || true)"
-			if [ -n "$raw" ]; then
-				awk -v r="$raw" 'BEGIN { printf "%.1f", r / 1000.0 }'
-				return 0
-			fi
-		fi
+		[ -r "$h/name" ] && [ -r "$h/temp1_input" ] || continue
+		name=""
+		IFS= read -r name < "$h/name" 2>/dev/null || [ -n "$name" ] || continue
+		case "$name" in
+			zx279133_pvt|mt7996_phy0.0|mt7996_phy0.1)
+				raw=""
+				IFS= read -r raw < "$h/temp1_input" 2>/dev/null || [ -n "$raw" ] || continue
+				case "$name" in
+					zx279133_pvt)  [ "$t_cpu" = "null" ] && t_cpu="$(format_mdeg "$raw")" ;;
+					mt7996_phy0.0) [ "$t_w24" = "null" ] && t_w24="$(format_mdeg "$raw")" ;;
+					mt7996_phy0.1) [ "$t_w5" = "null" ]  && t_w5="$(format_mdeg "$raw")" ;;
+				esac
+				;;
+		esac
 	done
-	printf 'null'
+	if [ "$t_cpu" = "null" ] && [ -r /sys/class/thermal/thermal_zone0/temp ]; then
+		raw=""
+		IFS= read -r raw < /sys/class/thermal/thermal_zone0/temp 2>/dev/null || :
+		[ -n "$raw" ] && t_cpu="$(format_mdeg "$raw")"
+	fi
 }
 
 fullcone_nft_active() {
@@ -397,34 +427,85 @@ cmd_status() {
 		fi
 	fi
 
-	local of_ready of_api of_ikey of_stat of_age of_ddr_b of_ddr_mb
-	of_ready="$(read_kv "$ETH_SYS/offload_info" ready)"
-	of_api="$(read_kv "$ETH_SYS/offload_info" api)"
-	of_ikey="$(read_kv "$ETH_SYS/offload_info" ikey_depth)"
-	of_stat="$(read_kv "$ETH_SYS/offload_info" stat_depth)"
-	of_age="$(read_kv "$ETH_SYS/offload_info" age_depth)"
-	of_ddr_b="$(read_kv "$ETH_SYS/offload_info" ddr_bytes)"
-	of_ddr_mb="$(awk -v b="${of_ddr_b:-0}" 'BEGIN { printf "%d", int(b / 1048576) }')"
+	local of_ready="" of_api="0" of_ikey="0" of_stat="0" of_age="0" of_ddr_mb="0"
+	local qos_en="0" seddr_mb="0" plcr_b="0" esp_act="0" esp_v6="0"
+	if [ -r "$ETH_SYS/offload_info" ] || [ -r "$ETH_SYS/npu_qos" ] || [ -r "$ETH_SYS/npu_esp_rss" ]; then
+		local eth_vals _l
+		eth_vals="$(
+			{
+				if [ -r "$ETH_SYS/offload_info" ]; then
+					printf '__F__ off\n'
+					while IFS= read -r _l || [ -n "$_l" ]; do printf '%s\n' "$_l"; done < "$ETH_SYS/offload_info"
+				fi
+				if [ -r "$ETH_SYS/npu_qos" ]; then
+					printf '__F__ qos\n'
+					while IFS= read -r _l || [ -n "$_l" ]; do printf '%s\n' "$_l"; done < "$ETH_SYS/npu_qos"
+				fi
+				if [ -r "$ETH_SYS/npu_esp_rss" ]; then
+					printf '__F__ esp\n'
+					while IFS= read -r _l || [ -n "$_l" ]; do printf '%s\n' "$_l"; done < "$ETH_SYS/npu_esp_rss"
+				fi
+			} 2>/dev/null | awk '
+				$1 == "__F__" { sec = $2; next }
+				{
+					for (i = 1; i <= NF; i++) {
+						p = index($i, "=")
+						if (p > 1) {
+							k = substr($i, 1, p - 1)
+							v = substr($i, p + 1)
+							if (!(sec SUBSEP k in m)) m[sec SUBSEP k] = v
+						}
+					}
+				}
+				END {
+					r = (m["off" SUBSEP "ready"] == "" ? "-" : m["off" SUBSEP "ready"])
+					printf "%s %d %d %d %d %d %d %d %d %d %d\n", \
+						r, m["off" SUBSEP "api"]+0, m["off" SUBSEP "ikey_depth"]+0, \
+						m["off" SUBSEP "stat_depth"]+0, m["off" SUBSEP "age_depth"]+0, \
+						int((m["off" SUBSEP "ddr_bytes"]+0) / 1048576), \
+						m["qos" SUBSEP "enabled"]+0, m["qos" SUBSEP "seddr_mb"]+0, \
+						m["qos" SUBSEP "plcr_buckets"]+0, \
+						m["esp" SUBSEP "active"]+0, m["esp" SUBSEP "ipv6"]+0
+				}'
+		)"
+		if [ -n "$eth_vals" ]; then
+			read -r of_ready of_api of_ikey of_stat of_age of_ddr_mb qos_en seddr_mb plcr_b esp_act esp_v6 <<EOF
+$eth_vals
+EOF
+			[ "$of_ready" = "-" ] && of_ready=""
+		fi
+	fi
 
-	local qos_en seddr_mb plcr_b
-	qos_en="$(read_kv "$ETH_SYS/npu_qos" enabled)"
-	seddr_mb="$(read_kv "$ETH_SYS/npu_qos" seddr_mb)"
-	plcr_b="$(read_kv "$ETH_SYS/npu_qos" plcr_buckets)"
+	local wan_ports="" _wp=""
+	if [ -r "$ETH_SYS/wan_ports" ]; then
+		while IFS= read -r _l || [ -n "$_l" ]; do
+			_wp="$_wp $_l"
+		done < "$ETH_SYS/wan_ports" 2>/dev/null || :
+		set -f
+		# shellcheck disable=SC2086
+		set -- $_wp
+		wan_ports="$*"
+		set +f
+	fi
 
-	local esp_act esp_v6
-	esp_act="$(read_kv "$ETH_SYS/npu_esp_rss" active)"
-	esp_v6="$(read_kv "$ETH_SYS/npu_esp_rss" ipv6)"
-
-	local wan_ports=""
-	[ -r "$ETH_SYS/wan_ports" ] && wan_ports="$(tr -s ' \n' ' ' < "$ETH_SYS/wan_ports" | sed 's/^ //;s/ $//')"
-
-	local zcam_used="0" fl_pend="0" fl_err="0"
-	if [ -r "$FLOW_DBG" ]; then
-		local fl_line
-		fl_line="$(head -n 1 "$FLOW_DBG" 2>/dev/null || true)"
-		fl_pend="$(printf '%s\n' "$fl_line" | awk '{for(i=1;i<NF;i++) if($i=="pending") print $(i+1)}')"
-		fl_err="$(printf '%s\n' "$fl_line" | awk '{for(i=1;i<NF;i++) if($i=="error") print $(i+1)}')"
-		zcam_used="$(printf '%s\n' "$fl_line" | awk '{for(i=1;i<NF;i++) if($i=="zcam_used") print $(i+1)}')"
+	local zcam_used="0" fl_pend="0" fl_err="0" hw_flows="0" fl_vals
+	if [ -r "$FLOW_DBG" ] && fl_vals="$(awk '
+		$1 == "host_sync" {
+			for (i = 2; i < NF; i++) {
+				if ($i == "pending") p = $(i + 1) + 0
+				else if ($i == "error") e = $(i + 1) + 0
+				else if ($i == "zcam_used") z = $(i + 1) + 0
+			}
+			next
+		}
+		($2 == "up" || $2 == "down" || $2 == "lan") && ($3 == "full" || $3 == "multi") {
+			f++
+		}
+		END { printf "%d %d %d %d\n", z + 0, p + 0, e + 0, f + 0 }
+	' "$FLOW_DBG" 2>/dev/null)"; then
+		read -r zcam_used fl_pend fl_err hw_flows <<EOF
+$fl_vals
+EOF
 	fi
 
 	local l2_armed="0"
@@ -452,39 +533,63 @@ EOF
 	fi
 	tcp_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
 
-	local cpu_cur cpu_min cpu_max cpu_gov cpu_govs cpu_freqs
-	cpu_cur="$(cat "$CPU_POL/scaling_cur_freq" 2>/dev/null || echo 0)"
-	cpu_min="$(cat "$CPU_POL/scaling_min_freq" 2>/dev/null || echo 0)"
-	cpu_max="$(cat "$CPU_POL/scaling_max_freq" 2>/dev/null || echo 0)"
-	cpu_gov="$(cat "$CPU_POL/scaling_governor" 2>/dev/null || true)"
-	cpu_govs="$(tr -s ' \n' ' ' < "$CPU_POL/scaling_available_governors" 2>/dev/null | sed 's/^ //;s/ $//' || true)"
-	cpu_freqs="$(tr -s ' \n' ' ' < "$CPU_POL/scaling_available_frequencies" 2>/dev/null | sed 's/^ //;s/ $//' || true)"
-
-	local t_cpu t_w24 t_w5
-	t_cpu="$(read_hwmon_temp zx279133_pvt)"
-	if [ "$t_cpu" = "null" ] && [ -r /sys/class/thermal/thermal_zone0/temp ]; then
-		t_cpu="$(awk '{ printf "%.1f", $1 / 1000.0 }' /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo null)"
+	local cpu_cur="0" cpu_min="0" cpu_max="0" cpu_gov="" cpu_govs="" cpu_freqs="" _v=""
+	[ -r "$CPU_POL/scaling_cur_freq" ] && { IFS= read -r _v < "$CPU_POL/scaling_cur_freq" 2>/dev/null || :; [ -n "$_v" ] && cpu_cur="$_v"; }
+	_v=""; [ -r "$CPU_POL/scaling_min_freq" ] && { IFS= read -r _v < "$CPU_POL/scaling_min_freq" 2>/dev/null || :; [ -n "$_v" ] && cpu_min="$_v"; }
+	_v=""; [ -r "$CPU_POL/scaling_max_freq" ] && { IFS= read -r _v < "$CPU_POL/scaling_max_freq" 2>/dev/null || :; [ -n "$_v" ] && cpu_max="$_v"; }
+	_v=""; [ -r "$CPU_POL/scaling_governor" ] && { IFS= read -r _v < "$CPU_POL/scaling_governor" 2>/dev/null || :; cpu_gov="$_v"; }
+	if [ -r "$CPU_POL/scaling_available_governors" ]; then
+		_v=""; IFS= read -r _v < "$CPU_POL/scaling_available_governors" 2>/dev/null || :
+		set -f
+		# shellcheck disable=SC2086
+		set -- $_v
+		cpu_govs="$*"
+		set +f
 	fi
-	t_w24="$(read_hwmon_temp mt7996_phy0.0)"
-	t_w5="$(read_hwmon_temp mt7996_phy0.1)"
-
-	local mem_tot="0" mem_used="0" mem_avail="0" zram_tot="0" zram_used="0"
-	eval "$(awk '
-		/^MemTotal:/ { tot=$2 }
-		/^MemAvailable:/ { avail=$2 }
-		END {
-			used = tot - avail
-			if (used < 0) used = 0
-			printf "mem_tot=%d; mem_used=%d; mem_avail=%d\n", tot, used, avail
-		}
-	' /proc/meminfo 2>/dev/null || true)"
-	if [ -r /proc/swaps ]; then
-		eval "$(awk 'NR>1 && $1 ~ /zram/ { t+=$3; u+=$4 } END { printf "zram_tot=%d; zram_used=%d\n", t+0, u+0 }' /proc/swaps 2>/dev/null || true)"
+	if [ -r "$CPU_POL/scaling_available_frequencies" ]; then
+		_v=""; IFS= read -r _v < "$CPU_POL/scaling_available_frequencies" 2>/dev/null || :
+		set -f
+		# shellcheck disable=SC2086
+		set -- $_v
+		cpu_freqs="$*"
+		set +f
 	fi
 
-	local load1 uptime_s
-	load1="$(awk '{print $1}' /proc/loadavg 2>/dev/null || echo 0.00)"
-	uptime_s="$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null || echo 0)"
+	local t_cpu="null" t_w24="null" t_w5="null"
+	read_hwmon_temps
+
+	local mem_tot="0" mem_used="0" mem_avail="0" zram_tot="0" zram_used="0" mem_vals=""
+	set --
+	[ -r /proc/meminfo ] && set -- "$@" /proc/meminfo
+	[ -r /proc/swaps ] && set -- "$@" /proc/swaps
+	if [ "$#" -gt 0 ]; then
+		mem_vals="$(awk '
+			/^MemTotal:/ { tot = $2 + 0; next }
+			/^MemAvailable:/ { avail = $2 + 0; next }
+			$1 ~ /zram/ && $3 ~ /^[0-9]+$/ { zt += $3 + 0; zu += $4 + 0 }
+			END {
+				used = tot - avail
+				if (used < 0) used = 0
+				printf "%d %d %d %d %d\n", tot + 0, used + 0, avail + 0, zt + 0, zu + 0
+			}
+		' "$@" 2>/dev/null || true)"
+		if [ -n "$mem_vals" ]; then
+			read -r mem_tot mem_used mem_avail zram_tot zram_used <<EOF
+$mem_vals
+EOF
+		fi
+	fi
+
+	local load1="0.00" uptime_s="0" _u=""
+	if [ -r /proc/loadavg ]; then
+		_v=""; read -r _v _ < /proc/loadavg 2>/dev/null || :
+		[ -n "$_v" ] && load1="$_v"
+	fi
+	if [ -r /proc/uptime ]; then
+		read -r _u _ < /proc/uptime 2>/dev/null || :
+		uptime_s="${_u%%.*}"
+		case "$uptime_s" in ''|*[!0-9]*) uptime_s="0" ;; esac
+	fi
 
 	printf '{'
 	printf '"wifi":'
@@ -509,6 +614,7 @@ EOF
 	printf '"age_depth":%d,' "${of_age:-0}"
 	printf '"ddr_mb":%d,' "${of_ddr_mb:-0}"
 	printf '"zcam_used":%d,' "${zcam_used:-0}"
+	printf '"hw_flows":%d,' "${hw_flows:-0}"
 	printf '"pending":%d,' "${fl_pend:-0}"
 	printf '"error":%d,' "${fl_err:-0}"
 	printf '"flowtable_hw":%s,' "$hw_rule"
@@ -562,12 +668,13 @@ EOF
 			lan4) role="千兆网口 LAN4";   cap="1G" ;;
 			lan5) role="千兆网口 LAN5";   cap="1G" ;;
 		esac
-		car="$(cat "/sys/class/net/$dev/carrier" 2>/dev/null || echo 0)"
-		spd="$(cat "/sys/class/net/$dev/speed" 2>/dev/null || echo -1)"
-		dup="$(cat "/sys/class/net/$dev/duplex" 2>/dev/null || echo unknown)"
-		oper="$(cat "/sys/class/net/$dev/operstate" 2>/dev/null || echo down)"
-		rx="$(cat "/sys/class/net/$dev/statistics/rx_bytes" 2>/dev/null || echo 0)"
-		tx="$(cat "/sys/class/net/$dev/statistics/tx_bytes" 2>/dev/null || echo 0)"
+		car="0"; spd="-1"; dup="unknown"; oper="down"; rx="0"; tx="0"
+		_v=""; [ -r "/sys/class/net/$dev/carrier" ] && read -r _v < "/sys/class/net/$dev/carrier" 2>/dev/null && [ -n "$_v" ] && car="$_v" || true
+		_v=""; [ -r "/sys/class/net/$dev/speed" ] && read -r _v < "/sys/class/net/$dev/speed" 2>/dev/null && [ -n "$_v" ] && spd="$_v" || true
+		_v=""; [ -r "/sys/class/net/$dev/duplex" ] && read -r _v < "/sys/class/net/$dev/duplex" 2>/dev/null && [ -n "$_v" ] && dup="$_v" || true
+		_v=""; [ -r "/sys/class/net/$dev/operstate" ] && read -r _v < "/sys/class/net/$dev/operstate" 2>/dev/null && [ -n "$_v" ] && oper="$_v" || true
+		_v=""; [ -r "/sys/class/net/$dev/statistics/rx_bytes" ] && read -r _v < "/sys/class/net/$dev/statistics/rx_bytes" 2>/dev/null && [ -n "$_v" ] && rx="$_v" || true
+		_v=""; [ -r "/sys/class/net/$dev/statistics/tx_bytes" ] && read -r _v < "/sys/class/net/$dev/statistics/tx_bytes" 2>/dev/null && [ -n "$_v" ] && tx="$_v" || true
 		if [ "$dev" = lan1 ] && [ -n "$lan1_phy" ]; then
 			car="$lan1_phy"
 			spd="$lan1_speed"

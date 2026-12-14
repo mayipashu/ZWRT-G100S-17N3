@@ -9,9 +9,9 @@ FEATURES:=dt gpio ramdisk cpiogz squashfs usb nand pci pcie
 KERNEL_PATCHVER:=7.3
 # mt7996e imports the paired per-link WOE API and PS handoff epoch helpers
 # from npu.ko; zx279201.ko enforces the FPP GPON 0x030400 laser-safety
-# interlock; v1.4.3 adds IDM RX page_pool quarantine (767), Issue #183 NPU/SQM
-# safety fixes + ZTE_NPU_FLOW_F_STAT_SHARED (768), and USB xHCI/r8152 hardening.
-LINUX_RELEASE:=9
+# interlock; v1.4.4 adds BCM-NAT fullcone IPv4 UDP flowtable offload
+# coexistence (984) on top of v1.4.3 (767/768/USB hardening).
+LINUX_RELEASE:=10
 
 DEVICE_TYPE:=basic
 

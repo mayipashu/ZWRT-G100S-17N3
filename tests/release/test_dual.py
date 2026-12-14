@@ -198,11 +198,16 @@ class ReleaseTests(unittest.TestCase):
         for name in VERIFY["CORE_LINKS"]:
             listing += f"\nlrwxrwxrwx 0/0 8 2026-01-01 00:00 squashfs-root/{name} -> zte-core"
         files = {name: b"#!/bin/sh\n" for name in helpers}
-        files[VERIFY["CORE"]] = b"\x7fELF alarm_loss --if-active /var/run/sqm-npu-time-synced oam_churning_cnt"
+        files[VERIFY["CORE"]] = b"\x7fELF alarm_loss --if-active /var/run/sqm-npu-time-synced oam_churning_cnt cpupin"
         files["usr/sbin/zte-wifi7"] += b"zte-wifi7-v2 original_aps_ready"
         files["etc/init.d/cpufreq"] += b"scaling_max_freq scaling_min_freq 1200000"
+        files["etc/init.d/g100s-lowlat"] += b"cpupin aql_txq_limit zx279133-pon"
         files["etc/hotplug.d/ntp/30-sqm-npu-time-synced"] = b"date +%s > /var/run/sqm-npu-time-synced\n"
         files["etc/config/sqm-npu"] = b"option autorate_reflectors '223.5.5.5 119.29.29.29 114.114.114.114'\n"
+        files["etc/hotplug.d/net/99-zte-wifi-fw4"] = b"case \"$INTERFACE\" in phy*-ap*|zte-mld[0-9]*) ;; esac\nzx279133-pon g100s-lowlat\n"
+        files["etc/uci-defaults/95-g100s-17n3-defaults"] = b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.4.4/packages.adb\n/etc/init.d/g100s-lowlat enable\n"
+        files["usr/sbin/zte-npu-status"] += b"host_sync zcam_used\n"
+        files["www/luci-static/resources/view/network/zte-sqm.js"] = b"range(1,500) range(1,1000)"
         files["etc/modules.d/mt7996e"] = b"mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1\n"
         files["etc/uci-defaults/96-g100s-wifi-mesh"] = b"factory_eht160"
         files["etc/uci-defaults/97-g100-zx201-conduit"] = b"network.zx201_conduit"
@@ -298,20 +303,22 @@ class ReleaseTests(unittest.TestCase):
 
     def test_lan1_manifest(self):
         _, packages = self.companion_fixture()
-        packages["kernel"] = "7.3.8~" + "a" * 32 + "-r9"
-        packages["kmod-zte-zx279201"] = "7.3.8-r9"
+        packages["kernel"] = "7.3.8~" + "a" * 32 + "-r10"
+        packages["kmod-zte-zx279201"] = "7.3.8-r10"
         for name, ver in (
             ("kmod-mt7996e", "7.3.8.2026.03.19~39c960c3-r16"),
-            ("kmod-zte-npu", "7.3.8-r9"),
-            ("kmod-zte-npu-pon", "7.3.8-r9"),
+            ("kmod-zte-npu", "7.3.8-r10"),
+            ("kmod-zte-npu-pon", "7.3.8-r10"),
+            ("kmod-nf-flow", "7.3.8-r10"),
+            ("kmod-nft-offload", "7.3.8-r10"),
             ("kmod-mac80211", "7.3.8.6.18.55-r10"),
             ("wpad-openssl", "2025.08.26-r9"),
             ("usteer", "2025.10.04-r4"),
-            ("zte-core", "1.3-r14"),
+            ("zte-core", "1.3-r16"),
             ("zte-miniolt", "1.0.0-r3"),
-            ("kmod-npu-tun", "7.3.8-r9"),
+            ("kmod-npu-tun", "7.3.8-r10"),
             ("luci-app-zte-pon", "4.0.0-r6"),
-            ("luci-app-zte-sqm", "2.1.0-r9"),
+            ("luci-app-zte-sqm", "2.1.0-r10"),
             ("luci-app-zte-roam", "1.0.0-r3"),
             ("luci-app-zte-iptv", "2.0.0-r11"),
             ("zte-iptv-omcproxy", "1.0.0-r3"),

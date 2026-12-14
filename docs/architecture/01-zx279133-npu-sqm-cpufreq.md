@@ -126,6 +126,8 @@ flowchart TD
 | **`768-net-zx279133-issue183-safety-fixes.patch`** | 综合修复 5 类内核安全与统计缺陷（上游 `#183` 精选适配）：<br>1. HTTP Host 命中误计入 `dpi_sni`；<br>2. PPU 微码头部 `first` 未对齐即校边界可能越界读最多 24 B；<br>3. PC 2334 SQM 钩子撤防失败后错误清零 `ppu_sqm_ext_active`，且 `hardware_unprepare`/`mcode_restore` 未先撤防；<br>4. `zte_nppt_qos_op`（`QUEUE_SPLIT`）与 `zte_nppt_tun_op`（`SET_CMD`）释放 `np->access` 后解引用 `eth`；<br>5. 共享 `stat_group` 流统计在连接表重复累加。 | 1. `nf_flow_table_sqm.c` 区分 `dpi_web` 与 `dpi_sni`；<br>2. `zx279133-np.c` 先 `ALIGN(first, 4)` 再校验 `first * 8 + 16 <= fw->size`；<br>3. `zx279133_ppu_sqm_hooks_set()` 失败保活并在卸载/恢复前撤防；<br>4. 全程持 `np->access`，严格遵守 `rtnl_lock -> np->access -> datapath_lock` 锁序；<br>5. UAPI 新增 ABI 兼容标志 `ZTE_NPU_FLOW_F_STAT_SHARED`（`BIT(5)`），`sqm_ctl.c` 输出 `"stat_scope": "group"\|"flow"`。 |
 | **`230-usb-xhci-zx279133.patch` + `231-net-usb-r8152-...patch` + `zx279132.dtsi`** | 在 EL1 安全启动锁定 `CCI-400 S2`（`0x01903000` RAZ/WI）的 `ZX279133s` 上，xHCI 若使用 `dma-coherent` + `0x20022002` 会导致 USB3 SuperSpeed Bulk-IN 挂死（`HC died`）。 | 1. USB2/USB3 DT 统一采用软件非一致 DMA（`0x00020002`，绝不动 `pcie0`/`pcie1` 的 `dma-coherent;`）；<br>2. 若外部 DTB 声明 `dma-coherent` 但 CCI S2 不可验证，强制回退 non-coherent 并在切换 AXI 前 quiesce xHCI 控制器；<br>3. `xhci_plat_zx279133/132` 启用 `XHCI_SG_TRB_CACHE_SIZE_QUIRK` 与 `resume_quirk`；<br>4. `r8152` 按 `lpm_capable` 门控 `EN_XG_LIP\|EN_G_LIP`，并在瞬态总线错误时对幂等 `USB_DIR_IN` 控制读重试一次。 |
 | **`base-files` + `wifi-scripts` 掉电加固** | UBIFS 异常断电可能回放 rename 却丢失未刷盘页，导致 `/etc/board.json` 变成 0 字节或截断；此外 preinit `10_indicate_preinit` 泄露未清理的 `jshn` 环境变量，使首启 `board_detect` 写出 6 字节 `{}`。 | 引入 `/var/lock/board_json.lock` 并发锁、`@.model` + `@.network` 结构校验、`fsync` 临时文件与父目录、`10_indicate_preinit` 退出前 `json_cleanup()`、`board_detect` 清理继承的 `J_*/JSON_*` 环境变量，以及 `wifi-detect.uc`/`utils.uc`/`mac80211.uc`/`iwinfo.uc` 自愈逻辑（同时保留 iStoreOS `/lib/board/init.sh` 与 G100S 无线默认策略）。 |
+| **`984-netfilter-flowtable-allow-bcm-fullcone-offload.patch`** | 开启 Broadcom 风格 Fullcone NAT（`fullcone=2`，`982` 补丁）后，所有 IPv4 UDP 伪装流都会挂载一次性 `"BCM-NAT"` helper 扩展（`NF_CT_EXT_HELPER`），被 `nft_flow_offload_eval()` 无条件拦截，导致游戏/QUIC/音视频等 100% IPv4 UDP 流量无法进入硬件与软件流表卸载。 | 1. 在 `nft_flow_offload.c` 新增 `nft_flow_offload_helper_allowed()`，仅对已确认且存在有效永久通配 expectation（本流或同 LAN 套接字兄弟流）的 IPv4 UDP `"BCM-NAT"` 流放行流表卸载，所有真实 ALG（FTP/SIP/PPTP/H323/TFTP 等）保持严格禁止；<br>2. 在 `nf_flow_table_core.c` GC 周期中为在途卸载的 `"BCM-NAT"` 流无锁续期未过期的永久 expectation（防长会话 240s 后失效），零结构体 ABI 变更。 |
+| **`99-zte-wifi-fw4` MLO 热插拔与 `sqm-npu-autorate` 10G 封顶** | 1. `99-zte-wifi-fw4` 仅匹配 `phy*-ap*/phy*-sta*/wlan*`，漏匹配 Wi-Fi 7 MLO 接口 `zte-mld0`，导致纯 MLO 重载或冷启时跳过 `fw4 reload` 与 PCIe/WOE IRQ 绑核；<br>2. `sqm-npu-autorate` 上浮 `base * max_pct / 100` 时未封顶至内核硬上限 `10000000 kbit/s`，满 10G 配置配合 `max_pct > 100` 会触发 `-EINVAL`。 | 1. `99-zte-wifi-fw4` 新增匹配 `zte-mld[0-9]*`；<br>2. `sqm-npu-autorate.c` 增加 `NPU_QOS_MAX_RATE_KBPS`（`10000000U`）边界钳位（`base`/`max`/ioctl 写路径同步封顶）。 |
 | **`package/zte/zx-sec-ctl/` (`r3`)** | 硬件 BTTL SEC 压测未校验 `max_batch`/`max_op_len`/`slot_size`/`arena_size`。 | 增加完整参数与槽位边界校验，避免越界访问 WC 共享内存区。 |
 
 ---
@@ -181,6 +183,15 @@ flowchart LR
 - **防倒挂内核 sysfs 写入顺序（`tools/g100s-17n3/cpufreq.init` 与 `package/zte/luci-app-zte-sqm/root/usr/sbin/zte-npu-status`）**：
   - 校验 `500000 <= eff_min <= eff_max <= 1200000`；
   - 当目标 `maxfreq` 高于当前 `scaling_max_freq` 时，先写 `scaling_max_freq` 再写 `scaling_min_freq`；反之先降 `scaling_min_freq` 再写 `scaling_max_freq`，避免内核返回 `-EINVAL`。
+
+### 4.3 游戏低时延双核隔离、PON/WOE IRQ 与 MT7993 AQL 调优（`v1.4.4`）
+- **CPU0 控制面 / CPU1 Wi-Fi 数据面硬隔离（`zte-core cpupin` + `/etc/init.d/g100s-lowlat`）**：
+  - `package/zte/zte-core/src/cpupin.c`（`zte-core 1.3-r16`）单次扫描 `/proc/<pid>`，同时匹配 `/proc/<pid>/comm`（兼容 Linux 15 字节截断，如 `sqm-npu-autorat`）与 `/proc/<pid>/cmdline` `argv[0]` 基名，并对 `/proc/<pid>/task/<tid>` **全部线程**施加 `sched_setaffinity()` + `setpriority()`（覆盖多线程 Go `quickstart` 等）；
+  - `/etc/init.d/g100s-lowlat`（`START=99`，由 `95-g100s-17n3-defaults` 首启与升级自动启用）将控制面守护进程（`uhttpd`、`rpcd`、`quickstart`、`dnsmasq`、`usteerd`、`sqm-npu-autorate`、`zte-pond`）绑定至 **CPU0、`nice +5`**，并将 `zx279133-pon` 与 `zx-woe-tx`（双核）IRQ 固定至 CPU0，保持 `mt7996e` 与 `zx-woe-rx` 独占 **CPU1**；
+  - `99-zte-wifi-fw4` 热插拔脚本同步固定 `zx279133-pon` IRQ，并在无线接口重建后自动执行 `g100s-lowlat reload`（仅在服务处于启用态时）；`stop` 动作可零重启完整回退（恢复默认 AQL 与 `--cpu all --nice 0`）。
+- **MT7993 低时延 AQL 队列边界（`phy0` 2.4G/5G 共享）**：
+  - 收紧 `aql_txq_limit` 为 `VO 2000/5000`、`VI 2000/6000`、`BE 2000/5000`、`BK 1500/3000`（原厂默认全 AC `5000/12000`）与 `aql_threshold=12000`（原 `24000`），保留 `>=5000 us` 上限以兼容 EHT160 256-MPDU 聚合与 WOE PS 唤醒排空（`385`/`231`），同时将重负载空口排队抖动压半；
+  - **经核验保留默认不盲改项**：① **Wi-Fi 下行 WMM QoS** 已由 NPU PPU 微码 `D-17b`（`428` `wifi_wmm_qos=true`）在硬件全卸载路径零 CPU 完成 `Q0/Q1->AC_VO, Q2->AC_VI, Q3/Q4->AC_BE, Q5..7->AC_BK` 映射，不叠会被硬卸载绕过且误提 QUIC ACK 的 nftables 规则；② **5G `basic_rate`** 保持 `6/12/24M` OFDM 默认，避免在弱信号（`-78 dBm`）下损失管理帧/信标解调裕量；③ **`flowtable ft` `counter;`** 经 `linux-7.3.8` 内核源码审计在硬卸载包路径零开销（仅每 ~15s GC 统计同步执行 2 次 `atomic64_add`），且为 `sqm-npu-ctl connections` 与 LuCI 活动连接页提供 SW 卸载字节统计，保持启用不移除。
 
 ---
 

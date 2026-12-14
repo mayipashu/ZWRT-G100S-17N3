@@ -51,11 +51,11 @@ flowchart TD
 
 | 菜单路径 | 页面名称 | 所属软件包（v1.4.3） | 视图源码 | 职责边界 |
 | --- | --- | --- | --- | --- |
-| QuickStart 首页 | 活跃应用（只读卡片） | `luci-app-zte-sqm 2.1.0-r9` | `htdocs/luci-static/zte-apps/card.c1779186c099.js` | 仅展示具名活跃应用图标、在线绿点与终端名；纯只读、无跳转按钮、无 Q0–Q7 队列噪音 |
-| `admin/status/apps` | 状态 → 应用流量 | `luci-app-zte-sqm 2.1.0-r9` | `htdocs/luci-static/resources/view/status/apps.js` | 全屋具名应用流量占比（双环形图/柱状图 + 按终端抽屉）；严格禁止展示 SQM 队列或流控策略 |
+| QuickStart 首页 | 活跃应用（只读卡片） | `luci-app-zte-sqm 2.1.0-r10` | `htdocs/luci-static/zte-apps/card.c1779186c099.js` | 仅展示具名活跃应用图标、在线绿点与终端名；纯只读、无跳转按钮、无 Q0–Q7 队列噪音 |
+| `admin/status/apps` | 状态 → 应用流量 | `luci-app-zte-sqm 2.1.0-r10` | `htdocs/luci-static/resources/view/status/apps.js` | 全屋具名应用流量占比（双环形图/柱状图 + 按终端抽屉）；严格禁止展示 SQM 队列或流控策略 |
 | `admin/ont/status` | 光猫模块 → 概览状态 | `luci-app-zte-pon 4.0.0-r6` | `htdocs/luci-static/resources/view/zte-pon/status.js` | 基于 C 原生 `zte.pon` SeqLock 共享内存的零抖动 DOM 局部刷新：光功率仪表、Mini-OLT 激光状态、SoC 温度/内存、全端口矩阵 |
 | `admin/ont/config` | 光猫模块 → 光猫配置 | `luci-app-zte-pon 4.0.0-r6` | `htdocs/luci-static/resources/view/zte-pon/config.js` | 按硬件光模块能力动态过滤可选 PON 模式、认证参数、WAN/NAT 绑定、设备克隆 |
-| `admin/ont/npu` | 光猫模块 → 硬件加速 | `luci-app-zte-sqm 2.1.0-r9` | `htdocs/luci-static/resources/view/network/zte-sqm.js` | NPU 硬件流表、ZX279201 2.5G 桥接、WOE Wi-Fi 7 (MRU/MLO)、CPUFreq `688–1200 MHz`、8 级硬件队列 SQM 与 Autorate |
+| `admin/ont/npu` | 光猫模块 → 硬件加速 | `luci-app-zte-sqm 2.1.0-r10` | `htdocs/luci-static/resources/view/network/zte-sqm.js` | NPU 硬件流表、ZX279201 2.5G 桥接、WOE Wi-Fi 7 (MRU/MLO)、CPUFreq `688–1200 MHz`、8 级硬件队列 SQM 与 Autorate |
 | `admin/ont/roam` | 光猫模块 → 全光无缝漫游 | `luci-app-zte-roam 1.0.0-r3` | `htdocs/luci-static/resources/view/network/zte-roam.js` | `usteer` 多节点拓扑、11k/11v/防乒乓 KPI 看板、可筛选客户端表、预设策略卡与可折叠高级阈值 |
 | `admin/ont/diagnostics` | 光猫模块 → 诊断维护 | `luci-app-zte-pon 4.0.0-r6` | `htdocs/luci-static/resources/view/zte-pon/diagnostics.js` | 光路重注册/校准、Mini-OLT 1490nm 激光安全控制、MTD 原厂备份、结构化 OMCI/事件抓包分析 |
 | `admin/network/zte-iptv` | 网络 → IPTV 专网 | `luci-app-zte-iptv 2.0.0-r11` | `htdocs/luci-static/resources/view/zte-iptv/main.js` | 专网桥连、纯 fw4 OMCProxy 组播代理、MSD+FCC 单播转换与 M3U 转换工具 |
@@ -138,21 +138,24 @@ sequenceDiagram
 
 ---
 
-## 6. `v1.4.3` CPUFreq `688–1200 MHz` 与 Autorate UI 对齐
+## 6. `v1.4.3`–`v1.4.4` CPUFreq `688–1200 MHz`、NPU ZCAM 遥测与 Autorate UI 校验对齐
 
-在 `v1.4.3` 经实机拷机与原厂 DTB 核验确认 G100S-17N3 固定供电轨的真实安全上限为 `688–1200 MHz`（`opp-1300`/`opp-1400` 禁用）并同步上游 `#152/#155` SQM Autorate 后，前端与状态助手完成了全链路对齐：
+在 `v1.4.3` 经实机拷机与原厂 DTB 核验确认 G100S-17N3 固定供电轨的真实安全上限为 `688–1200 MHz`（`opp-1300`/`opp-1400` 禁用）并同步上游 `#152/#155` SQM Autorate 后，前端与状态助手完成了全链路对齐，并在 `v1.4.4` 补齐了 NPU 硬件流遥测解析与 Autorate 参数边界防护：
 
 1. **将上限由 `1000000 kHz` 提升至 `1200000 kHz` 并补全下限控制**：
    - `package/zte/luci-app-zte-sqm/root/usr/sbin/zte-npu-status`：
      - `cpu_config()` 增加 `min_key`（`cpufreq.@cpufreq[0].minfreq` / `cpufreq.global.minfreq0`），`status` 新增 `cpu_saved_min` 字段；
      - `set-cpufreq <gov|-> [max_khz|-] [min_khz|-]` 将上限由 `1000000` 放宽至实机验证安全的 `1200000` kHz（仍严格校验 `scaling_available_frequencies` 与 `eff_min <= eff_max`，拒绝 `> 1200000` 越界值），完全兼容旧的 2 参数调用；
-     - 写入 sysfs 时严格遵守**升频先写 `scaling_max_freq` 后写 `scaling_min_freq`、降频先写 `scaling_min_freq` 后写 `scaling_max_freq`**，防止跨区间切换时被内核 cpufreq 子系统拒绝。
+     - 写入 sysfs 时严格遵守**升频先写 `scaling_max_freq` 后写 `scaling_min_freq`、降频先写 `scaling_min_freq` 后写 `scaling_max_freq`**，防止跨区间切换时被内核 cpufreq 子系统拒绝；
+     - **NPU `zcam_used` / `hw_flows` 解析修复（`v1.4.4`）**：`/sys/kernel/debug/zx279133-flows-19000000.ethernet` 将 `host_sync pending <P> error <E> zcam_used <Z>` 输出在全部活跃硬件流条目之后（此前 `head -n 1` 在有流卸载时始终错读第 1 条流并报 `0`）。现通过单次 `awk` 扫描精准匹配 `^host_sync ` 行并统计活跃硬件流条目数 `hw_flows`，不泄露任何私有流键或 MAC。
    - `package/zte/luci-app-zte-sqm/htdocs/luci-static/resources/view/network/zte-sqm.js`：
      - 将 `CPU_FREQ_CAP_KHZ` 放宽至 `1200000`（原代码在 `cpu_max_khz > 1000000` 时会直接隐藏整个频率下拉框）；
      - 新增「**CPU 最低频率下限**」（`_npu_cpu_min`），与「**CPU 最高频率上限**」（`_npu_cpu_max`）互相校验 `min <= max`，提交后逐项回读验证实时 sysfs 与持久 UCI 一致。
-2. **Autorate `#152/#155` 对齐**：
+2. **Autorate `#152/#155` 对齐与参数防呆（`v1.4.4`）**：
    - 延迟探测节点占位符由 `1.1.1.1` 替换为国内高可用反射节点 `223.5.5.5 119.29.29.29 114.114.114.114`（静态测试断言整个 `luci-app-zte-sqm` 中零 `1.1.1.1`）；
+   - `autorate_inc_ms` / `autorate_dec_ms` 强制校验 `range(1,500)` / `range(1,1000)` 且跨字段要求 `dec_ms >= inc_ms`，消除填 `0` 触发 1 ms 抖动暴降到 `35%` 的误配风险；
    - `autorate_max_pct` 范围与默认值同步为 `range(10,120)` / 默认 `105`（与 `sqm_ctl.c` 和 `sqm-npu-autorate.c` 一致）；
+   - 当 `autorate='1'` 且上下行带宽上限均为 `0`（或流控未启用/处于均分模式）时，在「动态调速」页签、实时状态 KPI 及保存并应用后显式给出待机提示；
    - 实时状态看板为 `#152` 新增状态区（`idle`/`hold`/`safe`/`alarm`/`alarm_ul`/`alarm_dl`/`alarm_loss`）提供语义中文标签、告警着色与实时动态限速（`↑/↓ Mbps`）展示。
 
 ---

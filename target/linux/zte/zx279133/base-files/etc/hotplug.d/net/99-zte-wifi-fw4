@@ -1,13 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Bind dynamically created mac80211 WLAN bridge ports (phy*-ap*, wlan*) into
-# firewall4 flowtable `ft` when enabled and pin PCIe Wi-Fi (MSI + HIF2 INTx)
-# and WOE IRQs to CPU1+ off CPU0.
+# Bind dynamically created mac80211 WLAN bridge ports (phy*-ap*, wlan*,
+# zte-mld*) into firewall4 flowtable `ft` when enabled and pin PCIe Wi-Fi
+# (MSI + HIF2 INTx) and WOE IRQs to CPU1+ off CPU0.
 
 [ "$ACTION" = "add" ] || exit 0
 
 case "$INTERFACE" in
-phy[0-9]*-ap[0-9]*|phy[0-9]*-sta[0-9]*|wlan[0-9]*)
+phy[0-9]*-ap[0-9]*|phy[0-9]*-sta[0-9]*|wlan[0-9]*|zte-mld[0-9]*)
 	;;
 *)
 	exit 0
@@ -58,6 +58,9 @@ zte_wifi_tune_irqs() {
 		''|*[!0-9]*) continue ;;
 		esac
 		case "$line" in
+		*zx279133-pon*)
+			zte_wifi_set_irq_mask "$irq" 1
+			;;
 		*zx-woe1*)
 			[ "$ncpu" -ge 4 ] && mask=8 || mask=2
 			zte_wifi_set_irq_mask "$irq" "$mask"
@@ -80,6 +83,10 @@ zte_wifi_tune_irqs
 	trap 'rmdir /tmp/zte-wifi-fw4.lock 2>/dev/null' EXIT INT TERM
 	sleep 4
 	zte_wifi_tune_irqs
+	if [ -x /etc/init.d/g100s-lowlat ]; then
+		/etc/init.d/g100s-lowlat enabled 2>/dev/null && \
+			/etc/init.d/g100s-lowlat reload >/dev/null 2>&1 || true
+	fi
 	if [ -x /sbin/fw4 ] && \
 	   [ "$(uci -q get firewall.@defaults[0].flow_offloading || echo 0)" = "1" ]; then
 		/etc/init.d/firewall enabled 2>/dev/null && fw4 reload >/dev/null 2>&1

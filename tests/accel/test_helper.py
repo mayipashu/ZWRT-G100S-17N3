@@ -83,6 +83,55 @@ esac
         data = self.status()['offload']
         self.assertIs(data['flowtable_hw'], False)
         self.assertIs(data['fullcone_active'], False)
+        # host_sync appears after active flow rows in zx279133-flows debugfs.
+        self.write('sys/kernel/debug/zx279133-flows-19000000.ethernet',
+                   '0123456789abcdef0123456789abcdef up full wanid 1 pppoe 1 tun4in6 0 snat 1 snat6 0 dnat6 0 age 1 wan_vlan 0 queue 4 zcam 0/0/1\n'
+                   'fedcba9876543210fedcba9876543210 down full wanid 1 pppoe 1 tun4in6 0 snat 0 snat6 0 dnat6 0 age 1 wan_vlan 0 queue 4 ddr 7\n'
+                   'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa lan multi wanid 0 pppoe 0 tun4in6 0 snat 0 snat6 0 dnat6 0 age 1 wan_vlan 0 queue 1 zcam 0/0/2\n'
+                   'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb retired packets 10 ip_bytes 1000\n'
+                   'cccccccccccccccccccccccccccccccc up refused pppoe tun4in6 0\n'
+                   'host_sync pending 2 error -5 zcam_used 142\n'
+                   'host 02:00:00:00:00:aa port 1 zcam 0/0/3 flows 3\n')
+        raw_res = self.invoke('status')
+        self.assertEqual(raw_res.returncode, 0, raw_res.stderr)
+        self.assertNotIn('02:00:00:00:00:aa', raw_res.stdout + raw_res.stderr)
+        self.assertNotIn('0123456789abcdef', raw_res.stdout + raw_res.stderr)
+        fl = json.loads(raw_res.stdout)['offload']
+        self.assertEqual((fl['zcam_used'], fl['hw_flows'], fl['pending'], fl['error']), (142, 3, 2, -5))
+
+    def test_single_pass_telemetry_and_hwmon(self):
+        eth = 'sys/devices/platform/soc/19000000.ethernet/'
+        self.write(eth + 'offload_info', 'api=2 ready=1 ikey_depth=512 stat_depth=256 age_depth=128 ddr_bytes=16777216\n')
+        self.write(eth + 'npu_qos', 'enabled=1 seddr_mb=32 plcr_buckets=2028\n')
+        self.write(eth + 'npu_esp_rss', 'active=1 ipv6=1\n')
+        self.write(eth + 'wan_ports', 'pon\nlan1\n')
+        self.write('sys/class/hwmon/hwmon0/name', 'zx279133_pvt\n')
+        self.write('sys/class/hwmon/hwmon0/temp1_input', '49350\n')
+        self.write('sys/class/hwmon/hwmon1/name', 'mt7996_phy0.0\n')
+        self.write('sys/class/hwmon/hwmon1/temp1_input', '41240\n')
+        self.write('sys/class/hwmon/hwmon2/name', 'mt7996_phy0.1\n')
+        self.write('sys/class/hwmon/hwmon2/temp1_input', '45960\n')
+        self.write('proc/meminfo', 'MemTotal:       496000 kB\nMemAvailable:   310000 kB\n')
+        self.write('proc/swaps', 'Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t100000\t1200\t100\n')
+        self.write('proc/loadavg', '0.18 0.12 0.08 1/92 420\n')
+        self.write('proc/uptime', '5960.42 11000.00\n')
+        st = self.status()
+        off, sys = st['offload'], st['system']
+        self.assertTrue(off['ready'])
+        self.assertEqual((off['api'], off['ikey_depth'], off['stat_depth'], off['age_depth'], off['ddr_mb']),
+                         (2, 512, 256, 128, 16))
+        self.assertEqual((off['qos_enabled'], off['seddr_mb'], off['plcr_buckets'], off['esp_rss'], off['esp_ipv6']),
+                         (True, 32, 2028, True, True))
+        self.assertEqual(off['wan_ports'], 'pon lan1')
+        self.assertEqual((sys['temp_cpu_c'], sys['temp_wifi24_c'], sys['temp_wifi5_c']), (49.4, 41.2, 46.0))
+        self.assertEqual((sys['mem_total_kb'], sys['mem_used_kb'], sys['mem_avail_kb'],
+                          sys['zram_total_kb'], sys['zram_used_kb']),
+                         (496000, 186000, 310000, 100000, 1200))
+        self.assertEqual((sys['load1'], sys['uptime_sec']), ('0.18', 5960))
+        # Thermal zone fallback when zx279133_pvt hwmon is absent.
+        (self.root / 'sys/class/hwmon/hwmon0/name').unlink()
+        self.write('sys/class/thermal/thermal_zone0/temp', '50249\n')
+        self.assertEqual(self.status()['system']['temp_cpu_c'], 50.2)
 
     def test_firewall_readback(self):
         self.write('firewall.@defaults[0].flow_offloading', 'yes\n')

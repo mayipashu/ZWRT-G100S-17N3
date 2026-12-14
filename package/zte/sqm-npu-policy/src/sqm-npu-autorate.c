@@ -50,6 +50,7 @@
 
 #define MAX_PORTS			8
 #define MAX_REFLECTORS			8
+#define NPU_QOS_MAX_RATE_KBPS		10000000U
 
 #ifndef ZTE_NPU_CTL_IOC_MAGIC
 #define ZTE_NPU_CTL_VERSION		2U
@@ -453,6 +454,8 @@ static int write_npu_qos_rate(int ctl_fd, const struct port_set *ps,
 
 	if (ps->count <= 0 || target_kbps == 0 || ctl_fd < 0)
 		return -1;
+	if (target_kbps > NPU_QOS_MAX_RATE_KBPS)
+		target_kbps = NPU_QOS_MAX_RATE_KBPS;
 
 	force_edge = (target_kbps != current_kbps) &&
 		     ((base_kbps > 0U && target_kbps == base_kbps) ||
@@ -994,6 +997,10 @@ int main(int argc, char **argv)
 	const char *lan_arg = argc > 2 ? argv[2] : "none";
 	uint32_t base_up = argc > 3 ? (uint32_t)strtoul(argv[3], NULL, 10) : 0;
 	uint32_t base_down = argc > 4 ? (uint32_t)strtoul(argv[4], NULL, 10) : 0;
+	if (base_up > NPU_QOS_MAX_RATE_KBPS)
+		base_up = NPU_QOS_MAX_RATE_KBPS;
+	if (base_down > NPU_QOS_MAX_RATE_KBPS)
+		base_down = NPU_QOS_MAX_RATE_KBPS;
 	const char *refl_arg = argc > 5 ? argv[5] : "223.5.5.5 119.29.29.29 114.114.114.114";
 	uint32_t inc_ms = argc > 6 ? (uint32_t)strtoul(argv[6], NULL, 10) : 5U;
 	uint32_t dec_ms = argc > 7 ? (uint32_t)strtoul(argv[7], NULL, 10) : 12U;
@@ -1073,6 +1080,14 @@ int main(int argc, char **argv)
 	uint32_t max_up = (uint32_t)(((uint64_t)base_up * (uint64_t)max_pct) / 100ULL);
 	uint32_t min_down = (uint32_t)(((uint64_t)base_down * (uint64_t)min_pct) / 100ULL);
 	uint32_t max_down = (uint32_t)(((uint64_t)base_down * (uint64_t)max_pct) / 100ULL);
+	if (max_up > NPU_QOS_MAX_RATE_KBPS)
+		max_up = NPU_QOS_MAX_RATE_KBPS;
+	if (max_down > NPU_QOS_MAX_RATE_KBPS)
+		max_down = NPU_QOS_MAX_RATE_KBPS;
+	if (min_up > max_up)
+		min_up = max_up;
+	if (min_down > max_down)
+		min_down = max_down;
 	uint32_t cur_up = base_up, cur_down = base_down;
 	uint32_t applied_up = base_up, applied_down = base_down;
 	uint32_t last_plcr_down = base_down;

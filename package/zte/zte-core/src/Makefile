@@ -21,7 +21,8 @@ CORE_OBJS := \
 	oaf_db.o \
 	sqm_hist.o \
 	sqm_ctl.o \
-	sqm-npu-autorate.o
+	sqm-npu-autorate.o \
+	cpupin.o
 
 LIBS :=
 

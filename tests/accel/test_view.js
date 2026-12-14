@@ -66,8 +66,21 @@ const text = node => JSON.stringify(node);
 	assert.equal(fields.upload.validate('wan', '0'), true);
 	assert.equal(fields.autorate_reflectors.placeholder, '223.5.5.5 119.29.29.29 114.114.114.114');
 	assert.equal(src.includes('1.1.1.1'), false, 'zte-sqm.js must not contain hardcoded 1.1.1.1');
-	config = { enabled: '1', autorate_max_pct: '105', autorate_min_pct: '80',
+	assert.equal(fields.autorate_inc_ms.datatype, 'range(1,500)');
+	assert.equal(fields.autorate_dec_ms.datatype, 'range(1,1000)');
+	config = { enabled: '1', autorate: '1', upload: '0', download: '0',
+		autorate_inc_ms: '10', autorate_dec_ms: '12',
+		autorate_max_pct: '105', autorate_min_pct: '80',
 		ds_bt_mode: 'strict', profile: 'esports', sensitivity: 'low' };
+	assert.equal(fields.autorate_inc_ms.validate('wan', '10'), true);
+	assert.notEqual(fields.autorate_inc_ms.validate('wan', '15'), true);
+	assert.equal(fields.autorate_dec_ms.validate('wan', '12'), true);
+	assert.notEqual(fields.autorate_dec_ms.validate('wan', '8'), true);
+	const standbyBanner = fields._autorate_standby_note.renderWidget();
+	assert.match(standbyBanner.textContent, /带宽上限均为 0.*待机/);
+	page.sqmData = { available: true, config: { policy_gen: 2, wan_dev: 'pon' }, queues: [], autorate: { running: false } };
+	assert.match(text(page.buildLiveStatusNode()), /待机（未满足条件）.*带宽上限均为 0/);
+	delete config.autorate;
 	assert.equal(fields.profile.cfgvalue('wan'), 'smart');
 	assert.equal(fields.ds_bt_mode.cfgvalue('wan'), 'auto');
 	assert.equal(fields.sensitivity.cfgvalue('wan'), 'medium');
@@ -186,6 +199,7 @@ const text = node => JSON.stringify(node);
 	await page.render({ npu: data });
 	assert.deepEqual(Object.keys(fields._npu_tcp_cc.choices), ['reno', 'cubic']);
 	assert.equal(fields._npu_cpu_gov.cfgvalue(), 'schedutil');
+	assert.match(fields._npu_cpu_gov.choices.performance, /电竞定频.*1200 MHz/);
 	assert.equal(fields._npu_cpu_min.cfgvalue(), '688128');
 	assert.equal(fields._npu_cpu_max.cfgvalue(), '1200000');
 	assert.deepEqual(Object.keys(fields._npu_cpu_max.choices), ['500000', '688128', '1000000', '1100000', '1200000']);
@@ -235,5 +249,11 @@ const text = node => JSON.stringify(node);
 	sqm.config.enabled = 1;
 	await page.handleSaveApply();
 	assert.equal(notices.at(-1)[0], 'info');
+	config.autorate = '1';
+	config.upload = '0';
+	config.download = '0';
+	await page.handleSaveApply();
+	assert.equal(notices.at(-1)[0], 'warning');
+	assert.match(notices.at(-1)[1], /带宽上限均为 0.*待机/);
 	console.log('LuCI status, save, error and readback fixtures passed');
 })().catch(err => { console.error(err); process.exitCode = 1; });

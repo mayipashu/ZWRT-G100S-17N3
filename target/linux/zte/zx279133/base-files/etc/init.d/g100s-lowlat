@@ -1,0 +1,148 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Low-latency CPU0/CPU1 core isolation, PON/WOE IRQ affinity, and MT7993 AQL tuning
+# for ZTE ZXEN G100S-17N3 / G100P-17N3.
+#
+# - Pins control-plane daemons (and all their threads, e.g. Go quickstart) to CPU0
+#   at nice +5 so CPU1 stays dedicated to MT7993 PCIe Wi-Fi 7 IRQ / TASKLET / NET_RX.
+# - Pins zx279133-pon IRQ to CPU0 and keeps mt7996e / zx-woe-rx on CPU1.
+# - Tightens MT7993 AQL queue limits & threshold (compatible with EHT160 256-MPDU
+#   aggregation and WOE PS wake-drain) while remaining instantly reversible via `stop`.
+START=99
+
+LOWLAT_COMMS="uhttpd,rpcd,quickstart,dnsmasq,usteerd,sqm-npu-autorate,sqm-npu-autorat,zte-pond,zte-pon-mgr"
+
+is_ram_rescue() {
+	[ -e /proc/device-tree/chosen/linux,initrd-start ] && return 0
+	grep -qE '^rootfs / rootfs |^tmpfs / tmpfs ' /proc/mounts 2>/dev/null && return 0
+	return 1
+}
+
+lowlat_set_irq_mask() {
+	local irq="$1" mask="$2"
+	case "$irq" in
+	''|*[!0-9]*) return 0 ;;
+	esac
+	[ -w "/proc/irq/$irq/smp_affinity" ] && \
+		printf '%x' "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null
+}
+
+lowlat_tune_irqs() {
+	local ncpu line irq mask
+	[ -r /proc/interrupts ] || return 0
+	ncpu=$(grep -c '^processor[[:space:]]*:' /proc/cpuinfo 2>/dev/null || echo 1)
+	[ "$ncpu" -ge 2 ] 2>/dev/null || return 0
+
+	while IFS= read -r line; do
+		irq="${line%%:*}"
+		irq="${irq#"${irq%%[![:space:]]*}"}"
+		case "$irq" in
+		''|*[!0-9]*) continue ;;
+		esac
+		case "$line" in
+		*zx279133-pon*)
+			lowlat_set_irq_mask "$irq" 1
+			;;
+		*zx-woe-tx*)
+			[ "$ncpu" -ge 4 ] && mask=4 || mask=1
+			lowlat_set_irq_mask "$irq" "$mask"
+			;;
+		*mt7996e*|*zx-woe0*|*zx-woe-rx*)
+			lowlat_set_irq_mask "$irq" 2
+			;;
+		*zx-woe1*)
+			[ "$ncpu" -ge 4 ] && mask=8 || mask=2
+			lowlat_set_irq_mask "$irq" "$mask"
+			;;
+		esac
+	done < /proc/interrupts
+}
+
+lowlat_pin_control_plane() {
+	local cpu="$1" nice_val="$2"
+	local pid_dir pid comm tid_dir tid
+
+	if [ -x /usr/sbin/zte-core ]; then
+		/usr/sbin/zte-core cpupin --cpu "$cpu" --nice "$nice_val" \
+			--comm "$LOWLAT_COMMS" >/dev/null 2>&1 && return 0
+	fi
+
+	[ "$cpu" = "all" ] && return 0
+	command -v taskset >/dev/null 2>&1 || return 0
+	for pid_dir in /proc/[0-9]*; do
+		[ -r "$pid_dir/comm" ] || continue
+		IFS= read -r comm < "$pid_dir/comm" 2>/dev/null || continue
+		case ",$LOWLAT_COMMS," in
+		*,"$comm",*)
+			for tid_dir in "$pid_dir"/task/[0-9]*; do
+				tid="${tid_dir##*/}"
+				case "$tid" in
+				''|*[!0-9]*) continue ;;
+				esac
+				taskset -pc "$cpu" "$tid" >/dev/null 2>&1 || true
+			done
+			;;
+		esac
+	done
+}
+
+lowlat_apply_aql() {
+	local mode="${1:-lowlat}"
+	local root="${LOWLAT_AQL_ROOT:-/sys/kernel/debug/ieee80211}"
+	local phy lim thr
+
+	[ -d "$root" ] || return 0
+	for phy in "$root"/phy*; do
+		[ -d "$phy" ] || continue
+		lim="$phy/aql_txq_limit"
+		thr="$phy/aql_threshold"
+		if [ "$mode" = "default" ]; then
+			if [ -w "$lim" ]; then
+				printf '0 5000 12000\n' > "$lim" 2>/dev/null || true
+				printf '1 5000 12000\n' > "$lim" 2>/dev/null || true
+				printf '2 5000 12000\n' > "$lim" 2>/dev/null || true
+				printf '3 5000 12000\n' > "$lim" 2>/dev/null || true
+			fi
+			[ -w "$thr" ] && printf '24000\n' > "$thr" 2>/dev/null || true
+		else
+			if [ -w "$lim" ]; then
+				printf '0 2000 5000\n' > "$lim" 2>/dev/null || true
+				printf '1 2000 6000\n' > "$lim" 2>/dev/null || true
+				printf '2 2000 5000\n' > "$lim" 2>/dev/null || true
+				printf '3 1500 3000\n' > "$lim" 2>/dev/null || true
+			fi
+			[ -w "$thr" ] && printf '12000\n' > "$thr" 2>/dev/null || true
+		fi
+	done
+}
+
+lowlat_apply_all() {
+	lowlat_tune_irqs
+	lowlat_pin_control_plane 0 5
+	lowlat_apply_aql lowlat
+}
+
+start() {
+	is_ram_rescue && return 0
+	lowlat_apply_all
+
+	# One-shot delayed pass catches late-starting daemons (quickstart, usteerd,
+	# sqm-npu-autorate) and Wi-Fi phy0 debugfs creation without leaving a daemon.
+	(
+		mkdir /tmp/g100s-lowlat.lock 2>/dev/null || exit 0
+		trap 'rmdir /tmp/g100s-lowlat.lock 2>/dev/null' EXIT INT TERM
+		sleep 12
+		lowlat_apply_all
+	) >/dev/null 2>&1 &
+}
+
+reload() {
+	is_ram_rescue && return 0
+	lowlat_apply_all
+}
+
+stop() {
+	is_ram_rescue && return 0
+	lowlat_apply_aql default
+	lowlat_pin_control_plane all 0
+}

@@ -99,8 +99,8 @@ for name, compat in zip(sys.argv[4:], ("2.0", "1.0")):
         sys.exit(f"No build manifest matches {board}")
     (dest / (name + ".manifest")).write_text("\n".join(sorted(lines)) + "\n")
     defaults = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.4.3/packages.adb" not in defaults:
-        sys.exit(f"Missing v1.4.3 feed in {board}")
+    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.4.4/packages.adb" not in defaults:
+        sys.exit(f"Missing v1.4.4 feed in {board}")
 PY
 G100_VARIANT=464m "$tools/build-rescue-itb.sh" "$release/$s-transit-464m-initramfs.itb"
 G100_VARIANT=256m "$tools/build-rescue-itb.sh" "$release/$p-transit-initramfs.itb"

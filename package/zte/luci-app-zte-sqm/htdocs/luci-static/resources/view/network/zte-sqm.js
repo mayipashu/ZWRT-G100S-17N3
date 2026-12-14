@@ -121,6 +121,20 @@ function policyChoice(option, choices, fallback) {
 	};
 }
 
+function autorateStandbyReason() {
+	if (uci.get('sqm-npu', 'wan', 'autorate') !== '1')
+		return '';
+	if (uci.get('sqm-npu', 'wan', 'enabled') !== '1')
+		return '动态调速已开启，但智能流控尚未启用，当前处于待机状态。';
+	if (String(uci.get('sqm-npu', 'wan', 'profile') || '').toLowerCase() === 'balanced')
+		return '动态调速已开启，但当前为「八队列均分」模式，动态调速已暂停；切换为「智能调度」后生效。';
+	var up = Number(uci.get('sqm-npu', 'wan', 'upload') || 0);
+	var dn = Number(uci.get('sqm-npu', 'wan', 'download') || 0);
+	if (!(up > 0 || dn > 0))
+		return '当前上行与下行带宽上限均为 0（不限速），动态调速 (Autorate) 已自动进入待机；请在「智能流控 (SQM)」页签至少为一个方向填写大于 0 的带宽上限（建议为实测带宽的 90–95%）后再保存并应用。';
+	return '';
+}
+
 function checkSqm(sqm) {
 	var enabled = uci.get('sqm-npu', 'wan', 'enabled') === '1';
 	var smart = String(uci.get('sqm-npu', 'wan', 'profile') || '').toLowerCase() !== 'balanced';
@@ -687,6 +701,7 @@ return view.extend({
 			self.npuData = r[0];
 			self.sqmData = r[1];
 			if (self.hwSummaryEl) self.hwSummaryEl.textContent = self.hwSummaryText();
+			if (self.autorateStandbyEl) self.updateAutorateStandbyBanner();
 			if (self.headerRightEl) dom.content(self.headerRightEl, self.buildHeaderBadges());
 			if (self.linkContainer) dom.content(self.linkContainer, self.buildLinkStatus());
 			if (self.liveContainer) dom.content(self.liveContainer, self.buildLiveStatusNode());
@@ -785,16 +800,17 @@ return view.extend({
 		};
 		var arZone = ar.state ? (arZoneMap[ar.state] || ar.state) : '-';
 		var arIsAlarm = typeof ar.state === 'string' && ar.state.indexOf('alarm') === 0;
+		var arStandby = ar.running ? '' : autorateStandbyReason();
 		var arText = ar.running
 			? (arZone + ' · ' + (ar.rtt_ms == null ? '—' : ar.rtt_ms) + ' ms')
-			: '待机';
+			: (arStandby ? '待机（未满足条件）' : '待机');
 		var arRates = [];
 		if (ar.running && Number(ar.ul_kbps) > 0) arRates.push('↑' + (Number(ar.ul_kbps) / 1000).toFixed(1) + 'M');
 		if (ar.running && Number(ar.dl_kbps) > 0) arRates.push('↓' + (Number(ar.dl_kbps) / 1000).toFixed(1) + 'M');
 		var arSub = ar.running
 			? ('基线 ' + (ar.base_ms != null ? ar.base_ms : '—') + ' ms · Δ ' + (ar.delta_ms != null ? ar.delta_ms : '—') + ' ms' +
 				(arRates.length ? (' · ' + arRates.join(' / ')) : ''))
-			: '启用 Autorate 且设定限速后生效';
+			: (arStandby || '启用 Autorate 且设定限速后生效');
 
 		var hitFilterDefs = [
 			{ key: 'all', label: '全部命中' },
@@ -821,7 +837,7 @@ return view.extend({
 				]),
 				E('div', { 'class': 'zont-kpi' }, [
 					E('div', { 'class': 'zont-kpi-label' }, '动态调速 (Autorate)'),
-					E('div', { 'class': 'zont-kpi-val is-md ' + (ar.running ? (arIsAlarm ? 'zont-warn' : 'zont-ok') : 'zont-muted') }, arText),
+					E('div', { 'class': 'zont-kpi-val is-md ' + (ar.running ? (arIsAlarm ? 'zont-warn' : 'zont-ok') : (arStandby ? 'zont-warn' : 'zont-muted')) }, arText),
 					E('div', { 'class': 'zont-kpi-sub' }, arSub)
 				])
 			]) : E('div', { 'class': 'zont-empty' }, 'SQM 状态不可用，请检查流控服务和访问权限。'),
@@ -1022,7 +1038,7 @@ return view.extend({
 			var availGovs = String(sys.cpu_avail_govs || '').trim().split(/\s+/).filter(Boolean);
 			var govLabels = {
 				schedutil: 'schedutil — 智能按需变频（推荐，低温节能）',
-				performance: 'performance — 始终最高主频（高性能）',
+				performance: 'performance — 电竞定频（稳锁 1200 MHz，零切频抖动）',
 				ondemand: 'ondemand — 按负载变频',
 				powersave: 'powersave — 最低功耗',
 				userspace: 'userspace — 手动频率'
@@ -1149,19 +1165,52 @@ return view.extend({
 		o.default = '0';
 		o.rmempty = false;
 
+		o = s.taboption('autorate', form.DummyValue, '_autorate_standby_note', '运行前置提示');
+		self.updateAutorateStandbyBanner = function() {
+			if (!self.autorateStandbyEl) return;
+			var reason = autorateStandbyReason();
+			if (reason) {
+				self.autorateStandbyEl.className = 'alert-message warning';
+				self.autorateStandbyEl.textContent = reason;
+			} else {
+				self.autorateStandbyEl.className = 'zont-muted';
+				self.autorateStandbyEl.textContent = uci.get('sqm-npu', 'wan', 'autorate') === '1'
+					? '当前配置满足动态调速运行条件，详见「队列与实时状态」页签。'
+					: '启用动态调速并设定至少一个方向的带宽上限后自动生效。';
+			}
+		};
+		o.renderWidget = function() {
+			self.autorateStandbyEl = E('div', { 'style': 'margin:2px 0;font-size:12.5px;' }, '');
+			self.updateAutorateStandbyBanner();
+			return self.autorateStandbyEl;
+		};
+
 		o = s.taboption('autorate', form.Value, 'autorate_reflectors', '延迟探测目标节点',
 			'以空格分隔的稳定公网 DNS/IP 地址。');
 		o.placeholder = '223.5.5.5 119.29.29.29 114.114.114.114';
 
+		var decMsOpt;
 		o = s.taboption('autorate', form.Value, 'autorate_inc_ms', '安全延迟增量上限 (ms)',
-			'当延迟增量低于此值时允许逐步恢复/提升速率。');
-		o.datatype = 'uinteger';
+			'当延迟增量低于此值时允许逐步恢复/提升速率（1–500 ms，默认 5）。');
+		o.datatype = 'range(1,500)';
 		o.placeholder = '5';
+		var incMsOpt = o;
+		incMsOpt.validate = function(sid, value) {
+			if (!value) return true;
+			var dec = Number((decMsOpt && decMsOpt.formvalue(sid)) || uci.get('sqm-npu', sid, 'autorate_dec_ms') || 12);
+			return Number(value) <= dec || '安全延迟增量上限不得高于拥塞延迟增量阈值。';
+		};
 
 		o = s.taboption('autorate', form.Value, 'autorate_dec_ms', '拥塞延迟增量阈值 (ms)',
-			'当延迟增量超过此值时触发降速缓冲保护。');
-		o.datatype = 'uinteger';
+			'当延迟增量超过此值时触发降速缓冲保护（1–1000 ms，须不小于安全延迟增量上限，默认 12）。');
+		o.datatype = 'range(1,1000)';
 		o.placeholder = '12';
+		decMsOpt = o;
+		decMsOpt.validate = function(sid, value) {
+			if (!value) return true;
+			var inc = Number(incMsOpt.formvalue(sid) || uci.get('sqm-npu', sid, 'autorate_inc_ms') || 5);
+			return Number(value) >= inc || '拥塞延迟增量阈值不得低于安全延迟增量上限。';
+		};
 
 		o = s.taboption('autorate', form.Value, 'autorate_min_pct', '最低限速比例 (%)',
 			'拥塞降速时允许压低的最低百分比。');
@@ -1302,9 +1351,15 @@ return view.extend({
 		return m.render().then(function(mapNode) {
 			if (typeof poll !== 'undefined' && poll.add) {
 				poll.add(function() {
-					if (document.hidden || self.wifi7Busy || self.applying) return;
+					if ((typeof document !== 'undefined' && document.hidden) || self.wifi7Busy || self.applying) return;
 					return self.refreshStatus();
 				}, 5);
+			}
+			if (typeof document !== 'undefined' && document.addEventListener) {
+				document.addEventListener('visibilitychange', function() {
+					if (!document.hidden && !self.wifi7Busy && !self.applying)
+						self.refreshStatus();
+				});
 			}
 			self.wifi7Container = E('div', {}, [self.buildWifi7()]);
 			return E('div', { 'class': 'zont-page' }, [
@@ -1407,6 +1462,10 @@ return view.extend({
 			return self.formMap.reset();
 		}).then(function() {
 			notify('info', applied.length ? '已提交并核对运行状态：' + applied.join('、') + '。' : '配置未发生变化。');
+			if (changedSqm) {
+				var standbyReason = autorateStandbyReason();
+				if (standbyReason) notify('warning', standbyReason);
+			}
 		}).catch(function(err) {
 			notify('error', '保存或应用未完成，部分设置可能已写入。' + (err.message || String(err)));
 			return self.refreshStatus();

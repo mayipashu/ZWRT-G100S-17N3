@@ -1,6 +1,6 @@
 # 按芯片与子系统划分的补丁与软件包索引（Patch & Package Index）
 
-本索引按**硬件芯片 / 子系统**整理本仓库（`Heroicus/ZWRT-G100S-17N3`，内核 `LINUX_RELEASE:=9`）中全部核心设备树、内核补丁、无线驱动补丁、用户态软件包、构建发布工具与离线测试入口，方便开发者查阅、审计或移植到其他 `ZX279133` / `ZX279132` + `MT7993` + `ZX279201` 单板。
+本索引按**硬件芯片 / 子系统**整理本仓库（`Heroicus/ZWRT-G100S-17N3`，内核 `LINUX_RELEASE:=10`）中全部核心设备树、内核补丁、无线驱动补丁、用户态软件包、构建发布工具与离线测试入口，方便开发者查阅、审计或移植到其他 `ZX279133` / `ZX279132` + `MT7993` + `ZX279201` 单板。
 
 ---
 
@@ -13,7 +13,7 @@ flowchart TD
     SW["ZTE ZX279201 + UX3326S (10GBASE-R 伴生交换机 / 2.5G UNI57 / FTTR 1490nm Mini-OLT)"]
     UI["OpenWrt / iStoreOS 用户态与 LuCI (Single-Entry 控制中心 + QuickStart)"]
 
-    SOC -->|"target/linux/zte/patches-7.3/100..436, 720..768"| NPU_M["npu.ko / zte-pon / xhci / ipsec / DTS"]
+    SOC -->|"target/linux/zte/patches-7.3/100..436, 720..768, 984"| NPU_M["npu.ko / zte-pon / xhci / ipsec / DTS"]
     WIFI -->|"package/kernel/mac80211 + mt76/woe + hostapd + usteer"| WIFI_M["WOE PS/MLO + 802.11k/v/r 漫游"]
     SW -->|"patches 431, 433, 730, 735, 736, 747, 762, 765, 766 + zte-miniolt"| SW_M["lan1 (UNI57) + fttr0 (0x0702) + 激光安全互锁"]
     UI -->|"package/zte/* + base-files + wifi-scripts + tools/g100s-17n3/*"| UI_M["zte-core / sqm-npu / zte-pon-tools / luci-app-zte-*"]
@@ -26,7 +26,7 @@ flowchart TD
 ### 1.1 设备树与镜像定义（`target/linux/zte/`）
 | 路径 | 职责说明 |
 | :--- | :--- |
-| `target/linux/zte/Makefile` | `KERNEL_PATCHVER:=7.3`、`LINUX_RELEASE:=9`、PPU 微码 `mcode_intel.bin` 安装入口。 |
+| `target/linux/zte/Makefile` | `KERNEL_PATCHVER:=7.3`、`LINUX_RELEASE:=10`、PPU 微码 `mcode_intel.bin` 安装入口。 |
 | `target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133.dtsi` | ZX279133 公共 SoC 节点、8 档 CPU OPP 表（`500..1400 MHz`）、非一致 USB2/USB3、一致 PCIe0/PCIe1、WOE、I2C/PWM/SPIFC。 |
 | `target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132.dtsi` | ZX279132 公共 SoC 节点（含非一致 USB2/USB3 对齐）。 |
 | `target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-xgpon-onu.dtsi` | 10G XG-PON 光猫公共节点与 USB3 默认使能。 |
@@ -58,6 +58,8 @@ flowchart TD
 | `target/linux/zte/patches-7.3/761-netfilter-avoid-per-destroy-gc-rescan.patch` | 硬件流删除时跳过逐条即时 `gc_work` 全表重扫，消除高并发连接拆建 CPU 风暴。 |
 | `target/linux/zte/patches-7.3/767-net-zx279133-idm-rx-page-quarantine.patch` | IDM RX `page_pool` 归属与引用计数校验（`zx279133_rx_page_is_ours()`），隔离异常陈旧页防 `vmemmap` 破坏（`#188/#189`）。 |
 | `target/linux/zte/patches-7.3/768-net-zx279133-issue183-safety-fixes.patch` | Issue `#183` 精选安全修复：HTTP Host 计入 `dpi_web`、PPU 微码先对齐再校边界、`ppu_sqm_ext_active` 撤防保活与卸载撤防、`zte_nppt_{qos,tun}_op` 锁保护、`ZTE_NPU_FLOW_F_STAT_SHARED`。 |
+| `target/linux/zte/patches-7.3/984-netfilter-flowtable-allow-bcm-fullcone-offload.patch` | 允许已建立永久通配 expectation 的 IPv4 UDP `"BCM-NAT"` Fullcone 流进入流表软/硬件卸载并在 GC 周期无锁续期 expectation，同时保持所有真实 ALG（FTP/SIP/PPTP 等）隔离。 |
+| `target/linux/zte/zx279133/base-files/etc/hotplug.d/net/99-zte-wifi-fw4` | 动态 Wi-Fi 接口（含 MLO `zte-mld[0-9]*`）上线时触发 `fw4 reload` 流表纳管并将 PCIe/WOE IRQ 绑核至 CPU1+。 |
 
 ---
 
@@ -115,17 +117,18 @@ flowchart TD
 
 | 路径 | 当前版本 | 职责说明 |
 | :--- | :--- | :--- |
-| `package/zte/zte-core/` | `1.3-r14` | C11 多合一控制二进制（`/usr/sbin/zte-core`）：`sqm-npu-ctl`、`sqm-npu-autorate`、`npu-qos`、`pon-calibrate`（含 `bob_GN28L96_epons.bin` / `bob_GN28L96_gpons.bin`）、`sqm_hist`（无 RTC 标记兜底）、`oaf_db`（`#180` 防冲突）、`stat_scope` 共享统计标记。 |
+| `package/zte/zte-core/` | `1.3-r16` | C11 多合一控制二进制（`/usr/sbin/zte-core`）：`sqm-npu-ctl`、`sqm-npu-autorate`（含 `10000000 kbit/s` 硬件上限钳位）、`cpupin`（多线程 CPU 亲和性 + `nice` 隔离）、`npu-qos`、`pon-calibrate`（含 `bob_GN28L96_epons.bin` / `bob_GN28L96_gpons.bin`）、`sqm_hist`（无 RTC 标记兜底）、`oaf_db`（`#180` 防冲突）、`stat_scope` 共享统计标记。 |
 | `package/zte/sqm-npu-policy/` | `r27` | ZOAF v2 特征源码（`signatures.src`，103 项独立应用）、编译脚本 `compile-oaf-db.py`、`sqm-npu.init`（`rc_procd`）、默认国内反射器配置及 `/etc/hotplug.d/ntp/30-sqm-npu-time-synced`。 |
 | `package/zte/npu-qos/` | `r3` | NPU USCH/SSCH 整形器辅助配置。 |
 | `package/zte/zx-sec-ctl/` | `1.1-r3` | BTTL SEC 队列 1 零拷贝 / `/dev/crypto` / kTLS 验证工具（含 `#155` 边界检查）。 |
 | `package/zte/zte-iptv-msd/`、`zte-iptv-omcproxy/` | `1.0.0-r4` / `1.0.0-r3` | 轻量级 IPTV 组播转单播（MSD/FCC/RTSP）与纯 fw4 IGMPv2/v3 & MLDv2 代理。 |
 | `package/zte/zte-fwslot/`、`zte-wlan-caldata/` | `r5` / `1.0.0-r1` | 槽位刷写工具与出厂无线校准 EEPROM 提取热插拔脚本。 |
-| `package/zte/luci-app-zte-sqm/` | `2.1.0-r9` | 硬件加速与 SQM 控制页、`zte-npu-status`（688–1200 MHz CPUFreq `minfreq`/`maxfreq`、#152 区域态）、原生 iStoreOS QuickStart 应用流量卡片与 `状态 -> 应用流量`。 |
+| `package/zte/luci-app-zte-sqm/` | `2.1.0-r10` | 硬件加速与 SQM 控制页、`zte-npu-status`（688–1200 MHz CPUFreq `minfreq`/`maxfreq`、#152 区域态、`host_sync` 硬件流/ZCAM 精准解析）、`autorate` 阈值校验与待机提示、原生 iStoreOS QuickStart 应用流量卡片与 `状态 -> 应用流量`。 |
 | `package/zte/luci-app-zte-pon/` | `4.0.0-r6` | 光猫管理与诊断界面、`zte-pon-mgr`（含 `symmetric_10g='1'` 覆写）。 |
 | `package/zte/luci-app-zte-iptv/` | `2.0.0-r11` | IPTV 控制界面（含标签页懒加载、后台轮询暂停与 `cbi-modal`）。 |
 | `package/zte/luci-app-zte-roam/` | `1.0.0-r3` | FTTR 无缝漫游可视化配置与实时客户端状态页。 |
 | `package/zte/luci-app-zte-fwslot/` | `r2` | 固件槽位管理界面。 |
+| `target/linux/zte/zx279133/base-files/` | — | `95-g100s-17n3-defaults`、`99-zte-wifi-fw4`（含 `zte-mld*`、`zx279133-pon` IRQ 绑核与 `g100s-lowlat reload`）、`etc/init.d/g100s-lowlat`（CPU0 控制面隔离 + MT7993 低时延 AQL，可 `stop` 零重启回退）。 |
 | `package/base-files/` + `package/network/config/wifi-scripts/` | — | `/etc/board.json` 并发锁 + `fsync` + `@.model`/`@.network` 校验自愈 + preinit `jshn` 环境变量清理（`#199/#213/#218`）。 |
 
 ---
@@ -138,6 +141,6 @@ flowchart TD
 | `tools/g100s-17n3/g100s-migrate-464m.sh`、`g100p-migrate-256m.sh`、`mtd_{erase,write}_strict.c` | 原厂分区到单系统 UBI 的严格坏块感知迁移工具。 |
 | `tools/g100s-17n3/stage-dual-release.sh`、`verify-dual-images.py` | 双机型镜像归档、签名校验、SquashFS 权限审计、FIT DTB 节点审计与离线 `migrate --check` 门禁。 |
 | `tests/release/` | 发布流水线、CPUFreq 策略、LAN 默认值与无线 LuCI 补丁单测。 |
-| `tests/accel/` | NPU 状态助手、前端视图、伴生口迁移、FTTR Mini-OLT 激光安全互锁、USB xHCI C 代码实跑测试、GC/IPTV 上游回归测试。 |
+| `tests/accel/` | NPU 状态助手、前端视图、伴生口迁移、FTTR Mini-OLT 激光安全互锁、USB xHCI C 代码实跑测试、BCM-NAT/热插拔回归（`test_fullcone_offload_and_hotplug.py`）、低时延隔离与 AQL 回归（`test_lowlat_bundle.py`）、GC/IPTV 上游回归测试。 |
 | `tests/pon/` | 上行 PON 协议与 `epon_oam_test.c`（socketpair 线级 CTC 3.0 + 9B Triple Churning + Port VLAN 实测）。 |
 | `tests/wifi7/`、`tests/woe/` | Wi-Fi 7 MLO / 漫游前端测试与 WOE 回归测试。 |

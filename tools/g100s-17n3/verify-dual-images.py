@@ -25,7 +25,7 @@ AUTOLOAD = "etc/modules.d/29-zte-zx279201"
 BOOT = "etc/modules-boot.d/29-zte-zx279201"
 HELPERS = ("usr/sbin/zte-npu-status", "usr/sbin/zte-wifi7", "usr/sbin/zte-mru",
            "usr/sbin/zte-pon-mgr", "usr/libexec/rpcd/luci.zte-pon", "etc/init.d/zte-pond",
-           "etc/init.d/cpufreq")
+           "etc/init.d/cpufreq", "etc/init.d/g100s-lowlat")
 CORE = "usr/sbin/zte-core"
 CORE_LINKS = ("usr/sbin/sqm-npu-ctl", "usr/sbin/zte-ponctl")
 WORLD_DIRS = (
@@ -270,18 +270,20 @@ def manifest(path):
         require(sep and name and version and name not in packages, f"Bad manifest line: {line}")
         packages[name] = version
     for name in ("kernel", COMPANION, "kmod-mt7996e", "kmod-zte-npu", "kmod-zte-npu-pon",
-                 "kmod-mac80211", "wpad-openssl", "usteer", "zte-core", "zte-miniolt",
+                 "kmod-mac80211", "kmod-nf-flow", "kmod-nft-offload", "wpad-openssl",
+                 "usteer", "zte-core", "zte-miniolt",
                  "kmod-npu-tun", "luci-app-zte-pon", "luci-app-zte-sqm", "luci-app-zte-roam",
                  "luci-app-zte-iptv", "zte-iptv-omcproxy", "sqm-npu-policy", "zte-pon-tools"):
         require(name in packages, f"Missing package {name}")
     require(re.fullmatch(r"[0-9.]+~[0-9a-f]{32}-r[0-9]+", packages["kernel"]),
             "Bad kernel ABI version in manifest")
     require("kmod-tun" not in packages, "kmod-tun conflicts with kmod-npu-tun")
-    for name, minimum in (("kernel", 9), ("kmod-zte-npu", 9), ("kmod-zte-zx279201", 9),
+    for name, minimum in (("kernel", 10), ("kmod-zte-npu", 10), ("kmod-zte-zx279201", 10),
+                          ("kmod-nf-flow", 10), ("kmod-nft-offload", 10),
                           ("kmod-mt7996e", 16), ("kmod-mac80211", 10), ("wpad-openssl", 9),
-                          ("usteer", 4), ("zte-core", 14), ("zte-miniolt", 3),
+                          ("usteer", 4), ("zte-core", 16), ("zte-miniolt", 3),
                           ("zte-pon-tools", 11), ("luci-app-zte-pon", 6),
-                          ("luci-app-zte-sqm", 9), ("luci-app-zte-roam", 3),
+                          ("luci-app-zte-sqm", 10), ("luci-app-zte-roam", 3),
                           ("luci-app-zte-iptv", 11), ("zte-iptv-omcproxy", 3),
                           ("sqm-npu-policy", 27), ("zte-iptv-msd", 4)):
         suffix = re.search(r"(?:^|-r)(\d+)$", packages[name])
@@ -304,8 +306,8 @@ def check_ui_helpers(listing, read):
     core_bin = read(CORE)
     require(core_bin.startswith(b"\x7fELF"), "Invalid zte-core binary")
     for marker in (b"alarm_loss", b"--if-active", b"/var/run/sqm-npu-time-synced",
-                   b"oam_churning_cnt"):
-        require(marker in core_bin, f"Missing v1.4.3 feature in zte-core: {marker!r}")
+                   b"oam_churning_cnt", b"cpupin"):
+        require(marker in core_bin, f"Missing v1.4.4 feature in zte-core: {marker!r}")
     for name in HELPERS:
         require(read(name).startswith(b"#!"), f"Bad interpreter: {name}")
     helper = read("usr/sbin/zte-wifi7")
@@ -333,6 +335,22 @@ def check_ui_helpers(listing, read):
     sqm_cfg = read("etc/config/sqm-npu")
     require(b"114.114.114.114" in sqm_cfg and b"1.1.1.1" not in sqm_cfg,
             "Unexpected SQM default reflectors in etc/config/sqm-npu")
+    lowlat_init = read("etc/init.d/g100s-lowlat")
+    require(b"cpupin" in lowlat_init and b"aql_txq_limit" in lowlat_init and
+            b"zx279133-pon" in lowlat_init,
+            "Missing low-latency CPU0 pinning, PON IRQ, or AQL tuning in g100s-lowlat")
+    fw4_hotplug = read("etc/hotplug.d/net/99-zte-wifi-fw4")
+    require(b"zte-mld[0-9]*" in fw4_hotplug and b"zx279133-pon" in fw4_hotplug and
+            b"g100s-lowlat" in fw4_hotplug,
+            "Missing zte-mld MLO, PON IRQ, or lowlat reload hook in 99-zte-wifi-fw4")
+    defaults_95 = read("etc/uci-defaults/95-g100s-17n3-defaults")
+    require(b"kmods/v1.4.4/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
+            "Missing v1.4.4 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
+    require(b"host_sync" in read("usr/sbin/zte-npu-status"),
+            "Missing host_sync zcam_used parser in zte-npu-status")
+    sqm_js = read("www/luci-static/resources/view/network/zte-sqm.js")
+    require(b"range(1,500)" in sqm_js and b"range(1,1000)" in sqm_js,
+            "Missing autorate inc/dec range guards in zte-sqm.js")
     wireless_ui = read("www/luci-static/resources/view/network/wireless.js")
     require(b"Edit radio settings" in wireless_ui and b"filterHTModesForBand" in wireless_ui and
             b"has_active_mlo_on_radio" in wireless_ui,
@@ -541,6 +559,11 @@ def check_board(directory, board):
             data = module_data(path, read(path))
             for symbol in (b"ieee80211_sta_ps_aql_limit\0", b"ieee80211_sta_ps_backlog\0"):
                 require(symbol in data, f"Missing PS drain interface: {symbol!r}")
+    for pkg, modname in (("nf-flow", "nf_flow_table"), ("nft-offload", "nft_flow_offload")):
+        listed = {row.lstrip("/") for row in read(f"lib/apk/packages/kmod-{pkg}.list").decode().splitlines()}
+        path = module_path(listed, release, modname)
+        mod_elf = module_data(path, read(path))
+        require(b"BCM-NAT\0" in mod_elf, f"Missing 984 BCM-NAT flowtable coexistence in {modname}.ko")
     return revision, key, packages, system_kernel
 
 

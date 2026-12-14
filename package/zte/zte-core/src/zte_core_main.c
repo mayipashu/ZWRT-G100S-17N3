@@ -15,6 +15,7 @@ static const struct zc_applet g_applets[] = {
 	{ "zx279133-wan-ports", zx279133_wan_ports_main },
 	{ "sqm-npu-ctl",        sqm_npu_ctl_main },
 	{ "sqm-npu-autorate",   sqm_npu_autorate_main },
+	{ "cpupin",             zte_cpupin_main },
 #if defined(ZTE_CORE_ENABLE_PON) && ZTE_CORE_ENABLE_PON
 	{ "zte-pond",           zte_pond_main },
 	{ "zte-pondctl",        zte_pond_main },

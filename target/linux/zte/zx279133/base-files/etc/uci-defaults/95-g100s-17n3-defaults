@@ -185,7 +185,7 @@ fi
 
 # Update only the published G100 package URL. Preserve custom and disabled feeds.
 feed=/etc/apk/repositories.d/g100s-kmods.list
-url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.4.3/packages.adb
+url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.4.4/packages.adb
 # Local kernels have a different package ABI and a private test key.
 # Keep a previously configured release URL for rollback, but do not use
 # its r1 packages with a test kernel. Never edit other feeds or symlinks.
@@ -206,6 +206,12 @@ fi
 # Pin MT7993 PCIe Wi-Fi 7 IRQ to CPU1 on boot (keeping Ethernet/PON on CPU0)
 if [ -f /etc/rc.local ] && ! grep -q 'mt7996e' /etc/rc.local; then
 	sed -i '/^exit 0/i MT_IRQ=$(awk -F: '\''/mt7996e/{gsub(/ /,"",$1); print $1; exit}'\'' /proc/interrupts)\n[ -n "$MT_IRQ" ] && [ -w "/proc/irq/$MT_IRQ/smp_affinity" ] && echo 2 > "/proc/irq/$MT_IRQ/smp_affinity" 2>/dev/null || true' /etc/rc.local
+fi
+
+# Enable CPU0/CPU1 core isolation, PON/WOE IRQ affinity, and MT7993 low-latency AQL
+if [ -x /etc/init.d/g100s-lowlat ]; then
+	/etc/init.d/g100s-lowlat enable 2>/dev/null || true
+	/etc/init.d/g100s-lowlat start 2>/dev/null || true
 fi
 
 exit 0
