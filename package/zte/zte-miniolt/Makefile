@@ -36,9 +36,9 @@ endef
 
 define Build/Compile
 	clang --target=armv7a-linux-gnueabihf -marm -mfloat-abi=hard -mfpu=vfpv3-d16 \
-		-ffreestanding -O2 -Wall -Wextra -Werror -fno-builtin \
+		-ffreestanding -O2 -ffunction-sections -fdata-sections -Wall -Wextra -Werror -fno-builtin \
 		-fPIC -shared -nostdlib -fuse-ld=lld \
-		-Wl,-soname,libctsgw.so -Wl,--hash-style=both -Wl,--strip-all \
+		-Wl,-soname,libctsgw.so -Wl,--hash-style=both -Wl,--gc-sections -Wl,--strip-all \
 		-o $(PKG_BUILD_DIR)/libctsgw.so $(CURDIR)/src/libctsgw.c
 endef
 

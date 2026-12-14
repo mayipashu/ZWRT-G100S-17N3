@@ -15,26 +15,22 @@ define Package/zx-sec-ctl
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=ZX279133 BTTL SEC Queue 1 zero-copy, /dev/crypto & kTLS offload utility
-  DEPENDS:=@TARGET_zte_zx279133
+  DEPENDS:=@TARGET_zte_zx279133 +zte-core
 endef
 
 define Package/zx-sec-ctl/description
-  Userspace C11 zero-copy SDK, NIST/RFC/SM4 KAT self-test, Queue 1 WC-arena
-  batch benchmark, /dev/crypto cryptodev self-test & benchmark, and native
-  Linux kTLS hardware offload verifier for the ZTE ZX279133 BTTL SEC
-  cryptographic engine (/dev/zx279133-sec & /dev/crypto).
+  Userspace Rust zero-copy SDK (linked via /usr/sbin/zte-core), NIST/RFC/SM4 KAT
+  self-test, Queue 1 WC-arena batch benchmark, /dev/crypto cryptodev self-test &
+  benchmark, and native Linux kTLS hardware offload verifier for the ZTE ZX279133
+  BTTL SEC cryptographic engine (/dev/zx279133-sec & /dev/crypto).
 endef
 
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
-	$(CP) ./src/* $(PKG_BUILD_DIR)/
+	$(CP) ./src/*.h $(PKG_BUILD_DIR)/
 endef
 
 define Build/Compile
-	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) -std=c11 -O2 -Wall -Wextra \
-		-D_GNU_SOURCE -I$(PKG_BUILD_DIR) \
-		$(TARGET_LDFLAGS) \
-		-o $(PKG_BUILD_DIR)/zx-sec-ctl $(PKG_BUILD_DIR)/zx_sec_ctl.c
 endef
 
 define Build/InstallDev
@@ -46,7 +42,7 @@ endef
 
 define Package/zx-sec-ctl/install
 	$(INSTALL_DIR) $(1)/usr/bin
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zx-sec-ctl $(1)/usr/bin/zx-sec-ctl
+	$(LN) ../sbin/zte-core $(1)/usr/bin/zx-sec-ctl
 endef
 
 $(eval $(call BuildPackage,zx-sec-ctl))

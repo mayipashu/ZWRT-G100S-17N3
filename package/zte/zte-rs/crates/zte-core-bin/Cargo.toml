@@ -1,0 +1,20 @@
+[package]
+name = "zte-core-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zte-core"
+path = "src/main.rs"
+
+[dependencies]
+zte-sys = { path = "../zte-sys" }
+zte-sqm-helpers = { path = "../zte-sqm-helpers" }
+zte-npu-ctl = { path = "../zte-npu-ctl" }
+zte-sqm-engine = { path = "../zte-sqm-engine" }
+zte-sqm-ctl = { path = "../zte-sqm-ctl" }
+zte-hw-utils = { path = "../zte-hw-utils" }
+zte-iptv = { path = "../zte-iptv" }
+zte-pon-omci = { path = "../zte-pon-omci" }
+zte-pon-mgr = { path = "../zte-pon-mgr" }

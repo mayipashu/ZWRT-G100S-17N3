@@ -197,16 +197,21 @@ class ReleaseTests(unittest.TestCase):
                             for p in (*helpers, VERIFY["CORE"]))
         for name in VERIFY["CORE_LINKS"]:
             listing += f"\nlrwxrwxrwx 0/0 8 2026-01-01 00:00 squashfs-root/{name} -> zte-core"
+        for name in VERIFY["CORE_REL_LINKS"]:
+            listing += f"\nlrwxrwxrwx 0/0 16 2026-01-01 00:00 squashfs-root/{name} -> ../sbin/zte-core"
         files = {name: b"#!/bin/sh\n" for name in helpers}
-        files[VERIFY["CORE"]] = b"\x7fELF alarm_loss --if-active /var/run/sqm-npu-time-synced oam_churning_cnt cpupin"
-        files["usr/sbin/zte-wifi7"] += b"zte-wifi7-v2 original_aps_ready"
+        elf_hdr = b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + struct.pack("<H", 183) + b"\x00" * 44
+        files[VERIFY["CORE"]] = (
+            elf_hdr + b"ld-musl-aarch64.so.1 ZTE_RS_ENGINE alarm_loss --if-active "
+            b"/var/run/sqm-npu-time-synced oam_churning_cnt cpupin "
+            b"zte-wifi7-v2 original_aps_ready host_sync zcam_used"
+        )
         files["etc/init.d/cpufreq"] += b"scaling_max_freq scaling_min_freq 1200000"
         files["etc/init.d/g100s-lowlat"] += b"cpupin aql_txq_limit zx279133-pon"
         files["etc/hotplug.d/ntp/30-sqm-npu-time-synced"] = b"date +%s > /var/run/sqm-npu-time-synced\n"
         files["etc/config/sqm-npu"] = b"option autorate_reflectors '223.5.5.5 119.29.29.29 114.114.114.114'\n"
         files["etc/hotplug.d/net/99-zte-wifi-fw4"] = b"case \"$INTERFACE\" in phy*-ap*|zte-mld[0-9]*) ;; esac\nzx279133-pon g100s-lowlat\n"
-        files["etc/uci-defaults/95-g100s-17n3-defaults"] = b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.4.4/packages.adb\n/etc/init.d/g100s-lowlat enable\n"
-        files["usr/sbin/zte-npu-status"] += b"host_sync zcam_used\n"
+        files["etc/uci-defaults/95-g100s-17n3-defaults"] = b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.5.0/packages.adb\n/etc/init.d/g100s-lowlat enable\n"
         files["www/luci-static/resources/view/network/zte-sqm.js"] = b"range(1,500) range(1,1000)"
         files["etc/modules.d/mt7996e"] = b"mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1\n"
         files["etc/uci-defaults/96-g100s-wifi-mesh"] = b"factory_eht160"
@@ -229,7 +234,8 @@ class ReleaseTests(unittest.TestCase):
         check(listing, files.__getitem__)
         for old, new in (("-rwxr-xr-x", "-rw-r--r--"), ("0/0", "1/0"),
                          ("zte-npu-status", "wrong"), ("-rwxr-xr-x", "-rwxrwxrwx"),
-                         (" -> zte-core", " -> wrong")):
+                         (" -> zte-core", " -> wrong"),
+                         (" -> ../sbin/zte-core", " -> ../sbin/wrong")):
             with self.subTest(case=new), self.assertRaises(ValueError):
                 check(listing.replace(old, new, 1), files.__getitem__)
         for name in list(files):
@@ -237,7 +243,7 @@ class ReleaseTests(unittest.TestCase):
                 check(listing, {**files, name: b""}.__getitem__)
         with self.subTest(case="old_woe_only_autoload"), self.assertRaises(ValueError):
             check(listing, {**files, "etc/modules.d/mt7996e": b"mt7996e zte_woe_en=1\n"}.__getitem__)
-        files["usr/sbin/zte-wifi7"] += b"\nssid=example-MLO"
+        files[VERIFY["CORE"]] += b"\nssid=example-MLO"
         with self.assertRaises(ValueError):
             check(listing, files.__getitem__)
 

@@ -101,6 +101,13 @@ if [ "$(uci -q get system.@system[0].g100s_idle_svc_init)" != "1" ]; then
 		done
 	fi
 
+	# Disable idle disk-monitoring daemons (smartd / mdadm) when no RAID array is configured
+	if [ -z "$(uci -q get mdadm.@array[0])" ]; then
+		for svc in smartd mdadm; do
+			[ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" disable 2>/dev/null || true
+		done
+	fi
+
 	if [ -f /etc/config/ttyd ]; then
 		TTYD_CUSTOM=0
 		[ -n "$(uci -q get ttyd.@ttyd[1])" ] && TTYD_CUSTOM=1
@@ -185,7 +192,7 @@ fi
 
 # Update only the published G100 package URL. Preserve custom and disabled feeds.
 feed=/etc/apk/repositories.d/g100s-kmods.list
-url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.4.4/packages.adb
+url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.5.0/packages.adb
 # Local kernels have a different package ABI and a private test key.
 # Keep a previously configured release URL for rollback, but do not use
 # its r1 packages with a test kernel. Never edit other feeds or symlinks.

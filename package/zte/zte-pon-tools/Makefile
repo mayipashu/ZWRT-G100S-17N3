@@ -40,9 +40,10 @@ define Build/Prepare
 endef
 
 define Build/Compile
-	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) -std=c11 -O2 -Wall -Wextra \
+	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) -std=c11 -O2 -flto=auto \
+		-ffunction-sections -fdata-sections -Wall -Wextra \
 		-fPIC -shared -I$(PKG_BUILD_DIR) \
-		$(TARGET_LDFLAGS) \
+		$(TARGET_LDFLAGS) -flto=auto -Wl,--gc-sections -Wl,--as-needed \
 		-o $(PKG_BUILD_DIR)/zte-pon.so $(PKG_BUILD_DIR)/rpcd_zte_pon.c \
 		-lubus -lubox
 endef

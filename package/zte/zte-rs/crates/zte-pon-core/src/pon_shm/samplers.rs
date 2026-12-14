@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Pure telemetry parsing, sparkline ring updates, FTTR/ZX201 mapping, and
+//! conntrack/firewall/system metric computation (100% parity with `pon_shm.c`).
+
+use crate::ux3326s_fttr::FttrStatus;
+use std::io::BufRead;
+use zte_sys::libc_ffi::copy_str_to_buf;
+use zte_sys::uapi_shm::{
+    zte_pon_shm, ZTE_FTTR_COUNTS_VALID, ZTE_PON_SHM_DBM_INVALID, ZTE_PON_SHM_HIST_LEN,
+    ZTE_ZX201_CPU_VALID, ZTE_ZX201_LAN1_INDEX, ZTE_ZX201_PHY_VALID, ZTE_ZX201_READY_VALID,
+    ZTE_ZX201_SPI_LINKS, ZTE_ZX201_XMAC3_UP, ZTE_ZX201_XMAC3_VALID,
+};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PortPrev {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub sample_ms: u64,
+    pub valid: bool,
+}
+
+/// Extracts `key=value` from whitespace-separated text (matches `shm_extract_kv_token`).
+pub fn extract_kv_token<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    if key.is_empty() {
+        return None;
+    }
+    for tok in text.split_ascii_whitespace() {
+        if let Some(rest) = tok.strip_prefix(key) {
+            if let Some(val) = rest.strip_prefix('=') {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+/// Converts millidegrees C to 0.1 degC with symmetric half-away-from-zero rounding.
+pub fn parse_temp_x10(raw_millideg: i32) -> i32 {
+    if raw_millideg <= -999_999 {
+        -1000
+    } else if raw_millideg >= 0 {
+        (raw_millideg + 50) / 100
+    } else {
+        (raw_millideg - 50) / 100
+    }
+}
+
+/// Parses `/etc/config/firewall` `config defaults` section for `(flow_sw, flow_hw, fullcone)`.
+pub fn parse_firewall_uci(text: &str) -> (u8, u8, u8) {
+    let mut in_defaults = false;
+    let mut flow_sw = 0u8;
+    let mut flow_hw = 0u8;
+    let mut fullcone = 0u8;
+
+    for raw in text.lines() {
+        let p = raw.trim_start();
+        if p.is_empty() || p.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = p.strip_prefix("config") {
+            if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                let sec = rest.trim_start();
+                in_defaults = sec == "defaults"
+                    || sec
+                        .strip_prefix("defaults")
+                        .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_whitespace()));
+                continue;
+            }
+        }
+        if !in_defaults {
+            continue;
+        }
+        let rest = match p.strip_prefix("option") {
+            Some(r) if r.starts_with(|c: char| c.is_ascii_whitespace()) => r.trim_start(),
+            _ => continue,
+        };
+        if let Some(v) = rest.strip_prefix("flow_offloading_hw") {
+            if v.starts_with(|c: char| c.is_ascii_whitespace()) {
+                flow_hw = u8::from(v.contains('1'));
+            }
+        } else if let Some(v) = rest.strip_prefix("flow_offloading") {
+            if v.starts_with(|c: char| c.is_ascii_whitespace()) {
+                flow_sw = u8::from(v.contains('1'));
+            }
+        } else if let Some(v) = rest.strip_prefix("fullcone") {
+            if v.starts_with(|c: char| c.is_ascii_whitespace()) {
+                if v.contains('2') {
+                    fullcone = 2;
+                } else if v.contains('1') {
+                    fullcone = 1;
+                }
+            }
+        }
+    }
+    (flow_sw, flow_hw, fullcone)
+}
+
+/// Streaming bounded conntrack sampler (matches `shm_sample_conntrack` in `pon_shm.c`):
+/// reads at most 8,192 lines with a bounded line buffer (zero large-table allocation).
+/// Rejects truncated lines (missing `\n` or >= 1024B) or tables >= 8,192 entries by
+/// returning `(u32::MAX, u32::MAX)`.
+pub fn sample_conntrack_reader<R: BufRead>(mut reader: R) -> (u32, u32) {
+    let mut total = 0u32;
+    let mut offload = 0u32;
+    let mut line = String::with_capacity(256);
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(n) => {
+                if total >= 8192 || n >= 1024 || !line.ends_with('\n') {
+                    return (u32::MAX, u32::MAX);
+                }
+                total += 1;
+                if line.contains("[HW_OFFLOAD]") || line.contains("[OFFLOAD]") {
+                    offload += 1;
+                }
+            }
+            Err(_) => return (u32::MAX, u32::MAX),
+        }
+    }
+    (total, offload)
+}
+
+/// Convenience wrapper over [`sample_conntrack_reader`] for in-memory text fixtures.
+pub fn sample_conntrack_text(text: &str) -> (u32, u32) {
+    sample_conntrack_reader(std::io::Cursor::new(text.as_bytes()))
+}
+
+/// Parses `/proc/meminfo` for `(total_kb, used_kb, avail_kb)`.
+pub fn parse_meminfo_text(text: &str) -> (u32, u32, u32) {
+    let mut mtot = 0u32;
+    let mut mavail = 0u32;
+    let mut got = 0u8;
+    for line in text.lines() {
+        if got >= 2 {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            if let Some(num) = rest.split_ascii_whitespace().next() {
+                mtot = num.parse().unwrap_or(0);
+            }
+            got += 1;
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(num) = rest.split_ascii_whitespace().next() {
+                mavail = num.parse().unwrap_or(0);
+            }
+            got += 1;
+        }
+    }
+    let used = mtot.saturating_sub(mavail);
+    (mtot, used, mavail)
+}
+
+/// Parses `/proc/swaps` summing all zram devices into `(zram_total_kb, zram_used_kb)`.
+pub fn parse_swaps_text(text: &str) -> (u32, u32) {
+    let mut ztot = 0u32;
+    let mut zused = 0u32;
+    for line in text.lines() {
+        if !line.contains("zram") {
+            continue;
+        }
+        let mut parts = line.split_ascii_whitespace();
+        let (_dev, _ty, sz, su) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
+            _ => continue,
+        };
+        if let (Ok(s), Ok(u)) = (sz.parse::<u32>(), su.parse::<u32>()) {
+            ztot = ztot.saturating_add(s);
+            zused = zused.saturating_add(u);
+        }
+    }
+    (ztot, zused)
+}
+
+/// Computes live port `rx_bps` and `tx_bps` and updates `PortPrev`.
+pub fn compute_port_rates(prev: &mut PortPrev, rx_bytes: u64, tx_bytes: u64, now_ms: u64) -> (u64, u64) {
+    let mut rx_bps = 0u64;
+    let mut tx_bps = 0u64;
+    if prev.valid && now_ms > prev.sample_ms {
+        let dt_ms = now_ms - prev.sample_ms;
+        let drx = rx_bytes.saturating_sub(prev.rx_bytes);
+        let dtx = tx_bytes.saturating_sub(prev.tx_bytes);
+        rx_bps = drx.saturating_mul(8000) / dt_ms;
+        tx_bps = dtx.saturating_mul(8000) / dt_ms;
+    }
+    prev.rx_bytes = rx_bytes;
+    prev.tx_bytes = tx_bytes;
+    prev.sample_ms = now_ms;
+    prev.valid = true;
+    (rx_bps, tx_bps)
+}
+
+/// Parses a single strict `0` or `1` bit from ZX279201 key=value snapshot.
+pub fn parse_zx201_bit(buf: &str, key: &str) -> i32 {
+    match extract_kv_token(buf, key) {
+        Some("0") => 0,
+        Some("1") => 1,
+        _ => -1,
+    }
+}
+
+/// Populates ZX279201 companion link fields & `lan1` copper status in `st`
+/// (100% exact parity with `shm_sample_zx201` in `pon_shm.c` & `tests/pon/links.c`).
+pub fn sample_zx201_into(st: &mut zte_pon_shm, spi_links: Option<&str>, legacy: Option<&str>) {
+    let mut flags = 0u16;
+    let ready: i32;
+    let cpu: i32;
+    let phy: i32;
+
+    st.npu_zx201_id[0] = 0;
+
+    if let Some(buf) = spi_links {
+        let pll = parse_zx201_bit(buf, "cpu_10g_pll_locked");
+        let cdr = parse_zx201_bit(buf, "cpu_10g_cdr_locked");
+        let inner = parse_zx201_bit(buf, "innerport_xmac0_link");
+        let mac = parse_zx201_bit(buf, "rj45_xmac3_link");
+        let base = parse_zx201_bit(buf, "rj45_2500basex_pll_locked");
+
+        flags = ZTE_ZX201_SPI_LINKS;
+        ready = if pll >= 0 && cdr >= 0 && inner >= 0 {
+            1
+        } else {
+            -1
+        };
+        cpu = if ready == 1 {
+            i32::from(pll != 0 && cdr != 0 && inner != 0)
+        } else {
+            -1
+        };
+        if mac >= 0 && base >= 0 {
+            flags |= ZTE_ZX201_XMAC3_VALID;
+            if mac != 0 && base != 0 {
+                flags |= ZTE_ZX201_XMAC3_UP;
+            }
+        }
+        phy = parse_zx201_bit(buf, "rj45_link");
+
+        let lan = &mut st.ports[ZTE_ZX201_LAN1_INDEX];
+        lan.up = u8::from(phy == 1);
+        lan.speed_mbps = -1;
+        lan.duplex[0] = 0;
+        if phy == 1 {
+            if let Some(tok) = extract_kv_token(buf, "rj45_speed_mbps") {
+                if matches!(tok, "10" | "100" | "1000" | "2500") {
+                    lan.speed_mbps = tok.parse().unwrap_or(-1);
+                }
+            }
+            if let Some(tok) = extract_kv_token(buf, "rj45_duplex") {
+                if matches!(tok, "full" | "half") {
+                    copy_str_to_buf(&mut lan.duplex, tok);
+                }
+            }
+        }
+    } else if let Some(buf) = legacy {
+        ready = parse_zx201_bit(buf, "ready");
+        cpu = parse_zx201_bit(buf, "xmac2_10g_link");
+        phy = parse_zx201_bit(buf, "xmac3_phy_link");
+        if let Some(cid) = extract_kv_token(buf, "chip_id") {
+            copy_str_to_buf(&mut st.npu_zx201_id, cid);
+        }
+    } else {
+        ready = -1;
+        cpu = -1;
+        phy = -1;
+    }
+
+    st.npu_zx201_ready = u8::from(ready == 1);
+    st.npu_zx201_10g_link = u8::from(cpu == 1);
+    st.npu_zx201_phy_link = u8::from(phy == 1);
+    st.npu_zx201_flags = flags
+        | if ready >= 0 { ZTE_ZX201_READY_VALID } else { 0 }
+        | if cpu >= 0 { ZTE_ZX201_CPU_VALID } else { 0 }
+        | if phy >= 0 { ZTE_ZX201_PHY_VALID } else { 0 };
+}
+
+/// Copies `FttrStatus` into `zte_pon_shm` (100% parity with `shm_store_fttr` & `tests/pon/links.c`).
+pub fn store_fttr_into(st: &mut zte_pon_shm, ft: &FttrStatus) {
+    st.fttr_present = u8::from(ft.present);
+    st.fttr_flags = 0;
+    st.fttr_onu_online = 0;
+    st.fttr_onu_total = 0;
+    if !ft.present {
+        return;
+    }
+
+    copy_str_to_buf(&mut st.fttr_mode, &ft.mode);
+    copy_str_to_buf(&mut st.fttr_phase, &ft.miniolt_phase);
+    st.fttr_flags = ft.zx201.flags;
+    if ft.onu_counts_valid && ft.onu_online <= ft.onu_total {
+        st.fttr_flags |= ZTE_FTTR_COUNTS_VALID;
+        st.fttr_onu_online = ft.onu_online;
+        st.fttr_onu_total = ft.onu_total;
+    }
+    st.fttr_zx201_ready = u8::from(ft.zx201.ready);
+    st.fttr_zx201_chip_id = ft.zx201.chip_id;
+    st.fttr_pon_abs = u8::from(ft.zx201.pon_abs);
+    st.fttr_bob_rst_n = u8::from(ft.zx201.bob_reset_n);
+    st.fttr_tx_disable = u8::from(ft.zx201.tx_disable);
+    st.fttr_ctrl_en = u8::from(ft.zx201.fttr_ctrl_en);
+    st.fttr_die_temp_raw = ft.zx201.die_temp_raw;
+
+    st.fttr_bosa_present = u8::from(ft.bosa.present);
+    st.fttr_bosa_calibrated = u8::from(ft.bosa.calibrated);
+    st.fttr_bosa_valid_ddm = u8::from(ft.bosa.valid_ddm);
+    st.fttr_bosa_bus = if ft.bosa.i2c_bus >= 0 {
+        ft.bosa.i2c_bus as u8
+    } else {
+        1
+    };
+    st.fttr_bosa_addr = ft.bosa.i2c_addr as u16;
+    copy_str_to_buf(
+        &mut st.fttr_bosa_chip,
+        if ft.bosa.chip.is_empty() {
+            "UX3326S"
+        } else {
+            &ft.bosa.chip
+        },
+    );
+    copy_str_to_buf(&mut st.fttr_calib_part, &ft.bosa.calib_part);
+    st.fttr_raw_ddm = ft.bosa.raw_ddm;
+    if ft.bosa.valid_ddm {
+        st.fttr_temp_x100 = (ft.bosa.temp_c * 100.0).round() as i32;
+        st.fttr_vcc_mv = (ft.bosa.vcc_v * 1000.0).round() as i32;
+        st.fttr_bias_ua10 = (ft.bosa.tx_bias_ma * 100.0).round() as i32;
+        st.fttr_tx_dbm_x100 = (ft.bosa.tx_power_dbm * 100.0).round() as i32;
+        st.fttr_rx_dbm_x100 = (ft.bosa.rx_power_dbm * 100.0).round() as i32;
+    }
+}
+
+/// Decodes raw 10-byte upstream BOSA SFF-8472 A2h DDM registers and appends to the
+/// 60-point circular optical sparkline ring (100% exact parity with `shm_sample_optical`).
+pub fn push_optical_ddm_sample(st: &mut zte_pon_shm, a2: &[u8; 10], bus: i32) {
+    let temp_raw = i16::from_be_bytes([a2[0], a2[1]]);
+    let vcc_raw = u16::from_be_bytes([a2[2], a2[3]]);
+    let bias_raw = u16::from_be_bytes([a2[4], a2[5]]);
+    let tx_raw = u16::from_be_bytes([a2[6], a2[7]]);
+    let rx_raw = u16::from_be_bytes([a2[8], a2[9]]);
+
+    let tx_mw = (tx_raw as f64) * 0.0001;
+    let rx_mw = (rx_raw as f64) * 0.0001;
+    let tx_dbm = if tx_mw > 0.0001 {
+        10.0 * tx_mw.log10()
+    } else {
+        -40.0
+    };
+    let rx_dbm = if rx_mw > 0.0001 {
+        10.0 * rx_mw.log10()
+    } else {
+        -40.0
+    };
+    let rx_x100 = (rx_dbm * 100.0).round() as i32;
+    let tx_x100 = (tx_dbm * 100.0).round() as i32;
+
+    copy_str_to_buf(&mut st.opt_i2c_bus, &bus.to_string());
+    copy_str_to_buf(&mut st.opt_a2_status, "raw");
+    st.opt_valid_ddm = 1;
+    st.opt_temp_x100 = (((temp_raw as f64) / 256.0) * 100.0).round() as i32;
+    st.opt_vcc_mv = (((vcc_raw as u32) + 5) / 10) as i32;
+    st.opt_bias_ua10 = ((bias_raw as u32) / 5) as i32;
+    st.opt_tx_dbm_x100 = tx_x100;
+    st.opt_rx_dbm_x100 = rx_x100;
+
+    let rx_clamped = rx_x100.clamp(-32000, 32000) as i16;
+    let tx_clamped = tx_x100.clamp(-32000, 32000) as i16;
+    let head = (st.opt_ring_head as usize) % ZTE_PON_SHM_HIST_LEN;
+    st.rx_dbm_ring[head] = if st.rx_los != 0 {
+        ZTE_PON_SHM_DBM_INVALID
+    } else {
+        rx_clamped
+    };
+    st.tx_dbm_ring[head] = tx_clamped;
+    st.opt_ring_head = ((head + 1) % ZTE_PON_SHM_HIST_LEN) as u16;
+    if (st.opt_ring_count as usize) < ZTE_PON_SHM_HIST_LEN {
+        st.opt_ring_count += 1;
+    }
+}

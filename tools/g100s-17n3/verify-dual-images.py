@@ -23,11 +23,23 @@ COMPANION = "kmod-zte-zx279201"
 COMPANION_MODULES = ("spi-zx279133-ssp", "zx279201")
 AUTOLOAD = "etc/modules.d/29-zte-zx279201"
 BOOT = "etc/modules-boot.d/29-zte-zx279201"
-HELPERS = ("usr/sbin/zte-npu-status", "usr/sbin/zte-wifi7", "usr/sbin/zte-mru",
-           "usr/sbin/zte-pon-mgr", "usr/libexec/rpcd/luci.zte-pon", "etc/init.d/zte-pond",
+HELPERS = ("usr/libexec/rpcd/luci.zte-pon", "etc/init.d/zte-pond",
            "etc/init.d/cpufreq", "etc/init.d/g100s-lowlat")
 CORE = "usr/sbin/zte-core"
-CORE_LINKS = ("usr/sbin/sqm-npu-ctl", "usr/sbin/zte-ponctl")
+CORE_LINKS = (
+    "usr/sbin/sqm-npu-ctl", "usr/sbin/sqm-npu-autorate", "usr/sbin/npu-qos",
+    "usr/sbin/cpupin", "usr/sbin/client-limits",
+    "usr/sbin/zte-pond", "usr/sbin/zte-ponctl", "usr/sbin/zte-pon-calibrate",
+    "usr/sbin/zte-npu-status", "usr/sbin/zte-mru", "usr/sbin/zte-wifi7",
+    "usr/sbin/zte-pon-mgr", "usr/sbin/zte-iptv-ctl",
+    "usr/sbin/zte-iptv-omcproxy", "usr/sbin/zte-iptv-msd",
+)
+CORE_REL_LINKS = (
+    "usr/libexec/zx279133-wan-ports",
+    "usr/bin/zte-pondctl",
+    "usr/bin/pondctl",
+    "usr/bin/zx-sec-ctl",
+)
 WORLD_DIRS = (
     "usr/share", "usr/share/hostap", "usr/share/acl.d", "usr/share/luci", "usr/share/rpcd",
     "etc/hotplug.d", "etc/hotplug.d/firmware", "etc/board.d", "etc/rc.d", "etc/sysctl.d",
@@ -303,16 +315,23 @@ def check_ui_helpers(listing, read):
                 if row.endswith(" squashfs-root/" + name + " -> zte-core")]
         require(len(rows) == 1 and rows[0][:2] == ["lrwxrwxrwx", "0/0"],
                 f"Missing or incorrect zte-core symlink: {name}")
+    for name in CORE_REL_LINKS:
+        rows = [row.split() for row in listing.splitlines()
+                if row.endswith(" squashfs-root/" + name + " -> ../sbin/zte-core")]
+        require(len(rows) == 1 and rows[0][:2] == ["lrwxrwxrwx", "0/0"],
+                f"Missing or incorrect zte-core relative symlink: {name}")
     core_bin = read(CORE)
-    require(core_bin.startswith(b"\x7fELF"), "Invalid zte-core binary")
-    for marker in (b"alarm_loss", b"--if-active", b"/var/run/sqm-npu-time-synced",
-                   b"oam_churning_cnt", b"cpupin"):
-        require(marker in core_bin, f"Missing v1.4.4 feature in zte-core: {marker!r}")
+    require(len(core_bin) >= 64 and core_bin[:6] == b"\x7fELF\x02\x01" and
+            struct.unpack_from("<H", core_bin, 18)[0] == 183,
+            "Invalid aarch64 ELF64 zte-core binary")
+    require(b"ld-musl-aarch64.so.1" in core_bin, "zte-core must be dynamically linked against musl")
+    for marker in (b"ZTE_RS_ENGINE", b"alarm_loss", b"--if-active",
+                   b"/var/run/sqm-npu-time-synced", b"oam_churning_cnt", b"cpupin",
+                   b"zte-wifi7-v2", b"original_aps_ready", b"host_sync", b"zcam_used"):
+        require(marker in core_bin, f"Missing Rust/v1.4.4 feature in zte-core: {marker!r}")
+    require(b"-MLO" not in core_bin, "Legacy -MLO suffix marker found in zte-core")
     for name in HELPERS:
         require(read(name).startswith(b"#!"), f"Bad interpreter: {name}")
-    helper = read("usr/sbin/zte-wifi7")
-    require(b"zte-wifi7-v2" in helper and b"original_aps_ready" in helper and
-            b"-MLO" not in helper, "Legacy or incomplete MLO helper")
     expected = [b"mt7996e", b"zte_woe_en=1", b"zte_mld5_direct=1",
                 b"zte_mld5_all=1", b"zte_mld5_mlo=1", b"zte_mld2=1"]
     require(read("etc/modules.d/mt7996e").split() == expected,
@@ -344,10 +363,8 @@ def check_ui_helpers(listing, read):
             b"g100s-lowlat" in fw4_hotplug,
             "Missing zte-mld MLO, PON IRQ, or lowlat reload hook in 99-zte-wifi-fw4")
     defaults_95 = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    require(b"kmods/v1.4.4/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
-            "Missing v1.4.4 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
-    require(b"host_sync" in read("usr/sbin/zte-npu-status"),
-            "Missing host_sync zcam_used parser in zte-npu-status")
+    require(b"kmods/v1.5.0/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
+            "Missing v1.5.0 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
     sqm_js = read("www/luci-static/resources/view/network/zte-sqm.js")
     require(b"range(1,500)" in sqm_js and b"range(1,1000)" in sqm_js,
             "Missing autorate inc/dec range guards in zte-sqm.js")

@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zte-sys",
+    "crates/zte-sqm-helpers",
+    "crates/zte-npu-ctl",
+    "crates/zte-sqm-engine",
+    "crates/zte-sqm-ctl",
+    "crates/zte-hw-utils",
+    "crates/zte-iptv",
+    "crates/zte-pon-core",
+    "crates/zte-pon-omci",
+    "crates/zte-pon-mgr",
+    "crates/zte-core-bin",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "GPL-2.0-only"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = false

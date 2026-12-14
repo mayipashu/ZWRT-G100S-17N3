@@ -20,6 +20,9 @@ PKG_FILE_DEPENDS:=$(CURDIR)/files $(CURDIR)/patches
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/cmake.mk
 
+TARGET_CFLAGS += -flto=auto -ffunction-sections -fdata-sections
+TARGET_LDFLAGS += -flto=auto -Wl,--gc-sections -Wl,--as-needed
+
 define Package/usteer
   SECTION:=net
   CATEGORY:=Network

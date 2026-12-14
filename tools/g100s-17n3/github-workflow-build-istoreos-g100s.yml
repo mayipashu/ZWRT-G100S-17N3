@@ -7,9 +7,9 @@ on:
         description: Version baked into the APK feed URL (no tag will be created)
         type: choice
         required: true
-        default: v1.4.4
+        default: v1.5.0
         options:
-          - v1.4.4
+          - v1.5.0
       publish_kmods:
         description: Reserved for compatibility. This build accepts false only.
         type: boolean
@@ -39,8 +39,8 @@ jobs:
       - name: Validate build-only request
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" == v1.4.4 && "$PUBLISH_KMODS" == false ]] || {
-            echo "::error::Only v1.4.4 builds with publish_kmods=false are supported."
+          [[ "$RELEASE_TAG" == v1.5.0 && "$PUBLISH_KMODS" == false ]] || {
+            echo "::error::Only v1.5.0 builds with publish_kmods=false are supported."
             exit 1
           }
 
@@ -178,7 +178,7 @@ jobs:
       - name: Upload verified firmware and migration tools
         uses: actions/upload-artifact@v4
         with:
-          name: istoreos-g100-dual-v1.4.4
+          name: istoreos-g100-dual-v1.5.0
           path: ${{ runner.temp }}/g100-out/release/
           if-no-files-found: error
           compression-level: 0
@@ -187,7 +187,7 @@ jobs:
       - name: Upload the signed kernel repository
         uses: actions/upload-artifact@v4
         with:
-          name: istoreos-g100-kmods-v1.4.4
+          name: istoreos-g100-kmods-v1.5.0
           path: ${{ runner.temp }}/g100-out/kmods/
           if-no-files-found: error
           compression-level: 0

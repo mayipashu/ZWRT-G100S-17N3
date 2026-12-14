@@ -81,15 +81,22 @@ for name, compat in zip(sys.argv[4:], ("2.0", "1.0")):
         sys.exit(f"Bad metadata: {board}")
     with tarfile.open(path, "r:") as archive:
         offset = archive.getmember("sysupgrade-" + board + "/root").offset_data
-    def read(filename):
+    def read_bytes(filename):
         return subprocess.check_output(["unsquashfs", "-processors", "1", "-offset", str(offset),
-                                        "-cat", path, filename]).decode()
+                                        "-cat", path, filename])
+    def read(filename):
+        return read_bytes(filename).decode()
+    listing = subprocess.check_output(["unsquashfs", "-processors", "1", "-offset", str(offset),
+                                       "-lln", path], text=True)
     module = read("etc/modules.d/mt7996e").strip().split()
     if module != expected_module:
         sys.exit(f"Missing WOE autoload setting in {board}")
-    for helper in ("zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr"):
-        if not read("usr/sbin/" + helper).startswith("#!"):
-            sys.exit(f"Missing {helper} in {board}")
+    core_bin = read_bytes("usr/sbin/zte-core")
+    if not core_bin.startswith(b"\x7fELF\x02\x01") or b"ZTE_RS_ENGINE" not in core_bin:
+        sys.exit(f"Missing or non-Rust zte-core ELF in {board}")
+    for helper in ("zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl"):
+        if f" squashfs-root/usr/sbin/{helper} -> zte-core" not in listing:
+            sys.exit(f"Missing zte-core symlink for {helper} in {board}")
     db = read("lib/apk/db/installed")
     lines = []
     for entry in db.strip().split("\n\n"):
@@ -99,8 +106,8 @@ for name, compat in zip(sys.argv[4:], ("2.0", "1.0")):
         sys.exit(f"No build manifest matches {board}")
     (dest / (name + ".manifest")).write_text("\n".join(sorted(lines)) + "\n")
     defaults = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.4.4/packages.adb" not in defaults:
-        sys.exit(f"Missing v1.4.4 feed in {board}")
+    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.5.0/packages.adb" not in defaults:
+        sys.exit(f"Missing v1.5.0 feed in {board}")
 PY
 G100_VARIANT=464m "$tools/build-rescue-itb.sh" "$release/$s-transit-464m-initramfs.itb"
 G100_VARIANT=256m "$tools/build-rescue-itb.sh" "$release/$p-transit-initramfs.itb"
