@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zx-sec-ctl
 PKG_VERSION:=1.1
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 PKG_MAINTAINER:=OpenWrt ZTE Port <dev@openwrt.org>
 PKG_LICENSE:=GPL-2.0-only

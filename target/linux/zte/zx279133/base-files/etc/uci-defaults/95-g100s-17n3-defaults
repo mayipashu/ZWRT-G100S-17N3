@@ -27,12 +27,15 @@ if [ -x /etc/init.d/zram ]; then
 	/etc/init.d/zram enable 2>/dev/null || true
 fi
 
-# Default CPU dynamic frequency scaling (schedutil, capped at 1000 MHz for thermal/stability safety)
+# Default CPU dynamic frequency scaling (schedutil, 688..1200 MHz verified fixed-rail
+# OEM-parity range; 500..1200 MHz OPPs enabled in DTS, 1300/1400 MHz disabled)
 if [ -f /etc/config/cpufreq ]; then
 	[ -z "$(uci -q get cpufreq.@cpufreq[0].governor)" ] && \
 		uci -q set cpufreq.@cpufreq[0].governor='schedutil'
+	[ -z "$(uci -q get cpufreq.@cpufreq[0].minfreq)" ] && \
+		uci -q set cpufreq.@cpufreq[0].minfreq='688128'
 	[ -z "$(uci -q get cpufreq.@cpufreq[0].maxfreq)" ] && \
-		uci -q set cpufreq.@cpufreq[0].maxfreq='1000000'
+		uci -q set cpufreq.@cpufreq[0].maxfreq='1200000'
 	uci -q commit cpufreq
 	if [ -x /etc/init.d/cpufreq ]; then
 		/etc/init.d/cpufreq enable 2>/dev/null || true
@@ -182,7 +185,7 @@ fi
 
 # Update only the published G100 package URL. Preserve custom and disabled feeds.
 feed=/etc/apk/repositories.d/g100s-kmods.list
-url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.4.2/packages.adb
+url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.4.3/packages.adb
 # Local kernels have a different package ABI and a private test key.
 # Keep a previously configured release URL for rollback, but do not use
 # its r1 packages with a test kernel. Never edit other feeds or symlinks.

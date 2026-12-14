@@ -355,9 +355,11 @@ EOF
 cpu_config() {
 	if uci -q get cpufreq.global >/dev/null 2>&1; then
 		gov_key=cpufreq.global.governor0
+		min_key=cpufreq.global.minfreq0
 		max_key=cpufreq.global.maxfreq0
 	elif uci -q get 'cpufreq.@cpufreq[0]' >/dev/null 2>&1; then
 		gov_key='cpufreq.@cpufreq[0].governor'
+		min_key='cpufreq.@cpufreq[0].minfreq'
 		max_key='cpufreq.@cpufreq[0].maxfreq'
 	else
 		return 1
@@ -439,12 +441,13 @@ $totals
 EOF
 	fi
 
-	local tcp_cc tcp_avail="" gov_key="" max_key="" saved_gov="" saved_max=""
+	local tcp_cc tcp_avail="" gov_key="" min_key="" max_key="" saved_gov="" saved_min="" saved_max=""
 	if [ -f "$TCP_CFG" ] && [ -w "$TCP_CFG" ]; then
 		tcp_avail="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)"
 	fi
 	if cpu_config; then
 		saved_gov="$(uci -q get "$gov_key" || true)"
+		saved_min="$(uci -q get "$min_key" || true)"
 		saved_max="$(uci -q get "$max_key" || true)"
 	fi
 	tcp_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
@@ -527,7 +530,8 @@ EOF
 
 	printf '"system":{'
 	printf '"cpu_configurable":%s,' "$([ -n "$gov_key" ] && echo true || echo false)"
-	printf '"cpu_saved_gov":"%s","cpu_saved_max":"%s",' "$(json_escape "$saved_gov")" "$(json_escape "$saved_max")"
+	printf '"cpu_saved_gov":"%s","cpu_saved_min":"%s","cpu_saved_max":"%s",' \
+		"$(json_escape "$saved_gov")" "$(json_escape "$saved_min")" "$(json_escape "$saved_max")"
 	printf '"cpu_cur_khz":%d,' "${cpu_cur:-0}"
 	printf '"cpu_min_khz":%d,' "${cpu_min:-0}"
 	printf '"cpu_max_khz":%d,' "${cpu_max:-0}"
@@ -644,13 +648,16 @@ cmd_set_tcp_cc() {
 }
 
 cmd_set_cpufreq() {
-	local gov="${1:-}" max_khz="${2:-}" gov_key="" max_key=""
-	# Validate both arguments before changing either setting.
+	local gov="${1:-}" max_khz="${2:-}" min_khz="${3:-}"
+	local gov_key="" min_key="" max_key="" avail_freqs cur_min cur_max eff_min eff_max
+	# Validate all arguments before changing any setting.
 	cpu_config || exit 1
 	require_clean_config cpufreq
-	# A max-only change must not persist a transient runtime governor.
+	[ "$max_khz" = "-" ] && max_khz=""
+	[ "$min_khz" = "-" ] && min_khz=""
+	# A frequency-only change must not persist a transient runtime governor.
 	if [ "$gov" = "-" ]; then
-		[ -n "$max_khz" ] || exit 1
+		[ -n "$max_khz" ] || [ -n "$min_khz" ] || exit 1
 	else
 		case "$gov" in ""|*[!a-zA-Z0-9_-]*) exit 1 ;; esac
 		case " $(cat "$CPU_POL/scaling_available_governors") " in
@@ -658,29 +665,61 @@ cmd_set_cpufreq() {
 			*) echo "unsupported governor" >&2; exit 1 ;;
 		esac
 	fi
+	avail_freqs="$(cat "$CPU_POL/scaling_available_frequencies")" || exit 1
+	cur_min="$(cat "$CPU_POL/scaling_min_freq")" || exit 1
+	cur_max="$(cat "$CPU_POL/scaling_max_freq")" || exit 1
+	eff_min="$cur_min"
+	eff_max="$cur_max"
+	if [ -n "$min_khz" ]; then
+		case "$min_khz" in *[!0-9]*) exit 1 ;; esac
+		[ "$min_khz" -le 1200000 ] || exit 1
+		case " $avail_freqs " in
+			*" $min_khz "*) ;;
+			*) echo "unsupported frequency" >&2; exit 1 ;;
+		esac
+		eff_min="$min_khz"
+	fi
 	if [ -n "$max_khz" ]; then
 		case "$max_khz" in *[!0-9]*) exit 1 ;; esac
-		[ "$max_khz" -le 1000000 ] && [ "$max_khz" -ge "$(cat "$CPU_POL/scaling_min_freq")" ] || exit 1
-		case " $(cat "$CPU_POL/scaling_available_frequencies") " in
+		[ "$max_khz" -le 1200000 ] || exit 1
+		case " $avail_freqs " in
 			*" $max_khz "*) ;;
 			*) echo "unsupported frequency" >&2; exit 1 ;;
 		esac
+		eff_max="$max_khz"
+	fi
+	[ "$eff_min" -le "$eff_max" ] || { echo "min frequency exceeds max" >&2; exit 1; }
+	if [ -n "$max_khz" ] && [ "$max_khz" -gt "$cur_max" ]; then
+		printf '%s\n' "$max_khz" > "$CPU_POL/scaling_max_freq"
+		[ "$(cat "$CPU_POL/scaling_max_freq")" = "$max_khz" ] || exit 1
+		if [ -n "$min_khz" ]; then
+			printf '%s\n' "$min_khz" > "$CPU_POL/scaling_min_freq"
+			[ "$(cat "$CPU_POL/scaling_min_freq")" = "$min_khz" ] || exit 1
+		fi
+	else
+		if [ -n "$min_khz" ]; then
+			printf '%s\n' "$min_khz" > "$CPU_POL/scaling_min_freq"
+			[ "$(cat "$CPU_POL/scaling_min_freq")" = "$min_khz" ] || exit 1
+		fi
+		if [ -n "$max_khz" ]; then
+			printf '%s\n' "$max_khz" > "$CPU_POL/scaling_max_freq"
+			[ "$(cat "$CPU_POL/scaling_max_freq")" = "$max_khz" ] || exit 1
+		fi
 	fi
 	if [ "$gov" != "-" ]; then
 		printf '%s\n' "$gov" > "$CPU_POL/scaling_governor"
 		[ "$(cat "$CPU_POL/scaling_governor")" = "$gov" ] || exit 1
 	fi
-	if [ -n "$max_khz" ]; then
-		printf '%s\n' "$max_khz" > "$CPU_POL/scaling_max_freq"
-		[ "$(cat "$CPU_POL/scaling_max_freq")" = "$max_khz" ] || exit 1
-	fi
 	[ "$gov" = "-" ] || uci set "$gov_key=$gov"
+	[ -z "$min_khz" ] || uci set "$min_key=$min_khz"
 	[ -z "$max_khz" ] || uci set "$max_key=$max_khz"
 	uci commit cpufreq
 	[ "$gov" = "-" ] || [ "$(uci -q get "$gov_key")" = "$gov" ] || exit 1
+	[ -z "$min_khz" ] || [ "$(uci -q get "$min_key")" = "$min_khz" ] || exit 1
 	[ -z "$max_khz" ] || [ "$(uci -q get "$max_key")" = "$max_khz" ] || exit 1
-	printf '{"ok":true,"governor":"%s","max_khz":%s}\n' \
+	printf '{"ok":true,"governor":"%s","min_khz":%s,"max_khz":%s}\n' \
 		"$(json_escape "$(cat "$CPU_POL/scaling_governor" 2>/dev/null || echo unknown)")" \
+		"$(cat "$CPU_POL/scaling_min_freq" 2>/dev/null || echo 0)" \
 		"$(cat "$CPU_POL/scaling_max_freq" 2>/dev/null || echo 0)"
 }
 
@@ -689,9 +728,9 @@ case "${1:-status}" in
 	set-offload)  cmd_set_offload "${2:-}" ;;
 	set-fullcone) cmd_set_fullcone "${2:-}" ;;
 	set-tcp-cc)   cmd_set_tcp_cc "${2:-}" ;;
-	set-cpufreq)  cmd_set_cpufreq "${2:-}" "${3:-}" ;;
+	set-cpufreq)  cmd_set_cpufreq "${2:-}" "${3:-}" "${4:-}" ;;
 	*)
-		echo "Usage: zte-npu-status {status|set-offload <0|1>|set-fullcone <0|2>|set-tcp-cc <algorithm>|set-cpufreq <gov|-> [max_khz]}" >&2
+		echo "Usage: zte-npu-status {status|set-offload <0|1>|set-fullcone <0|2>|set-tcp-cc <algorithm>|set-cpufreq <gov|-> [max_khz|-] [min_khz|-]}" >&2
 		exit 1
 		;;
 esac

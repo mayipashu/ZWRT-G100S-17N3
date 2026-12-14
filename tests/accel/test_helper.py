@@ -39,7 +39,7 @@ esac
         self.write('etc/init.d/firewall', '#!/bin/sh\nexit 7\n', True)
         self.policy = 'sys/devices/system/cpu/cpufreq/policy0/'
         for key, value in [('available_governors', 'performance schedutil'),
-                           ('available_frequencies', '500000 1000000 1200000'),
+                           ('available_frequencies', '500000 688128 1000000 1100000 1200000 1300000'),
                            ('governor', 'schedutil'), ('min_freq', '500000'), ('max_freq', '1000000')]:
             self.write(self.policy + 'scaling_' + key, value + '\n')
 
@@ -301,19 +301,35 @@ channel 44 (5220 MHz), width: 160 MHz, center1: 5250 MHz
         for cmd in ('set-offload', 'set-fullcone'):
             self.assertEqual(self.invoke(cmd, '0').returncode, 7)
             self.assertNotEqual(self.invoke(cmd).returncode, 0)
-        for freq in ('1200000', '800000', 'bad'):
+        for freq in ('1300000', '800000', 'bad'):
             self.assertNotEqual(self.invoke('set-cpufreq', 'performance', freq).returncode, 0)
+        for bad_args in (('-',), ('-', '-', '-'), ('-', '688128', '1000000'),
+                         ('-', '-', '1200000'), ('-', '1200000', '1300000')):
+            self.assertNotEqual(self.invoke('set-cpufreq', *bad_args).returncode, 0)
         self.assertEqual((self.root / self.policy / 'scaling_governor').read_text(), 'schedutil\n')
         self.assertEqual(json.loads(self.invoke('set-cpufreq', 'performance', '500000').stdout),
-                         dict(ok=True, governor='performance', max_khz=500000))
+                         dict(ok=True, governor='performance', min_khz=500000, max_khz=500000))
+        # Raising both bounds past previous max (500000 -> 688128..1200000) writes max before min.
+        self.assertEqual(json.loads(self.invoke('set-cpufreq', 'schedutil', '1200000', '688128').stdout),
+                         dict(ok=True, governor='schedutil', min_khz=688128, max_khz=1200000))
+        # Lowering both bounds below previous min (688128..1200000 -> 500000..500000) writes min before max.
+        self.assertEqual(json.loads(self.invoke('set-cpufreq', '-', '500000', '500000').stdout),
+                         dict(ok=True, governor='schedutil', min_khz=500000, max_khz=500000))
 
     def test_native_cpu_persistence(self):
         self.write('cpufreq.@cpufreq[0].governor', 'performance\n')
-        self.assertEqual(self.invoke('set-cpufreq', '-', '500000').returncode, 0)
+        self.assertEqual(self.invoke('set-cpufreq', '-', '1200000', '688128').returncode, 0)
         sys = self.status()['system']
         self.assertEqual(sys['cpu_gov'], 'schedutil')
         self.assertEqual(sys['cpu_saved_gov'], 'performance')
-        self.assertEqual(sys['cpu_saved_max'], '500000')
+        self.assertEqual(sys['cpu_saved_min'], '688128')
+        self.assertEqual(sys['cpu_saved_max'], '1200000')
+        self.assertEqual((sys['cpu_min_khz'], sys['cpu_max_khz']), (688128, 1200000))
+        # Min-only update preserves saved governor and maxfreq.
+        self.assertEqual(self.invoke('set-cpufreq', '-', '-', '500000').returncode, 0)
+        sys = self.status()['system']
+        self.assertEqual((sys['cpu_saved_gov'], sys['cpu_saved_min'], sys['cpu_saved_max']),
+                         ('performance', '500000', '1200000'))
         self.write('dirty', '')
         self.assertNotEqual(self.invoke('set-cpufreq', 'performance').returncode, 0)
         self.assertNotEqual(self.invoke('set-offload', '1').returncode, 0)

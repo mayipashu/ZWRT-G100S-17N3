@@ -1,0 +1,346 @@
+From: ZWRT Maintainer <dev@zwrt.local>
+Subject: [PATCH] net: zx279133 & netfilter: backport Issue #183 kernel safety fixes
+
+Backport verified safety and correctness fixes from fxfall/ZWRT 6fa8fa7756 /
+852dd06bdc (#183) applicable to the G100S/G100P kernel tree:
+1. nf_flow_table_sqm: count HTTP Host domain matches under dpi_web instead of
+   dpi_sni.
+2. zx279133-np: align `first` before validating `first * 8 + 16 <= fw->size`
+   in PPU microcode preparation to avoid up to 24-byte OOB read on unaligned
+   firmware headers.
+3. zx279133-np/main: preserve ppu_sqm_ext_active if PC 2334 disarm fails, and
+   disarm active PPU SQM hooks before zx279133_qos_stop() and inside
+   zx279133_ppu_mcode_restore().
+4. zx279133-offload-api/main: hold np->access across eth usage in
+   zte_nppt_qos_op() (QUEUE_SPLIT) and zte_nppt_tun_op() (SET_CMD, preserving
+   canonical rtnl_lock -> np->access -> datapath_lock order).
+5. zx279133-offload & uapi: set ABI-compatible ZTE_NPU_FLOW_F_STAT_SHARED when
+   a flow record uses a shared stat_group counter.
+
+---
+--- a/net/netfilter/nf_flow_table_sqm.c
++++ b/net/netfilter/nf_flow_table_sqm.c
+@@ -3378,6 +3378,7 @@
+ 	bool pkt_from_lan = false, has_mac = false, lan_init, had_mark;
+ 	bool sq_en, split_en, pending_custom_l7 = false, pending_any_l7 = false;
+ 	bool tls_truncated = false;
++	bool is_http = false;
+ 	u8 *buf = this_cpu_ptr(nf_sqm_tls_scratch);
+ 	const u8 *p = NULL;
+ 	unsigned long now;
+@@ -3651,7 +3652,7 @@
+ 							host_buf, sizeof(host_buf),
+ 							&tls_truncated);
+ 		} else if (inspect_len >= 14 && p[0] != 0x16) {
+-			(void)nf_sqm_parse_http_req(
++			is_http = nf_sqm_parse_http_req(
+ 				p, inspect_len, uri_buf, sizeof(uri_buf), &uri_len,
+ 				host_buf, sizeof(host_buf), &host_len);
+ 		}
+@@ -3692,7 +3693,10 @@
+ 						       skb->len, true, now);
+ 			spin_unlock_bh(&sqm->lock);
+ 			nf_sqm_ct_tag_save(sqm, ct, mac_slot, mac_gen, cat_id, app_id);
+-			atomic64_inc(&sqm->dpi_sni);
++			if (is_http)
++				atomic64_inc(&sqm->dpi_web);
++			else
++				atomic64_inc(&sqm->dpi_sni);
+ 			WRITE_ONCE(ct->mark,
+ 				   nf_sqm_encode_final_mark(dq, df, dm | ect_flag));
+ 			return true;
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1549,7 +1549,10 @@
+ int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth);
+ int zx279133_tun_apply_cmd(struct zx279133_eth *eth, const char *buf,
+ 			   size_t count);
++int zx279133_tun_apply_cmd_rtnl(struct zx279133_eth *eth, const char *buf,
++				size_t count);
+ void zx279133_tun_schedule_refresh(struct zx279133_eth *eth);
++int zx279133_ppu_sqm_hooks_set(struct zx279133_eth *eth, bool arm);
+ int zx279133_np_sqm_runtime_sync(struct zx279133_eth *eth, bool enabled);
+ int zx279133_sqm_global_sync(bool enabled);
+ void zx279133_flow_offload_sqm_sync(struct zx279133_eth *eth, bool enabled);
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -6776,12 +6776,14 @@
+ 	return verify[slot] == expected ? 0 : -EIO;
+ }
+ 
+-static int zx279133_ppu_sqm_hooks_set(struct zx279133_eth *eth, bool arm)
++int zx279133_ppu_sqm_hooks_set(struct zx279133_eth *eth, bool arm)
+ {
+ 	u64 blk288[4], orig288[4];
+ 	u64 blk804[4], orig804[4];
+ 	u64 blk2332[4], orig2332[4];
+ 	bool wrote_288 = false, wrote_804 = false, wrote_2332 = false;
++	bool prev_active = READ_ONCE(eth->ppu_sqm_ext_active);
++	bool disarm_2332_ok = false;
+ 	unsigned int i;
+ 	u32 gate;
+ 	int ret = 0;
+@@ -6880,18 +6882,17 @@
+ 	/* Disarm path: unhook D-07 at PC 2334, drain, then restore PC 806/289. */
+ 	{
+ 		int r_sub;
+-		bool ret2332_ok = false;
+ 
+ 		r_sub = zx279133_ppu_sqm_write_checked(eth, 2332, orig2332, 2,
+ 						       orig2332[2]);
+ 		if (r_sub)
+ 			ret = r_sub;
+ 		else
+-			ret2332_ok = true;
++			disarm_2332_ok = true;
+ 
+ 		usleep_range(10, 20);
+ 
+-		if (ret2332_ok) {
++		if (disarm_2332_ok) {
+ 			r_sub = zx279133_ppu_sqm_write_checked(eth, 804, orig804,
+ 							       2, orig804[2]);
+ 			if (r_sub && !ret)
+@@ -6923,9 +6924,26 @@
+ 	if (!ret && arm) {
+ 		synchronize_rcu();
+ 		WRITE_ONCE(eth->ppu_sqm_ext_active, true);
+-	} else if (!arm || ret) {
++	} else if (arm && ret) {
+ 		WRITE_ONCE(eth->ppu_sqm_ext_active, false);
+-	}	return ret;
++	} else if (!arm) {
++		if (!disarm_2332_ok) {
++			/* PC 2334 hook could not be removed; preserve state so
++			 * callers do not treat a still-armed hook as disarmed.
++			 */
++			WRITE_ONCE(eth->ppu_sqm_ext_active, prev_active);
++			dev_warn(eth->dev,
++				 "PPU SQM disarm failed at PC 2334 (%d); hook remains active=%u\n",
++				 ret, prev_active);
++		} else {
++			WRITE_ONCE(eth->ppu_sqm_ext_active, false);
++			if (ret)
++				dev_warn(eth->dev,
++					 "PPU SQM disarm restored PC 2334 but PC 804/288 failed (%d)\n",
++					 ret);
++		}
++	}
++	return ret;
+ }
+ 
+ int zx279133_np_sqm_runtime_sync(struct zx279133_eth *eth, bool enabled)
+@@ -8511,11 +8529,13 @@
+ 
+ 	inst_num = get_unaligned_be32(fw->data + 8);
+ 	first = get_unaligned_be32(fw->data + 12);
+-	if (!first || first > ZX279133_MCODE_INST_NUM - 80 ||
++	if (!first || first > ZX279133_MCODE_INST_NUM - 80)
++		goto err_fw;
++	first = ALIGN(first, 4);
++	if (first > ZX279133_MCODE_INST_NUM - 80 ||
+ 	    first * 8 + 16 > fw->size || inst_num * 8 < 624 ||
+ 	    inst_num * 8 + 16 > fw->size)
+ 		goto err_fw;
+-	first = ALIGN(first, 4);
+ 	fw_crc = crc32_le(~0U, fw->data, fw->size) ^ ~0U;
+ 	hash = rx_hash && fw->size == 103456 && fw_crc == 0xef1d7647;
+ 	if (rx_hash && !hash)
+@@ -8768,6 +8788,8 @@
+ 
+ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+ {
++	if (READ_ONCE(eth->ppu_sqm_ext_active))
++		(void)zx279133_ppu_sqm_hooks_set(eth, false);
+ 	eth->ppu_prolog_active = false;
+ 	eth->ppu_usb_d22_loaded = false;
+ 	eth->ppu_mcode_prepared = false;
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -317,6 +317,8 @@
+ 	zx279133_xmac_set_enabled(eth, false);
+ 	zx279133_flow_offload_flush(eth);
+ 	zx279133_usb_on_hw_unprepare_locked(eth);
++	if (READ_ONCE(eth->ppu_sqm_ext_active))
++		(void)zx279133_ppu_sqm_hooks_set(eth, false);
+ 	zx279133_qos_stop(eth);
+ 	if (eth->xpcs_runtime_held)
+ 		zx279133_xpcs_set_bypass(eth, false);
+@@ -1111,8 +1113,8 @@
+ 	}
+ }
+ 
+-int zx279133_tun_apply_cmd(struct zx279133_eth *eth, const char *buf,
+-			   size_t count)
++int zx279133_tun_apply_cmd_rtnl(struct zx279133_eth *eth, const char *buf,
++				size_t count)
+ {
+ 	struct zx279133_tun_ctx *sync_old = NULL;
+ 	struct zx279133_tun_cfg next_cfg;
+@@ -1120,6 +1122,7 @@
+ 	unsigned int argc = 0, i;
+ 	int ret = 0;
+ 
++	ASSERT_RTNL();
+ 	if (!eth)
+ 		return -ENODEV;
+ 	if (eth->is_zx279132)
+@@ -1146,7 +1149,6 @@
+ 		goto out_free;
+ 	}
+ 
+-	rtnl_lock();
+ 	mutex_lock(&eth->datapath_lock);
+ 	next_cfg = eth->tun_cfg;
+ 
+@@ -1268,13 +1270,23 @@
+ 					  next_cfg.enabled ? NULL : &sync_old);
+ out_unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+-	rtnl_unlock();
+ 	if (sync_old) {
+ 		synchronize_rcu();
+ 		kfree(sync_old);
+ 	}
+ out_free:
+ 	kfree(text);
++	return ret;
++}
++
++int zx279133_tun_apply_cmd(struct zx279133_eth *eth, const char *buf,
++			   size_t count)
++{
++	int ret;
++
++	rtnl_lock();
++	ret = zx279133_tun_apply_cmd_rtnl(eth, buf, count);
++	rtnl_unlock();
+ 	return ret;
+ }
+ 
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -13,6 +13,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/kref.h>
+ #include <linux/ktime.h>
++#include <linux/rtnetlink.h>
+ #include <linux/rwsem.h>
+ #include <linux/zte_nppt_offload.h>
+ #include <linux/zte_nppt_woe.h>
+@@ -4088,41 +4089,45 @@
+ 	if (req->version && req->version != ZTE_NPU_CTL_VERSION)
+ 		return -EINVAL;
+ 
+-	mutex_lock(&np->access);
+-	eth = np->eth;
+-	if (!eth) {
+-		mutex_unlock(&np->access);
+-		return -ENODEV;
+-	}
+ 	if (req->op == ZTE_NPU_TUN_OP_SET_CMD) {
+ 		u32 clen = req->cmd_len;
+ 		char *kcmd;
+ 
+ 		if (req->flags != 0U || req->reserved0 != 0U ||
+-		    !clen || clen > ZTE_NPU_TUN_CMD_MAX) {
+-			mutex_unlock(&np->access);
++		    !clen || clen > ZTE_NPU_TUN_CMD_MAX)
+ 			return -EINVAL;
+-		}
+ 		kcmd = kmalloc(clen, GFP_KERNEL);
+-		if (!kcmd) {
+-			mutex_unlock(&np->access);
+-			return -ENOMEM;
+-		}
++		if (!kcmd)
++			return -ENOMEM;
+ 		memcpy(kcmd, req->cmd, clen);
+-		mutex_unlock(&np->access);
+-		ret = zx279133_tun_apply_cmd(eth, kcmd, clen);
++
++		/* Keep rtnl_lock -> np->access -> datapath_lock lock order. */
++		rtnl_lock();
++		mutex_lock(&np->access);
++		eth = np->eth;
++		if (!eth) {
++			mutex_unlock(&np->access);
++			rtnl_unlock();
++			memzero_explicit(kcmd, clen);
++			kfree(kcmd);
++			return -ENODEV;
++		}
++		ret = zx279133_tun_apply_cmd_rtnl(eth, kcmd, clen);
++		rtnl_unlock();
+ 		memzero_explicit(kcmd, clen);
+ 		kfree(kcmd);
+-		if (ret)
++		if (ret) {
++			mutex_unlock(&np->access);
+ 			return ret;
++		}
++	} else if (req->op == ZTE_NPU_TUN_OP_GET) {
+ 		mutex_lock(&np->access);
+ 		eth = np->eth;
+ 		if (!eth) {
+ 			mutex_unlock(&np->access);
+ 			return -ENODEV;
+ 		}
+-	} else if (req->op != ZTE_NPU_TUN_OP_GET) {
+-		mutex_unlock(&np->access);
++	} else {
+ 		return -EINVAL;
+ 	}
+ 
+@@ -4203,10 +4208,11 @@
+ 	if (req->op == ZTE_NPU_QOS_OP_SET_FLAGS) {
+ 		ret = 0;
+ 		mutex_lock(&np->access);
+-		eth = np->eth;
+-		mutex_unlock(&np->access);
+-		if (!eth)
++		if (!np->eth) {
++			mutex_unlock(&np->access);
+ 			return -ENODEV;
++		}
++		mutex_unlock(&np->access);
+ 		if (req->flags_mask & ZTE_NPU_QOS_F_SQM_ENABLED) {
+ 			ret = zx279133_qos_set_enabled(
+ 				!!(req->flags_val & ZTE_NPU_QOS_F_SQM_ENABLED));
+@@ -4214,8 +4220,15 @@
+ 				return ret;
+ 		}
+ 		if (req->flags_mask & ZTE_NPU_QOS_F_QUEUE_SPLIT) {
++			mutex_lock(&np->access);
++			eth = np->eth;
++			if (!eth) {
++				mutex_unlock(&np->access);
++				return -ENODEV;
++			}
+ 			ret = zx279133_qos_set_split_enabled(
+ 				eth, !!(req->flags_val & ZTE_NPU_QOS_F_QUEUE_SPLIT));
++			mutex_unlock(&np->access);
+ 		}
+ 		return ret;
+ 	}
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -3752,6 +3752,8 @@
+ 				    !zte_nppt_stats_read(o->np, entry->stat,
+ 							 &packets, &bytes)) {
+ 					r->flags |= ZTE_NPU_FLOW_F_HAS_STAT;
++					if (entry->stat_group)
++						r->flags |= ZTE_NPU_FLOW_F_STAT_SHARED;
+ 					r->packets = packets;
+ 					r->bytes = bytes;
+ 				}
+--- a/include/uapi/linux/zte_npu_ctl.h
++++ b/include/uapi/linux/zte_npu_ctl.h
+@@ -57,6 +57,7 @@
+ #define ZTE_NPU_FLOW_F_IN_DDR		(1U << 2)
+ #define ZTE_NPU_FLOW_F_HAS_STAT		(1U << 3)
+ #define ZTE_NPU_FLOW_F_POLICE_SET	(1U << 4)
++#define ZTE_NPU_FLOW_F_STAT_SHARED	(1U << 5)
+ 
+ struct zte_npu_flow_record {
+ 	__u8  key[16];

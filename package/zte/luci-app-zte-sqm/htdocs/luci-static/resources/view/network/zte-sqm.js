@@ -774,11 +774,26 @@ return view.extend({
 			]));
 		}
 
+		var arZoneMap = {
+			idle: '空闲恢复',
+			hold: '保持',
+			safe: '安全提速',
+			alarm: '拥塞降速',
+			alarm_ul: '上行拥塞',
+			alarm_dl: '下行拥塞',
+			alarm_loss: '丢包降速'
+		};
+		var arZone = ar.state ? (arZoneMap[ar.state] || ar.state) : '-';
+		var arIsAlarm = typeof ar.state === 'string' && ar.state.indexOf('alarm') === 0;
 		var arText = ar.running
-			? ('运行中 (' + (ar.state || '-') + ' · ' + (ar.rtt_ms == null ? '—' : ar.rtt_ms) + ' ms)')
+			? (arZone + ' · ' + (ar.rtt_ms == null ? '—' : ar.rtt_ms) + ' ms')
 			: '待机';
+		var arRates = [];
+		if (ar.running && Number(ar.ul_kbps) > 0) arRates.push('↑' + (Number(ar.ul_kbps) / 1000).toFixed(1) + 'M');
+		if (ar.running && Number(ar.dl_kbps) > 0) arRates.push('↓' + (Number(ar.dl_kbps) / 1000).toFixed(1) + 'M');
 		var arSub = ar.running
-			? ('基线 ' + (ar.base_ms != null ? ar.base_ms : '—') + ' ms · Δ ' + (ar.delta_ms != null ? ar.delta_ms : '—') + ' ms')
+			? ('基线 ' + (ar.base_ms != null ? ar.base_ms : '—') + ' ms · Δ ' + (ar.delta_ms != null ? ar.delta_ms : '—') + ' ms' +
+				(arRates.length ? (' · ' + arRates.join(' / ')) : ''))
 			: '启用 Autorate 且设定限速后生效';
 
 		var hitFilterDefs = [
@@ -806,7 +821,7 @@ return view.extend({
 				]),
 				E('div', { 'class': 'zont-kpi' }, [
 					E('div', { 'class': 'zont-kpi-label' }, '动态调速 (Autorate)'),
-					E('div', { 'class': 'zont-kpi-val is-md ' + (ar.running ? 'zont-ok' : 'zont-muted') }, arText),
+					E('div', { 'class': 'zont-kpi-val is-md ' + (ar.running ? (arIsAlarm ? 'zont-warn' : 'zont-ok') : 'zont-muted') }, arText),
 					E('div', { 'class': 'zont-kpi-sub' }, arSub)
 				])
 			]) : E('div', { 'class': 'zont-empty' }, 'SQM 状态不可用，请检查流控服务和访问权限。'),
@@ -1029,25 +1044,58 @@ return view.extend({
 			o.remove = function() {};
 		}
 
-		if (sys.cpu_configurable && sys.cpu_gov && sys.cpu_avail_govs && sys.cpu_avail_freqs && sys.cpu_max_khz > 0 && sys.cpu_max_khz <= 1000000 && Number(sys.cpu_saved_max || 0) <= 1000000) {
-			var availFreqs = String(sys.cpu_avail_freqs || '').trim().split(/\s+/).filter(Boolean);
-			o = s.taboption('accel', form.ListValue, '_npu_cpu_max', 'CPU 最高频率上限',
-				'显示保存的频率上限。只修改此项不会改变调频策略。');
-			availFreqs.forEach(function(f) {
-				if (Number(f) > 1000000 || Number(f) < Number(sys.cpu_min_khz)) return;
-				var mhz = Math.round(Number(f) / 1000);
-				o.value(f, mhz + ' MHz');
+		var CPU_FREQ_CAP_KHZ = 1200000;
+		if (sys.cpu_configurable && sys.cpu_gov && sys.cpu_avail_govs && sys.cpu_avail_freqs &&
+		    sys.cpu_max_khz > 0 && sys.cpu_max_khz <= CPU_FREQ_CAP_KHZ &&
+		    Number(sys.cpu_saved_max || 0) <= CPU_FREQ_CAP_KHZ &&
+		    Number(sys.cpu_saved_min || 0) <= CPU_FREQ_CAP_KHZ) {
+			var availFreqs = String(sys.cpu_avail_freqs || '').trim().split(/\s+/).filter(function(f) {
+				var khz = Number(f);
+				return khz > 0 && khz <= CPU_FREQ_CAP_KHZ;
 			});
-			var curMaxFreq = String(sys.cpu_saved_max || sys.cpu_max_khz);
+			var curMinFreq = String(sys.cpu_saved_min || sys.cpu_min_khz || '');
+			var curMaxFreq = String(sys.cpu_saved_max || sys.cpu_max_khz || '');
+			var cpuMinOpt, cpuMaxOpt;
+
+			if (curMinFreq && Number(curMinFreq) > 0) {
+				cpuMinOpt = s.taboption('accel', form.ListValue, '_npu_cpu_min', 'CPU 最低频率下限',
+					'限制空闲时的最低降频挡位（推荐 688 MHz 兼顾响应与低温）。只修改此项不会改变调频策略。');
+				availFreqs.forEach(function(f) {
+					cpuMinOpt.value(f, Math.round(Number(f) / 1000) + ' MHz');
+				});
+				if (availFreqs.indexOf(curMinFreq) === -1)
+					cpuMinOpt.value(curMinFreq, Math.round(Number(curMinFreq) / 1000) + ' MHz');
+				cpuMinOpt.rmempty = false;
+				cpuMinOpt.cfgvalue = function() {
+					var curSys = (self.formStatus && self.formStatus.system) || {};
+					return String(curSys.cpu_saved_min || curSys.cpu_min_khz || '');
+				};
+				cpuMinOpt.validate = function(sid, value) {
+					var maxV = (cpuMaxOpt && cpuMaxOpt.formvalue(sid)) || curMaxFreq;
+					return !value || !maxV || Number(value) <= Number(maxV) || '最低频率不得高于最高频率上限。';
+				};
+				cpuMinOpt.write = function(sid, value) { self.pendingSys.cpu_min = value; };
+				cpuMinOpt.remove = function() {};
+			}
+
+			cpuMaxOpt = s.taboption('accel', form.ListValue, '_npu_cpu_max', 'CPU 最高频率上限',
+				'显示保存的频率上限（最高支持 1200 MHz）。只修改此项不会改变调频策略。');
+			availFreqs.forEach(function(f) {
+				cpuMaxOpt.value(f, Math.round(Number(f) / 1000) + ' MHz');
+			});
 			if (curMaxFreq && availFreqs.indexOf(curMaxFreq) === -1)
-				o.value(curMaxFreq, Math.round(Number(curMaxFreq) / 1000) + ' MHz');
-			o.rmempty = false;
-			o.cfgvalue = function() {
+				cpuMaxOpt.value(curMaxFreq, Math.round(Number(curMaxFreq) / 1000) + ' MHz');
+			cpuMaxOpt.rmempty = false;
+			cpuMaxOpt.cfgvalue = function() {
 				var curSys = (self.formStatus && self.formStatus.system) || {};
 				return String(curSys.cpu_saved_max || curSys.cpu_max_khz);
 			};
-			o.write = function(sid, value) { self.pendingSys.cpu_max = value; };
-			o.remove = function() {};
+			cpuMaxOpt.validate = function(sid, value) {
+				var minV = (cpuMinOpt && cpuMinOpt.formvalue(sid)) || curMinFreq;
+				return !value || !minV || Number(value) >= Number(minV) || '最高频率上限不得低于最低频率。';
+			};
+			cpuMaxOpt.write = function(sid, value) { self.pendingSys.cpu_max = value; };
+			cpuMaxOpt.remove = function() {};
 		}
 
 		/* =====================================================================
@@ -1103,7 +1151,7 @@ return view.extend({
 
 		o = s.taboption('autorate', form.Value, 'autorate_reflectors', '延迟探测目标节点',
 			'以空格分隔的稳定公网 DNS/IP 地址。');
-		o.placeholder = '223.5.5.5 119.29.29.29 1.1.1.1';
+		o.placeholder = '223.5.5.5 119.29.29.29 114.114.114.114';
 
 		o = s.taboption('autorate', form.Value, 'autorate_inc_ms', '安全延迟增量上限 (ms)',
 			'当延迟增量低于此值时允许逐步恢复/提升速率。');
@@ -1122,13 +1170,12 @@ return view.extend({
 		var minPercent = o;
 
 		o = s.taboption('autorate', form.Value, 'autorate_max_pct', '最高限速比例 (%)',
-			'网络空闲时允许自动上浮的最高百分比。');
-		o.datatype = 'range(10,100)';
-		o.placeholder = '100';
-		// Legacy builds ship 105; the daemon clamps it to 100. Preserve it until edited.
+			'网络空闲或持续低延迟时允许自动上浮的最高百分比（默认 105%，上限 120%）。');
+		o.datatype = 'range(10,120)';
+		o.placeholder = '105';
 		o.cfgvalue = function(sid) {
 			var value = uci.get('sqm-npu', sid, 'autorate_max_pct');
-			return Number(value) > 100 ? '100' : value;
+			return Number(value) > 120 ? '120' : value;
 		};
 		o.validate = function(sid, value) {
 			var minimum = minPercent.formvalue(sid) || 35;
@@ -1334,12 +1381,18 @@ return view.extend({
 				});
 		}).then(function() {
 			var ps = self.pendingSys;
-			if (ps.cpu_gov !== undefined || ps.cpu_max !== undefined) {
+			if (ps.cpu_gov !== undefined || ps.cpu_max !== undefined || ps.cpu_min !== undefined) {
 				var args = ['set-cpufreq', ps.cpu_gov || '-'];
-				if (ps.cpu_max !== undefined) args.push(ps.cpu_max);
+				if (ps.cpu_min !== undefined) {
+					args.push(ps.cpu_max !== undefined ? ps.cpu_max : '-');
+					args.push(ps.cpu_min);
+				} else if (ps.cpu_max !== undefined) {
+					args.push(ps.cpu_max);
+				}
 				return submit('CPU 调频', args, function(off, sys) {
 					return (ps.cpu_gov === undefined || (sys.cpu_gov === ps.cpu_gov && sys.cpu_saved_gov === ps.cpu_gov)) &&
-						(ps.cpu_max === undefined || (String(sys.cpu_max_khz) === ps.cpu_max && sys.cpu_saved_max === ps.cpu_max));
+						(ps.cpu_max === undefined || (String(sys.cpu_max_khz) === ps.cpu_max && sys.cpu_saved_max === ps.cpu_max)) &&
+						(ps.cpu_min === undefined || (String(sys.cpu_min_khz) === ps.cpu_min && sys.cpu_saved_min === ps.cpu_min));
 				});
 			}
 		}).then(function() {

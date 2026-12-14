@@ -3,6 +3,33 @@
 import { readfile, realpath, lsdir } from "fs";
 import * as nl80211 from "nl80211";
 
+function read_board_wlan() {
+	let raw = readfile("/etc/board.json");
+	let parsed;
+	if (raw) {
+		try {
+			parsed = json(raw);
+		} catch (e) {
+			parsed = null;
+		}
+	}
+	if (!parsed || type(parsed) != "object" || !parsed.model || !parsed.network) {
+		system(["logger", "-t", "wifi-utils", "-p", "daemon.warn",
+			"/etc/board.json missing or incomplete, attempting recovery"]);
+		system(["/bin/board_detect", "/etc/board.json"]);
+		system(["/usr/share/hostap/wifi-detect.uc"]);
+		raw = readfile("/etc/board.json");
+		if (raw) {
+			try {
+				parsed = json(raw);
+			} catch (e) {
+				parsed = null;
+			}
+		}
+	}
+	return (parsed && type(parsed) == "object") ? parsed.wlan : null;
+}
+
 function phy_filename(phy, name) {
 	return `/sys/class/ieee80211/${phy}/${name}`;
 }
@@ -37,7 +64,7 @@ function find_phy_by_macaddr(phys, macaddr) {
 }
 
 function rename_phy_by_name(phys, name, rename) {
-	let data = json(readfile("/etc/board.json")).wlan;
+	let data = read_board_wlan();
 	if (!data)
 		return;
 
@@ -70,7 +97,7 @@ function find_phy_by_path(phys, path) {
 	if (!name)
 		return;
 
-	let data = json(readfile("/etc/board.json")).wlan;
+	let data = read_board_wlan();
 	if (!data || data[name])
 		return name;
 

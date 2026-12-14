@@ -384,7 +384,6 @@
 			zte,usb-port = <0>;
 			#address-cells = <1>;
 			#size-cells = <0>;
-			dma-coherent;
 			status = "disabled";
 
 			usb2_port1: port@1 {
@@ -407,7 +406,6 @@
 			zte,usb-port = <1>;
 			#address-cells = <1>;
 			#size-cells = <0>;
-			dma-coherent;
 			status = "disabled";
 
 			usb3_port1: port@1 {

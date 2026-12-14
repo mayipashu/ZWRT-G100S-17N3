@@ -1263,10 +1263,16 @@ void zte_pond_format_status_json(const struct zte_pond_ctx *ctx,
 	sb_appendf(sb, ",\"omcc_version\":%u", (unsigned int)ctx->cfg.omcc_ver);
 	sb_puts(sb, ",\"oam_profile\":");
 	sb_put_json_str(sb, ctx->cfg.oam_profile);
+	sb_puts(sb, ",\"epon_auth_mode\":");
+	sb_put_json_str(sb, ctx->cfg.epon_auth_mode[0] ? ctx->cfg.epon_auth_mode : "auto");
 	sb_appendf(sb, ",\"oam_discovery_complete\":%s",
 		   ctx->oam_discovery_complete ? "true" : "false");
 	sb_appendf(sb, ",\"oam_ctc_supported\":%s",
 		   ctx->oam_ctc_supported ? "true" : "false");
+	sb_appendf(sb, ",\"oam_ctc_version\":\"0x%02x\"",
+		   (unsigned int)ctx->oam_ctc_version);
+	sb_appendf(sb, ",\"oam_churning_cnt\":%u",
+		   (unsigned int)ctx->oam_churning_cnt);
 	sb_appendf(sb, ",\"loid_configured\":%s",
 		   ctx->cfg.loid[0] ? "true" : "false");
 
@@ -1308,9 +1314,11 @@ void zte_pond_format_status_json(const struct zte_pond_ctx *ctx,
 	{
 		size_t used_mibs = 0, mi;
 
-		for (mi = 0; mi < ctx->mib_count; mi++) {
-			if (ctx->mibs[mi].used)
-				used_mibs++;
+		if (!is_epon) {
+			for (mi = 0; mi < ctx->mib_count; mi++) {
+				if (ctx->mibs[mi].used)
+					used_mibs++;
+			}
 		}
 		sb_appendf(sb, ",\"mib_count\":%zu", used_mibs);
 	}

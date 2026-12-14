@@ -137,7 +137,10 @@ preinit_config_board() {
 		json_select ..
 	json_select ..
 
-	[ -n "$device" -o -n "$ports" ] || return
+	[ -n "$device" -o -n "$ports" ] || {
+		json_cleanup
+		return
+	}
 
 	# swconfig uses $device and DSA uses ports
 	[ -z "$ports" ] && {
@@ -160,6 +163,8 @@ preinit_config_board() {
 		# trim any vlan modifiers like :t
 		ifname=${ifname%\:*}
 	fi
+
+	json_cleanup
 
 	pi_ifname=$ifname
 

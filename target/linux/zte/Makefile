@@ -7,11 +7,11 @@ BOARDNAME:=ZTE SoCs
 SUBTARGETS:=zx279133
 FEATURES:=dt gpio ramdisk cpiogz squashfs usb nand pci pcie
 KERNEL_PATCHVER:=7.3
-# mt7996e now imports the paired per-link WOE API and PS handoff epoch
-# helpers from npu.ko; zx279201.ko now enforces the FPP GPON 0x030400
-# laser-safety interlock. Kernel config hashes alone do not distinguish it
-# from the previous modules.
-LINUX_RELEASE:=8
+# mt7996e imports the paired per-link WOE API and PS handoff epoch helpers
+# from npu.ko; zx279201.ko enforces the FPP GPON 0x030400 laser-safety
+# interlock; v1.4.3 adds IDM RX page_pool quarantine (767), Issue #183 NPU/SQM
+# safety fixes + ZTE_NPU_FLOW_F_STAT_SHARED (768), and USB xHCI/r8152 hardening.
+LINUX_RELEASE:=9
 
 DEVICE_TYPE:=basic
 

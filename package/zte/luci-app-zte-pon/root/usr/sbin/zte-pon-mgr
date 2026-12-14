@@ -419,6 +419,10 @@ has_dual_bob_optics() {
 
 has_symmetric_10g_optics() {
 	local dt_dir="" chip=""
+	if command -v uci >/dev/null 2>&1 &&
+	   [ "$(uci -q get pon.main.symmetric_10g 2>/dev/null)" = "1" ]; then
+		return 0
+	fi
 	dt_dir="$(find_pon_dt_dir || true)"
 	if [ -n "$dt_dir" ] && [ -e "$dt_dir/zte,symmetric-10g-bosa" ]; then
 		return 0

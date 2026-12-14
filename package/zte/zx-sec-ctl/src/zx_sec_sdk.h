@@ -65,6 +65,11 @@ static inline int zx_sec_open(struct zx_sec_handle *h, uint32_t req_arena_size)
 		h->fd = -1;
 		return -EPROTO;
 	}
+	if (req_arena_size > 0 && h->info.arena_size < req_arena_size) {
+		close(h->fd);
+		h->fd = -1;
+		return -ENOSPC;
+	}
 
 	map = mmap(NULL, h->info.arena_size, PROT_READ | PROT_WRITE,
 		   MAP_SHARED, h->fd, 0);

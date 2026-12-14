@@ -5,8 +5,13 @@ import * as uci from 'uci';
 const bands_order = [ "60G", "6G", "5G", "2G" ];
 const htmode_order = [ "EHT", "HE", "VHT", "HT" ];
 
-let board = json(readfile("/etc/board.json"));
-if (!board.wlan)
+let board;
+try {
+	board = json(readfile("/etc/board.json"));
+} catch (e) {
+	board = null;
+}
+if (!board?.wlan)
 	exit(0);
 
 let idx = 0;

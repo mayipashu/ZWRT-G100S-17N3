@@ -64,14 +64,22 @@ const text = node => JSON.stringify(node);
 		assert.notEqual(fields.wan_weights.validate('wan', weights), true);
 	assert.notEqual(fields.upload.validate('wan', '63'), true);
 	assert.equal(fields.upload.validate('wan', '0'), true);
+	assert.equal(fields.autorate_reflectors.placeholder, '223.5.5.5 119.29.29.29 114.114.114.114');
+	assert.equal(src.includes('1.1.1.1'), false, 'zte-sqm.js must not contain hardcoded 1.1.1.1');
 	config = { enabled: '1', autorate_max_pct: '105', autorate_min_pct: '80',
 		ds_bt_mode: 'strict', profile: 'esports', sensitivity: 'low' };
 	assert.equal(fields.profile.cfgvalue('wan'), 'smart');
 	assert.equal(fields.ds_bt_mode.cfgvalue('wan'), 'auto');
 	assert.equal(fields.sensitivity.cfgvalue('wan'), 'medium');
-	assert.equal(fields.autorate_max_pct.cfgvalue('wan'), '100');
+	assert.equal(fields.autorate_max_pct.cfgvalue('wan'), '105');
+	assert.equal(fields.autorate_max_pct.placeholder, '105');
+	assert.equal(fields.autorate_max_pct.datatype, 'range(10,120)');
 	assert.notEqual(fields.autorate_max_pct.validate('wan', '70'), true);
-	assert.equal(config.autorate_max_pct, '105');
+	config.autorate_max_pct = '130';
+	assert.equal(fields.autorate_max_pct.cfgvalue('wan'), '120');
+	page.sqmData = { available: true, config: { policy_gen: 2, wan_dev: 'pon' }, queues: [],
+		autorate: { running: true, state: 'alarm_ul', rtt_ms: 28.4, base_ms: 11.2, delta_ms: 17.2, ul_kbps: 42000, dl_kbps: 850000 } };
+	assert.match(text(page.buildLiveStatusNode()), /上行拥塞 · 28.4 ms.*基线 11.2 ms · Δ 17.2 ms · ↑42.0M \/ ↓850.0M/);
 	assert.match(text(page.buildLinkStatus()), /ZX279201 状态不可用/);
 	page.npuData = { offload: { zx279201_ready: true, zx279201_10g_link: true,
 		zx279201_2500basex_link: true, zx279201_phy_link: true,
@@ -171,21 +179,46 @@ const text = node => JSON.stringify(node);
 	assert.match(notices.at(-1)[1], /回读/);
 	assert.deepEqual(calls.splice(0), ['set-offload 1']);
 	data.system = { cpu_gov: 'performance', cpu_saved_gov: 'schedutil', cpu_configurable: true,
-		cpu_avail_govs: 'performance schedutil', cpu_avail_freqs: '500000 1000000',
-		cpu_min_khz: 500000, cpu_max_khz: 1000000, cpu_saved_max: '1000000' };
+		cpu_avail_govs: 'performance schedutil', cpu_avail_freqs: '500000 688128 1000000 1100000 1200000 1300000',
+		cpu_min_khz: 688128, cpu_saved_min: '688128', cpu_max_khz: 1200000, cpu_saved_max: '1200000' };
 	data.offload.tcp_cc = 'reno';
 	data.offload.tcp_available = 'reno cubic';
 	await page.render({ npu: data });
 	assert.deepEqual(Object.keys(fields._npu_tcp_cc.choices), ['reno', 'cubic']);
 	assert.equal(fields._npu_cpu_gov.cfgvalue(), 'schedutil');
-	edits = { _npu_cpu_max: '500000' };
-	data.system.cpu_max_khz = 500000;
+	assert.equal(fields._npu_cpu_min.cfgvalue(), '688128');
+	assert.equal(fields._npu_cpu_max.cfgvalue(), '1200000');
+	assert.deepEqual(Object.keys(fields._npu_cpu_max.choices), ['500000', '688128', '1000000', '1100000', '1200000']);
+	assert.deepEqual(Object.keys(fields._npu_cpu_min.choices), ['500000', '688128', '1000000', '1100000', '1200000']);
+	assert.notEqual(fields._npu_cpu_min.validate('wan', '1200000'), '最低频率不得高于最高频率上限。');
+	config._npu_cpu_max = '1000000';
+	config._npu_cpu_min = '688128';
+	assert.notEqual(fields._npu_cpu_min.validate('wan', '1200000'), true);
+	assert.notEqual(fields._npu_cpu_max.validate('wan', '500000'), true);
+	edits = { _npu_cpu_max: '1000000' };
+	data.system.cpu_max_khz = 1000000;
 	await page.handleSaveApply();
-	assert.deepEqual(calls.splice(0), ['set-cpufreq - 500000']);
+	assert.deepEqual(calls.splice(0), ['set-cpufreq - 1000000']);
 	assert.match(notices.at(-1)[1], /回读/);
-	data.system.cpu_saved_max = '500000';
+	data.system.cpu_saved_max = '1000000';
 	await page.handleSaveApply();
-	assert.deepEqual(calls.splice(0), ['set-cpufreq - 500000']);
+	assert.deepEqual(calls.splice(0), ['set-cpufreq - 1000000']);
+	assert.equal(notices.at(-1)[0], 'info');
+	edits = { _npu_cpu_min: '500000' };
+	data.system.cpu_min_khz = 500000;
+	data.system.cpu_saved_min = '500000';
+	await page.handleSaveApply();
+	assert.deepEqual(calls.splice(0), ['set-cpufreq - - 500000']);
+	assert.equal(notices.at(-1)[0], 'info');
+	edits = { _npu_cpu_gov: 'schedutil', _npu_cpu_max: '1200000', _npu_cpu_min: '688128' };
+	data.system.cpu_gov = 'schedutil';
+	data.system.cpu_saved_gov = 'schedutil';
+	data.system.cpu_max_khz = 1200000;
+	data.system.cpu_saved_max = '1200000';
+	data.system.cpu_min_khz = 688128;
+	data.system.cpu_saved_min = '688128';
+	await page.handleSaveApply();
+	assert.deepEqual(calls.splice(0), ['set-cpufreq schedutil 1200000 688128']);
 	assert.equal(notices.at(-1)[0], 'info');
 	edits = {};
 	changes = { firewall: [{}], 'sqm-npu': [{}] };

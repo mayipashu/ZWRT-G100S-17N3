@@ -153,6 +153,31 @@ class ReleaseTests(unittest.TestCase):
         with self.subTest(case="g100s_pool_overlap"), self.assertRaises(ValueError):
             VERIFY["check_datapath"]({**g100s, "/reserved-memory/overlap": {"reg": struct.pack(">QQ", 0x95100000, 0x1000)}})
 
+    def test_cpufreq_dt(self):
+        ph_opp = struct.pack(">I", 77)
+        valid = {
+            **{f"/opp-table-cpu/opp-{hz}": {"opp-hz": struct.pack(">Q", hz)}
+               for hz in (500000000, 688128000, 900000000, 1000000000, 1100000000, 1200000000)},
+            "/opp-table-cpu/opp-1300000000": {"status": b"disabled\0"},
+            "/opp-table-cpu/opp-1400000000": {"status": b"disabled\0"},
+            "/cpus/cpu@0": {"operating-points-v2": ph_opp},
+            "/cpus/cpu@1": {"operating-points-v2": ph_opp},
+            "/soc/regulator-cpu": {"status": b"disabled\0"},
+            "/soc/pwm@14f10000": {"status": b"disabled\0"},
+            "/soc/i2c@14f04000": {"status": b"okay\0"},
+        }
+        VERIFY["check_cpufreq_dt"](valid)
+        with self.subTest(case="opp_1200_disabled"), self.assertRaises(ValueError):
+            VERIFY["check_cpufreq_dt"]({**valid, "/opp-table-cpu/opp-1200000000": {"status": b"disabled\0"}})
+        with self.subTest(case="opp_1300_enabled"), self.assertRaises(ValueError):
+            VERIFY["check_cpufreq_dt"]({**valid, "/opp-table-cpu/opp-1300000000": {"status": b"okay\0"}})
+        with self.subTest(case="fake_cpu_supply"), self.assertRaises(ValueError):
+            VERIFY["check_cpufreq_dt"]({**valid, "/cpus/cpu@0": {"operating-points-v2": ph_opp, "cpu-supply": ph_opp}})
+        with self.subTest(case="pwm_enabled"), self.assertRaises(ValueError):
+            VERIFY["check_cpufreq_dt"]({**valid, "/soc/pwm@14f10000": {"status": b"okay\0"}})
+        with self.subTest(case="i2c1_disabled"), self.assertRaises(ValueError):
+            VERIFY["check_cpufreq_dt"]({**valid, "/soc/i2c@14f04000": {"status": b"disabled\0"}})
+
     def test_debug_npu(self):
         required = b"".join(
             s + b"\0"
@@ -173,9 +198,11 @@ class ReleaseTests(unittest.TestCase):
         for name in VERIFY["CORE_LINKS"]:
             listing += f"\nlrwxrwxrwx 0/0 8 2026-01-01 00:00 squashfs-root/{name} -> zte-core"
         files = {name: b"#!/bin/sh\n" for name in helpers}
-        files[VERIFY["CORE"]] = b"\x7fELF"
+        files[VERIFY["CORE"]] = b"\x7fELF alarm_loss --if-active /var/run/sqm-npu-time-synced oam_churning_cnt"
         files["usr/sbin/zte-wifi7"] += b"zte-wifi7-v2 original_aps_ready"
-        files["etc/init.d/cpufreq"] += b"scaling_max_freq"
+        files["etc/init.d/cpufreq"] += b"scaling_max_freq scaling_min_freq 1200000"
+        files["etc/hotplug.d/ntp/30-sqm-npu-time-synced"] = b"date +%s > /var/run/sqm-npu-time-synced\n"
+        files["etc/config/sqm-npu"] = b"option autorate_reflectors '223.5.5.5 119.29.29.29 114.114.114.114'\n"
         files["etc/modules.d/mt7996e"] = b"mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1\n"
         files["etc/uci-defaults/96-g100s-wifi-mesh"] = b"factory_eht160"
         files["etc/uci-defaults/97-g100-zx201-conduit"] = b"network.zx201_conduit"
@@ -271,25 +298,25 @@ class ReleaseTests(unittest.TestCase):
 
     def test_lan1_manifest(self):
         _, packages = self.companion_fixture()
-        packages["kernel"] = "7.3.8~" + "a" * 32 + "-r8"
-        packages["kmod-zte-zx279201"] = "7.3.8-r8"
+        packages["kernel"] = "7.3.8~" + "a" * 32 + "-r9"
+        packages["kmod-zte-zx279201"] = "7.3.8-r9"
         for name, ver in (
             ("kmod-mt7996e", "7.3.8.2026.03.19~39c960c3-r16"),
-            ("kmod-zte-npu", "7.3.8-r8"),
-            ("kmod-zte-npu-pon", "7.3.8-r8"),
+            ("kmod-zte-npu", "7.3.8-r9"),
+            ("kmod-zte-npu-pon", "7.3.8-r9"),
             ("kmod-mac80211", "7.3.8.6.18.55-r10"),
             ("wpad-openssl", "2025.08.26-r9"),
             ("usteer", "2025.10.04-r4"),
-            ("zte-core", "1.0.0-r13"),
+            ("zte-core", "1.3-r14"),
             ("zte-miniolt", "1.0.0-r3"),
-            ("kmod-npu-tun", "7.3.8-r8"),
-            ("luci-app-zte-pon", "4.0.0-r5"),
-            ("luci-app-zte-sqm", "2.1.0-r8"),
+            ("kmod-npu-tun", "7.3.8-r9"),
+            ("luci-app-zte-pon", "4.0.0-r6"),
+            ("luci-app-zte-sqm", "2.1.0-r9"),
             ("luci-app-zte-roam", "1.0.0-r3"),
-            ("luci-app-zte-iptv", "2.0.0-r10"),
+            ("luci-app-zte-iptv", "2.0.0-r11"),
             ("zte-iptv-omcproxy", "1.0.0-r3"),
-            ("sqm-npu-policy", "26"),
-            ("zte-pon-tools", "1.0.0-r10"),
+            ("sqm-npu-policy", "27"),
+            ("zte-pon-tools", "2.1-r11"),
             ("zte-iptv-msd", "1.0.0-r4"),
         ):
             packages[name] = ver

@@ -1,0 +1,82 @@
+From: ZWRT Maintainer <dev@zwrt.local>
+Subject: [PATCH] net: zx279133: quarantine stale IDM RX page_pool entries
+
+Backport IDM RX page_pool quarantine from fxfall/ZWRT ec58a18d62 (#188/#189):
+validate page_pool signature, owning pool pointer (rx_page_pool or
+lan_rx_page_pool), and pp_ref_count >= 1 in __zx279133_idm_rx_take_buffer()
+and zx279133_idm_rx_put_active_pages() so stale/buddy pages are quarantined
+instead of corrupting vmemmap.
+
+---
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -93,6 +93,22 @@
+ static struct page_pool *zx279133_rx_page_pool(struct page *page)
+ {
+ 	return netmem_get_pp(page_to_netmem(page));
++}
++
++static bool zx279133_rx_page_is_ours(const struct zx279133_eth *eth,
++				     struct page *page)
++{
++	struct page_pool *pp;
++	netmem_ref netmem;
++
++	if (unlikely(!page || !page_pool_page_is_pp(page)))
++		return false;
++	netmem = page_to_netmem(page);
++	pp = netmem_get_pp(netmem);
++	if (unlikely(!pp ||
++		     (pp != eth->rx_page_pool && pp != eth->lan_rx_page_pool)))
++		return false;
++	return atomic_long_read(netmem_get_pp_ref_count_ref(netmem)) >= 1;
+ }
+ 
+ static void zx279133_rx_recycle_page(struct page *page)
+@@ -299,13 +315,26 @@
+ 				if (dma == xsk_buff_xdp_get_dma(buffer->xdp))
+ 					return true;
+ 				xsk_buff_free(buffer->xdp);
+-			} else if (dma == page_pool_get_dma_addr(buffer->page) +
++			} else if (likely(zx279133_rx_page_is_ours(eth,
++								   buffer->page)) &&
++				   dma == page_pool_get_dma_addr(buffer->page) +
+ 					  ZX279133_IDM_RX_PAYLOAD_OFFSET) {
+ 				return true;
+ 			} else {
+-				zx279133_rx_recycle_page(buffer->page);
++				struct page *p = buffer->page;
++				bool ours = zx279133_rx_page_is_ours(eth, p);
++
++				netdev_err_once(eth->ndev,
++						"quarantined stale RX page map entry (dma=%pad key=%#x is_pp=%d ours=%d)\n",
++						&dma, key,
++						p ? page_pool_page_is_pp(p) : 0,
++						ours);
++				if (ours &&
++				    (page_pool_get_dma_addr(p) & PAGE_MASK) ==
++				    (dma & PAGE_MASK))
++					zx279133_rx_recycle_page(p);
+ 			}
+-			/* The buffer is released; the caller must not use it. */
++			/* The buffer is released or quarantined; the caller must not use it. */
+ 			WARN_ON_ONCE(1);
+ 			memset(buffer, 0, sizeof(*buffer));
+ 			return false;
+@@ -2476,8 +2505,15 @@
+ 			continue;
+ 		if (entry->xsk)
+ 			xsk_buff_free(entry->xdp);
+-		else
++		else if (likely(zx279133_rx_page_is_ours(eth, entry->page)) &&
++			 zx279133_idm_rx_page_key(
++				 page_pool_get_dma_addr(entry->page) +
++				 ZX279133_IDM_RX_PAYLOAD_OFFSET) == entry->key)
+ 			zx279133_rx_recycle_page(entry->page);
++		else
++			netdev_err_once(eth->ndev,
++					"skipped stale RX page on teardown (slot=%u key=%#x)\n",
++					i, entry->key);
+ 		entry->page = NULL;
+ 		entry->key = 0;
+ 		entry->xsk = false;

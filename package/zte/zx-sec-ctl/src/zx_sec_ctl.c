@@ -856,9 +856,21 @@ static void bench_one(struct zx_sec_handle *h, enum zx_sec_alg alg,
 	uint64_t batches = 0, poll_hits = 0, total_pkts = 0;
 	uint64_t start_ns = 0, end_ns = 0, limit_ns = 0;
 
-	if (!batch_sz || batch_sz > ZX_SEC_MAX_BATCH ||
+	uint32_t max_batch = h->info.max_batch ? h->info.max_batch : ZX_SEC_MAX_BATCH;
+
+	if (!batch_sz || batch_sz > ZX_SEC_MAX_BATCH || batch_sz > max_batch ||
 	    !(h->info.alg_mask & ZX_SEC_ALG_BIT(alg)))
 		return;
+	if (aad_len > 64U ||
+	    (h->info.max_op_len && pkt_len > h->info.max_op_len) ||
+	    64ULL + (uint64_t)pkt_len + (uint64_t)tag_len > (uint64_t)h->info.slot_size ||
+	    (uint64_t)batch_sz * (uint64_t)h->info.slot_size > (uint64_t)h->info.arena_size) {
+		fprintf(stderr,
+			"  %-14s %5uB (batch=%2u): skipped (arena=%u slot=%u max_op=%u)\n",
+			alg_name(alg), pkt_len, batch_sz,
+			h->info.arena_size, h->info.slot_size, h->info.max_op_len);
+		return;
+	}
 	ops = calloc(batch_sz, sizeof(*ops));
 	if (!ops)
 		return;
@@ -868,8 +880,13 @@ static void bench_one(struct zx_sec_handle *h, enum zx_sec_alg alg,
 	}
 
 	for (uint32_t i = 0; i < batch_sz; i++) {
-		uint32_t base = i * h->info.slot_size;
+		uint32_t base = 0;
 
+		if (!zx_sec_slot_ptr(h, i, &base)) {
+			(void)zx_sec_sess_free(h, sid);
+			free(ops);
+			return;
+		}
 		ops[i].sess_id = sid;
 		ops[i].dir = ZX_SEC_DIR_ENCRYPT;
 		ops[i].tag_len = tag_len;
@@ -885,9 +902,16 @@ static void bench_one(struct zx_sec_handle *h, enum zx_sec_alg alg,
 	limit_ns = start_ns + (uint64_t)(dur_sec * 1e9);
 	do {
 		bool poll_hit = false;
+		int rc = zx_sec_submit_batch(h, ops, batch_sz, &poll_hit);
 
-		if (zx_sec_submit_batch(h, ops, batch_sz, &poll_hit) < 0)
+		if (rc < 0) {
+			if (batches == 0)
+				fprintf(stderr,
+					"  %-14s %5uB (batch=%2u): submit failed: %s\n",
+					alg_name(alg), pkt_len, batch_sz,
+					strerror(-rc));
 			break;
+		}
 		batches++;
 		if (poll_hit)
 			poll_hits++;

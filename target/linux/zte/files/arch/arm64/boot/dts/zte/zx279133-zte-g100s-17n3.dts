@@ -31,6 +31,22 @@
 		led-upgrade = &led_sys_green;
 	};
 
+	cpus {
+		/*
+		 * G100S-17N3 / G100P-17N3 run on a fixed hardware CPU Vcore rail
+		 * (matching stock ZTE ONU DTBs: no cpu-supply, regulator@cpu disabled;
+		 * p0-8/p0-9 carry optical I2C1, not PWM1). Keep operating-points-v2
+		 * for clock-only 500..1200 MHz scaling via cpufreq-dt.
+		 */
+		cpu@0 {
+			/delete-property/ cpu-supply;
+		};
+
+		cpu@1 {
+			/delete-property/ cpu-supply;
+		};
+	};
+
 	reserved-memory {
 		/* EL3 Secure Monitor / PSCI resident region (OEM patch=9ff70000) */
 		secmon_reserved: buffer@9ff70000 {
@@ -226,19 +242,13 @@
 };
 
 /*
- * Stock G100S-17N3 (vid=14) runs CPUFreq up to 1.0 GHz (500/688/900/1000 MHz);
- * p0-8/p0-9 are wired to optical I2C1, not PWM1. Cap OPPs at 1.0 GHz and keep
- * PWM from reclaiming optical I2C1 or GPIO p0-13 pins.
+ * G100S-17N3 (vid=14) wires p0-8/p0-9 to optical I2C1 (UX3326S FTTR OLT BOSA)
+ * and runs CPU Vcore on a fixed hardware rail (OEM rcS/wifi_script.sh cap at
+ * 1200 MHz boost and comment out 1300 MHz; live 1300 MHz browns out <3s while
+ * 1200 MHz passes 60s dual-core + RAM soak at 51.0 C). Disable 1300/1400 MHz
+ * OPPs and disable &cpu_regulator / &pwm so p0-8/p0-9/p0-13 stay untouched.
  */
 &cpu_opp_table {
-	opp-1100000000 {
-		status = "disabled";
-	};
-
-	opp-1200000000 {
-		status = "disabled";
-	};
-
 	opp-1300000000 {
 		status = "disabled";
 	};
@@ -248,9 +258,12 @@
 	};
 };
 
+&cpu_regulator {
+	status = "disabled";
+};
+
 &pwm {
-	/delete-property/ pinctrl-names;
-	/delete-property/ pinctrl-0;
+	status = "disabled";
 };
 
 /*

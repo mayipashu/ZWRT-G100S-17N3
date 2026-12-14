@@ -63,7 +63,7 @@ sysupgrade -T /tmp/sysupgrade.bin && sysupgrade -k /tmp/sysupgrade.bin
 | --- | --- |
 | **概览状态** | PON 注册、业务就绪、光功率、温度、端口与流量、FTTR 下行 Mini-OLT 与 UX3326S 光模块状态。LOS 时隐藏无效光功率。LAN1 电口协商速率、内部 2500BASE-X 和 10G 主干分别显示。 |
 | **光猫配置** | 按设备能力选择接入制式，配置认证、WAN、VLAN、NAT、设备标识及 FTTR 下行 Mini-OLT 开关（默认安全关闭）。出厂标识可以先回填到表单，核对后再应用。 |
-| **硬件加速** | 对照已保存设置与当前流表、硬件连接数、WOE 站点、无线信道和带宽。可设置 MRU、MLO、TCP、CPU 调频及八级队列 SQM。 |
+| **硬件加速** | 对照已保存设置与当前流表、硬件连接数、WOE 站点、无线信道和带宽。可设置 MRU、MLO、TCP、**`688–1200 MHz` 固定轨调频**与八级硬件队列 SQM（内置 103 款应用 OAF 识别库、`#152/#155` 国内反射源自动降速及无 RTC 历史持久化）。 |
 | **智能漫游** | 统一管理 `usteer` 11k/11v/802.11r 智能频段与跨 AP 漫游策略（含均衡/积极等预设、客户端与事件视图，默认保护 MLO 与老旧终端）。 |
 | **诊断维护** | 查看运行事件、诊断数据和适用制式的 OMCI 记录，导出备份。重注册、校准和停用光口可能中断业务。 |
 | **应用流量** | 位于 **状态 → 应用流量**，配合 QuickStart 首页原生「活跃应用」只读卡片与内置 99 款官方应用图标，按具体应用和终端展示实时速率、使用时长、今日流量与 24 小时趋势（不重复显示队列与流控开关）。 |
@@ -94,6 +94,20 @@ sysupgrade -T /tmp/sysupgrade.bin && sysupgrade -k /tmp/sysupgrade.bin
 | 实收包数 / 发送包数 | 1,228,074 / 1,500,000 | 1,499,922 / 1,500,000 |
 
 测试中双流 HE 终端在 80 MHz 下显示 1200.9 Mbps，切换到 160 MHz 后双向显示 2401.9 Mbps。这些是链路速率。上表测量局域网下行，未测出宽带或 2.5G 电口的吞吐上限。各轮结果和丢包记录见[无线测试报告](docs/G100_WIFI_VALIDATION_ZH.md)。
+
+## 开源架构文档与源码导览（按芯片分模块）
+
+本项目按芯片与子系统开源全部内核补丁、用户态守护进程、测试框架与工程设计文档，便于开发者审计、复现或移植到其他 ZX279133 / MT7993 / ZX279201 设备：
+
+| 文档 | 覆盖芯片 / 子系统 | 核心内容 |
+| --- | --- | --- |
+| [**技术总览与实战文章**](docs/COMMUNITY-POST.md) | 全平台总览 | 五大芯片级工程突破、实测数据、边界说明与开源构建指引 |
+| [**01 · ZX279133 NPU / SQM / CPUFreq**](docs/architecture/01-zx279133-npu-sqm-cpufreq.md) | `ZX279133` SoC | PPU/SE-DDR/TM/IDM 数据面、硬件 SQM v5 + 103 款 OAF + `#152/#155` Autorate、无 RTC 历史、`761`/`767`/`768`/`230`/`231` 稳定性加固、`688–1200 MHz` 固定供电轨验证 |
+| [**02 · MT7993 WOE 省电与 Wi-Fi 7 MLO**](docs/architecture/02-mt7993-woe-ps-and-wifi7-mlo.md) | `MT7993` / `mt76` / `mac80211` | WOE 省电丢包与乱序根因、TCF 队列与 `ps_hold` 屏障（`219..232`/`381..385`/`754`/`763`/`764`）、MLO 非对称 2.4G 省电降速修复 |
+| [**03 · ZX279201 Mini-OLT 与 10G-EPON**](docs/architecture/03-zx279201-miniolt-and-10gepon.md) | `ZX279201` + `UX3326S` / `GN28L95` / `GN28L96` | 下行 FTTR 1490nm Class B+ 双寄存器激光互锁（`765`/`766`）、`libctsgw` 隔离、10G-EPON Sym CTC 3.0 OAM / 9 字节三重搅动与对称/非对称校准路由 |
+| [**04 · FTTR 802.11k/v 智能漫游**](docs/architecture/04-fttr-roaming.md) | `hostapd` + `usteer` | `hostapd r9` Beacon 信道报告、`usteer r4` 三级 11k 探测 + 11v BTM + 防乒乓 + FDB 门控清理、`luci-app-zte-roam` |
+| [**05 · 单入口 LuCI 与 QuickStart 卡片**](docs/architecture/05-luci-single-entry-and-quickstart-card.md) | LuCI 25.12 + iStoreOS | 五页统一 `光猫模块`、原生 `quickstart-card-v1` Vue 3 只读卡片、99 款本地应用图标、无队列应用流量页、MLO 安全射频编辑 |
+| [**补丁与软件包总索引（PATCH-INDEX）**](docs/architecture/PATCH-INDEX.md) | 全仓库速查 | 按芯片分类的内核补丁、用户态包版本（`LINUX_RELEASE=9`）、构建/迁移工具与自动化测试入口 |
 
 ## 常见问题
 

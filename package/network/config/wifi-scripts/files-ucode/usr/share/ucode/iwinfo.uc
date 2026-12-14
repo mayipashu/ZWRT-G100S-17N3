@@ -6,7 +6,14 @@ import { readfile, stat } from "fs";
 
 let wifi_devices = json(readfile('/usr/share/wifi_devices.json'));
 let countries = json(readfile('/usr/share/iso3166.json'));
-let board_data = json(readfile('/etc/board.json'));
+let board_data;
+try {
+	board_data = json(readfile('/etc/board.json'));
+} catch (e) {
+	board_data = {};
+}
+if (!board_data || type(board_data) != 'object')
+	board_data = {};
 
 let ubus = libubus.connect();
 

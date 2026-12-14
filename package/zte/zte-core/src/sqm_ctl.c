@@ -2313,7 +2313,7 @@ static const char *audit_event_str(uint8_t ev)
 	}
 }
 
-static int cmd_hist_flush(bool force, bool emit_json)
+static int cmd_hist_flush(bool force, bool emit_json, bool if_active)
 {
 	struct zte_npu_sqm_mac_snap_req mreq;
 	struct zte_npu_sqm_mac_rec *macs = calloc(SQM_HIST_MAX_MACS, sizeof(*macs));
@@ -2322,17 +2322,6 @@ static int cmd_hist_flush(bool force, bool emit_json)
 		free(macs);
 		free(leases);
 		return 1;
-	}
-
-	memset(&mreq, 0, sizeof(mreq));
-	mreq.version = ZTE_NPU_CTL_VERSION;
-	mreq.max_macs = SQM_HIST_MAX_MACS;
-	mreq.macs_ptr = (uint64_t)(uintptr_t)macs;
-
-	uint32_t live_cnt = 0U;
-	if (zc_npu_ctl_call(ZTE_NPU_CTL_IOC_SQM_MAC_SNAP, &mreq, false) == 0) {
-		live_cnt = mreq.out_macs <= SQM_HIST_MAX_MACS ?
-			   mreq.out_macs : SQM_HIST_MAX_MACS;
 	}
 
 	struct zc_uci_doc doc;
@@ -2345,8 +2334,31 @@ static int cmd_hist_flush(bool force, bool emit_json)
 	};
 
 	bool wrote = false;
-	int rc = sqm_hist_flush_live(macs, live_cnt, have_uci ? &doc : NULL,
-				     hist_lookup_hostname, &hctx, force, &wrote);
+	int rc = 0;
+	int ltok = sqm_hist_lock_acquire();
+	if (ltok < 0) {
+		rc = ltok;
+	} else {
+		char rel_hf[384];
+		if (if_active &&
+		    access(zc_rel_path(SQM_HIST_FLAG_PATH, rel_hf, sizeof(rel_hf)), F_OK) != 0) {
+			rc = 0;
+		} else {
+			memset(&mreq, 0, sizeof(mreq));
+			mreq.version = ZTE_NPU_CTL_VERSION;
+			mreq.max_macs = SQM_HIST_MAX_MACS;
+			mreq.macs_ptr = (uint64_t)(uintptr_t)macs;
+
+			uint32_t live_cnt = 0U;
+			if (zc_npu_ctl_call(ZTE_NPU_CTL_IOC_SQM_MAC_SNAP, &mreq, false) == 0) {
+				live_cnt = mreq.out_macs <= SQM_HIST_MAX_MACS ?
+					   mreq.out_macs : SQM_HIST_MAX_MACS;
+			}
+			rc = sqm_hist_flush_live(macs, live_cnt, have_uci ? &doc : NULL,
+						 hist_lookup_hostname, &hctx, force, &wrote);
+		}
+		sqm_hist_lock_release(ltok);
+	}
 	if (emit_json)
 		printf("{\"ok\":%s,\"flushed\":%s}\n",
 		       rc == 0 ? "true" : "false",
@@ -3054,6 +3066,7 @@ struct conn_item {
 	const char *cap_scope;
 	uint64_t cap_up_kbps;
 	uint64_t cap_down_kbps;
+	bool stat_shared;
 	uint64_t hash;
 };
 
@@ -3281,7 +3294,9 @@ static int cmd_connections_json(void)
 					if (fr->flags & ZTE_NPU_FLOW_F_POLICE_SET)
 						ci->meter = (int)fr->meter_bucket;
 					if (fr->flags & ZTE_NPU_FLOW_F_HAS_STAT) {
-						if (m_orig) {
+						if (fr->flags & ZTE_NPU_FLOW_F_STAT_SHARED) {
+							ci->stat_shared = true;
+						} else if (m_orig) {
 							hw_orig_pk += fr->packets;
 							hw_orig_by += fr->bytes;
 						} else {
@@ -3446,9 +3461,11 @@ static int cmd_connections_json(void)
 			      (unsigned long long)c->pps,
 			      (unsigned int)c->cap_id);
 		zc_buf_json_str(&jb, c->cap_scope ? c->cap_scope : "");
-		zc_buf_printf(&jb, ",\"cap_up_kbps\":%llu,\"cap_down_kbps\":%llu}",
+		zc_buf_printf(&jb,
+			      ",\"cap_up_kbps\":%llu,\"cap_down_kbps\":%llu,\"stat_scope\":\"%s\"}",
 			      (unsigned long long)c->cap_up_kbps,
-			      (unsigned long long)c->cap_down_kbps);
+			      (unsigned long long)c->cap_down_kbps,
+			      c->stat_shared ? "group" : "flow");
 	}
 	zc_buf_puts(&jb, "]}\n");
 
@@ -3966,7 +3983,7 @@ static int cmd_stop_policy(void)
 
 	/* Hold .zbh.lock across final flush + flag unlink to eliminate stop race */
 	int hlock = sqm_hist_lock_acquire();
-	(void)cmd_hist_flush(true, false);
+	(void)cmd_hist_flush(true, false, false);
 	(void)unlink(zc_rel_path(SQM_HIST_FLAG_PATH, rel_hf, sizeof(rel_hf)));
 	sqm_hist_lock_release(hlock);
 
@@ -4490,7 +4507,7 @@ static int cmd_apply_policy(bool notify_procd)
 			strncat(lan_csv, lan_ports[i], sizeof(lan_csv) - strlen(lan_csv) - 1U);
 		}
 		const char *raw_refl = zc_uci_get(wan, "autorate_reflectors",
-						  "1.1.1.1 223.5.5.5 119.29.29.29");
+						  "223.5.5.5 119.29.29.29 114.114.114.114");
 		char refl_work[256], refl_clean[256] = "";
 		snprintf(refl_work, sizeof(refl_work), "%s", raw_refl ? raw_refl : "");
 		char *rsave = NULL;
@@ -4512,18 +4529,18 @@ static int cmd_apply_policy(bool notify_procd)
 		}
 		if (rcnt == 0U)
 			snprintf(refl_clean, sizeof(refl_clean),
-				 "1.1.1.1 223.5.5.5 119.29.29.29");
+				 "223.5.5.5 119.29.29.29 114.114.114.114");
 
 		uint32_t min_pct = zc_uci_get_u32(wan, "autorate_min_pct", 35U);
-		uint32_t max_pct = zc_uci_get_u32(wan, "autorate_max_pct", 100U);
+		uint32_t max_pct = zc_uci_get_u32(wan, "autorate_max_pct", 105U);
 		if (min_pct < 10U)
 			min_pct = 10U;
 		if (min_pct > 100U)
 			min_pct = 100U;
 		if (max_pct < 10U)
 			max_pct = 10U;
-		if (max_pct > 100U)
-			max_pct = 100U;
+		if (max_pct > 120U)
+			max_pct = 120U;
 		if (min_pct > max_pct)
 			min_pct = max_pct;
 
@@ -5129,14 +5146,16 @@ int sqm_npu_ctl_main(int argc, char **argv)
 	if (!strcmp(sub, "mac-clear"))
 		return cmd_mac_clear(argc, argv);
 	if (!strcmp(sub, "hist-flush")) {
-		bool force = false, quiet = false;
+		bool force = false, quiet = false, if_active = false;
 		for (int i = 2; i < argc; i++) {
 			if (!strcmp(argv[i], "--force"))
 				force = true;
 			else if (!strcmp(argv[i], "--quiet"))
 				quiet = true;
+			else if (!strcmp(argv[i], "--if-active"))
+				if_active = true;
 		}
-		return cmd_hist_flush(force, !quiet);
+		return cmd_hist_flush(force, !quiet, if_active);
 	}
 	if (!strcmp(sub, "hist-clear"))
 		return cmd_hist_clear(argc, argv);

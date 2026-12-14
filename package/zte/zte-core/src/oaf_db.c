@@ -356,6 +356,15 @@ static bool catalog_upsert(struct zc_oaf_catalog *cat, uint16_t app_id,
 	return true;
 }
 
+static bool catalog_has_appid(const struct zc_oaf_catalog *cat, uint16_t id)
+{
+	for (size_t i = 0; cat && i < cat->count; i++) {
+		if (cat->items[i].app_id == id)
+			return true;
+	}
+	return false;
+}
+
 static uint16_t catalog_register_custom(struct zc_oaf_catalog *cat,
 					uint16_t explicit_id,
 					uint8_t cat_id, const char *name,
@@ -373,8 +382,23 @@ static uint16_t catalog_register_custom(struct zc_oaf_catalog *cat,
 		    strcmp(cat->items[i].name, name) == 0)
 			return cat->items[i].app_id;
 	}
-	uint16_t id = (*next_custom_id >= 50000U && *next_custom_id < 65000U) ?
-		      (*next_custom_id)++ : 50000U;
+	uint16_t cur = (*next_custom_id >= 50000U && *next_custom_id <= 65534U) ?
+		       *next_custom_id : 50000U;
+	uint16_t id = 0U;
+	for (uint32_t step = 0; step < 15535U; step++) {
+		uint16_t cand = cur;
+		cur = (cur >= 65534U) ? 50000U : (uint16_t)(cur + 1U);
+		if (!catalog_has_appid(cat, cand)) {
+			id = cand;
+			break;
+		}
+	}
+	*next_custom_id = cur;
+	if (id == 0U) {
+		if (oom_out)
+			*oom_out = true;
+		return 0U;
+	}
 	if (!catalog_upsert(cat, id, cat_id, true, name) && oom_out)
 		*oom_out = true;
 	return id;
@@ -1512,6 +1536,8 @@ static int parse_custom_oaf_file(const char *custom_path,
 			uint16_t aid = catalog_register_custom(cat, explicit_aid, app_cat,
 							       app_label, &next_custom_id,
 							       &cat_oom);
+			if (aid == 0U)
+				continue;
 
 			char *cur_br = colon_br + 1;
 			while ((cur_br = strchr(cur_br, '[')) != NULL) {
@@ -1673,6 +1699,10 @@ static int parse_custom_oaf_file(const char *custom_path,
 				uint16_t aid = catalog_register_custom(cat, 0U, app_cat,
 								       app_label, &next_custom_id,
 								       &cat_oom);
+				if (aid == 0U) {
+					zc_secure_zero(dom_norm, sizeof(dom_norm));
+					continue;
+				}
 				emit_domain_rule(cmd_out, dt, dom_norm, tid, true, app_cat, aid);
 				zc_secure_zero(dom_norm, sizeof(dom_norm));
 				if (st)
@@ -1714,6 +1744,8 @@ static int parse_custom_oaf_file(const char *custom_path,
 			uint16_t aid = catalog_register_custom(cat, 0U, app_cat,
 							       app_label, &next_custom_id,
 							       &cat_oom);
+			if (aid == 0U)
+				continue;
 			uint8_t pid = !strcasecmp(pr, "tcp") ? 6U :
 				      (!strcasecmp(pr, "udp") ? 17U : 0U);
 			uint16_t sp_lo[8], sp_hi[8], dp_lo[8], dp_hi[8];

@@ -33,7 +33,16 @@ def verify_driver_fields(work):
             "#include <stdint.h>\ntypedef uint8_t __u8; typedef uint16_t __u16; "
             "typedef int16_t __s16; typedef uint32_t __u32; typedef uint64_t __u64;\n")
     run("cc", "-std=c11", "-D_GNU_SOURCE", "-D_DARWIN_C_SOURCE", "-I", work,
-        "-fsyntax-only", TOOLS / "src/ponctl.c", TOOLS / "src/pon_shm.c")
+        "-fsyntax-only", TOOLS / "src/ponctl.c", TOOLS / "src/pon_shm.c",
+        TOOLS / "src/epon_oam.c", TOOLS / "src/main.c",
+        TOOLS / "src/uci_cfg.c", TOOLS / "src/omci_flow.c")
+    binary = work / "epon_oam_test"
+    run("cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-D_GNU_SOURCE",
+        "-D_DARWIN_C_SOURCE", "-I", work, "-I", TOOLS / "src",
+        ROOT / "tests/pon/epon_oam_test.c", TOOLS / "src/epon_oam.c",
+        "-o", binary)
+    run(binary)
+    print("PASS: CTC 3.0 10G-EPON Sym OAM discovery, 7B confirm, LOID 0x05, 9B churning, Cap-1/2/3 & Port VLAN")
     binary = work / "fec"
     run("cc", "-std=c11", "-Wall", "-Wextra", "-I", work, "-I", TOOLS / "src",
         ROOT / "tests/pon/fec.c", "-o", binary)
@@ -81,7 +90,16 @@ def verify():
             modes.write_bytes(raw)
             result = subprocess.check_output(["sh", MGR, "capabilities"], env=env)
             assert json.loads(result)["supported_modes"] == expected
-        print("PASS: PON mode selection from synthetic device trees")
+        modes.unlink()
+        uci_bin = work / "uci-bin"
+        uci_bin.mkdir()
+        fake_uci = uci_bin / "uci"
+        fake_uci.write_text('#!/bin/sh\n[ "$*" = "-q get pon.main.symmetric_10g" ] && echo 1\n')
+        fake_uci.chmod(0o755)
+        sym_env = dict(env, PATH=f"{uci_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+        sym_cap = json.loads(subprocess.check_output(["sh", MGR, "capabilities"], env=sym_env))
+        assert sym_cap["symmetric_10g"] is True and "10gepon_sym" in sym_cap["supported_modes"]
+        print("PASS: PON mode selection from synthetic device trees and symmetric_10g UCI override")
 
 
 if __name__ == "__main__":

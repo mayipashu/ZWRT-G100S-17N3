@@ -405,14 +405,27 @@ static bool str_contains_ci(const char *hay, const char *needle)
 	return false;
 }
 
-static bool find_bin_calib_file(const char *dir, bool want_epon,
+static bool find_bin_calib_file(const char *dir, uint8_t pon_mode,
 				char *out_path, size_t out_sz)
 {
+	bool want_epon = zte_mode_is_epon(pon_mode);
+	bool want_sym = (pon_mode == ZTE_PON_MODE_XGSPON ||
+			 pon_mode == ZTE_PON_MODE_10GEPON_SYM);
+	static const char * const epons_cands[] = {
+		"bob_GN28L96_epons.bin",
+		"bobdefault_epons.bin",
+		"bob/bob_GN28L96_epons.bin",
+	};
 	static const char * const epon_cands[] = {
 		"bob_GN28L96_epon.bin", "bob_GN28L95_epon.bin",
 		"bob_GN25L95_epon.bin", "BOB_GN28L96_EPON.bin",
 		"bobdefault_epon.bin",
 		"bob/bob_GN28L96_epon.bin", "bob/bob_GN28L95_epon.bin",
+	};
+	static const char * const gpons_cands[] = {
+		"bob_GN28L96_gpons.bin",
+		"bobdefault_gpons.bin",
+		"bob/bob_GN28L96_gpons.bin",
 	};
 	static const char * const gpon_cands[] = {
 		"bob_GN28L96_gpon.bin", "bob_GN28L95_gpon.bin",
@@ -426,24 +439,38 @@ static bool find_bin_calib_file(const char *dir, bool want_epon,
 		"bobdefault.bin", "bob/bob.bin", "bob/GN28L96.bin",
 		"bob/GN28L95.bin", "bob/GN25L95.bin", "bob/bobdefault.bin",
 	};
-	const char * const *first = want_epon ? epon_cands : gpon_cands;
-	size_t nfirst = want_epon ? (sizeof(epon_cands) / sizeof(epon_cands[0])) :
-				    (sizeof(gpon_cands) / sizeof(gpon_cands[0]));
-	const char * const *second = want_epon ? gpon_cands : epon_cands;
-	size_t nsecond = want_epon ? (sizeof(gpon_cands) / sizeof(gpon_cands[0])) :
-				     (sizeof(epon_cands) / sizeof(epon_cands[0]));
+	const char * const *lists[4];
+	size_t lens[4];
 
-	for (size_t i = 0; i < nfirst; i++) {
-		size_t fsz = 0;
-		if (file_exists_nonempty(dir, first[i], out_path, out_sz, &fsz) &&
-		    (fsz == 1028U || fsz == 1024U))
-			return true;
+	if (want_epon && want_sym) {
+		lists[0] = epons_cands; lens[0] = sizeof(epons_cands) / sizeof(epons_cands[0]);
+		lists[1] = epon_cands;  lens[1] = sizeof(epon_cands) / sizeof(epon_cands[0]);
+		lists[2] = gpons_cands; lens[2] = sizeof(gpons_cands) / sizeof(gpons_cands[0]);
+		lists[3] = gpon_cands;  lens[3] = sizeof(gpon_cands) / sizeof(gpon_cands[0]);
+	} else if (want_epon) {
+		lists[0] = epon_cands;  lens[0] = sizeof(epon_cands) / sizeof(epon_cands[0]);
+		lists[1] = epons_cands; lens[1] = sizeof(epons_cands) / sizeof(epons_cands[0]);
+		lists[2] = gpon_cands;  lens[2] = sizeof(gpon_cands) / sizeof(gpon_cands[0]);
+		lists[3] = gpons_cands; lens[3] = sizeof(gpons_cands) / sizeof(gpons_cands[0]);
+	} else if (want_sym) {
+		lists[0] = gpons_cands; lens[0] = sizeof(gpons_cands) / sizeof(gpons_cands[0]);
+		lists[1] = gpon_cands;  lens[1] = sizeof(gpon_cands) / sizeof(gpon_cands[0]);
+		lists[2] = epons_cands; lens[2] = sizeof(epons_cands) / sizeof(epons_cands[0]);
+		lists[3] = epon_cands;  lens[3] = sizeof(epon_cands) / sizeof(epon_cands[0]);
+	} else {
+		lists[0] = gpon_cands;  lens[0] = sizeof(gpon_cands) / sizeof(gpon_cands[0]);
+		lists[1] = gpons_cands; lens[1] = sizeof(gpons_cands) / sizeof(gpons_cands[0]);
+		lists[2] = epon_cands;  lens[2] = sizeof(epon_cands) / sizeof(epon_cands[0]);
+		lists[3] = epons_cands; lens[3] = sizeof(epons_cands) / sizeof(epons_cands[0]);
 	}
-	for (size_t i = 0; i < nsecond; i++) {
-		size_t fsz = 0;
-		if (file_exists_nonempty(dir, second[i], out_path, out_sz, &fsz) &&
-		    (fsz == 1028U || fsz == 1024U))
-			return true;
+
+	for (size_t l = 0; l < 4U; l++) {
+		for (size_t i = 0; i < lens[l]; i++) {
+			size_t fsz = 0;
+			if (file_exists_nonempty(dir, lists[l][i], out_path, out_sz, &fsz) &&
+			    (fsz == 1028U || fsz == 1024U))
+				return true;
+		}
 	}
 	for (size_t i = 0; i < sizeof(generic_cands) / sizeof(generic_cands[0]); i++) {
 		size_t fsz = 0;
@@ -1055,18 +1082,18 @@ static void release_calib_lock(const char *lock_dir)
 	(void)rmdir(lock_dir);
 }
 
-static bool detect_want_epon_mode(void)
+static uint8_t detect_pon_mode(void)
 {
 	struct zc_uci_doc doc;
-	bool want_epon = false;
+	uint8_t mode = ZTE_PON_MODE_XGPON;
 
 	if (zc_uci_load("/etc/config/pon", &doc) == 0) {
 		const struct zc_uci_sec *sec = zc_uci_find_named(&doc, "pon", "main");
-		const char *mode = zc_uci_get(sec, "mode", "xgpon");
-		want_epon = zte_mode_is_epon(zte_mode_from_str(mode));
+		const char *mode_str = zc_uci_get(sec, "mode", "xgpon");
+		mode = zte_mode_from_str(mode_str);
 		zc_uci_free(&doc);
 	}
-	return want_epon;
+	return mode;
 }
 
 enum calib_target_kind {
@@ -1154,10 +1181,10 @@ static bool find_gn_ascii_in_mounts(const struct calib_mount *mounts, size_t nmn
 }
 
 static bool find_bin_in_mounts(const struct calib_mount *mounts, size_t nmnts,
-			       bool want_epon, struct calib_target *out)
+			       uint8_t pon_mode, struct calib_target *out)
 {
 	for (size_t m = 0; m < nmnts; m++) {
-		if (find_bin_calib_file(mounts[m].dir, want_epon,
+		if (find_bin_calib_file(mounts[m].dir, pon_mode,
 					out->src_path, sizeof(out->src_path))) {
 			out->kind = CALIB_TARGET_BIN;
 			out->mnt_idx = (int)m;
@@ -1346,7 +1373,7 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	}
 
 	/* 3. Two-pass source routing: exact BOB_CHIP_SELECT first, then auto-detect */
-	bool want_epon = detect_want_epon_mode();
+	uint8_t pon_mode = detect_pon_mode();
 	struct calib_target tgt;
 	memset(&tgt, 0, sizeof(tgt));
 	tgt.mnt_idx = -1;
@@ -1366,7 +1393,7 @@ int zte_pon_calibrate_main(int argc, char **argv)
 		    !find_gn_ascii_in_mounts(mounts, nmnts, true, &tgt) &&
 		    !find_gn_ascii_in_mounts(mounts, nmnts, false, &tgt)) {
 			if (!g_mock_i2c_write)
-				(void)find_bin_in_mounts(mounts, nmnts, want_epon, &tgt);
+				(void)find_bin_in_mounts(mounts, nmnts, pon_mode, &tgt);
 		}
 	}
 

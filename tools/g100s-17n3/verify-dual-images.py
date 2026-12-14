@@ -177,6 +177,32 @@ def check_datapath(nodes):
                 require(start+length <= span[0] or start >= sum(span), "WOE memory overlap")
 
 
+def check_cpufreq_dt(nodes):
+    """Verify fixed-rail 500..1200 MHz OPPs (1300/1400 disabled), no fake PWM DVFS, and optical I2C1 intact."""
+    for hz in (500000000, 688128000, 900000000, 1000000000, 1100000000, 1200000000):
+        opp = nodes.get(f"/opp-table-cpu/opp-{hz}")
+        require(opp is not None, f"Missing CPU OPP node: opp-{hz}")
+        require(opp.get("status", b"okay\0") in (b"okay\0", b"ok\0"),
+                f"Disabled CPU OPP node: opp-{hz}")
+    for hz in (1300000000, 1400000000):
+        opp = nodes.get(f"/opp-table-cpu/opp-{hz}")
+        require(opp is not None and opp.get("status") == b"disabled\0",
+                f"Unsafe fixed-rail CPU OPP must be disabled: opp-{hz}")
+    for cpu_path in ("/cpus/cpu@0", "/cpus/cpu@1"):
+        cpu = nodes.get(cpu_path)
+        require(cpu is not None and "operating-points-v2" in cpu,
+                f"Missing operating-points-v2 on {cpu_path}")
+        require("cpu-supply" not in cpu,
+                f"Unexpected fake cpu-supply on fixed-rail {cpu_path}")
+    for disabled_path in ("/soc/regulator-cpu", "/soc/pwm@14f10000"):
+        node = nodes.get(disabled_path)
+        require(node is not None and node.get("status") == b"disabled\0",
+                f"Fixed-rail G100 board must disable {disabled_path}")
+    i2c1 = nodes.get("/soc/i2c@14f04000")
+    require(i2c1 is not None and i2c1.get("status", b"okay\0") in (b"okay\0", b"ok\0"),
+            "Optical I2C1 controller must remain enabled")
+
+
 def fit(data, board, transit):
     require(0 < len(data) <= LIMIT, "FIT exceeds 15 MiB or empty")
     nodes = tree(data)
@@ -202,6 +228,7 @@ def fit(data, board, transit):
     board_nodes = tree(parts["fdt"])
     check_layout(board_nodes, board, transit)
     check_datapath(board_nodes)
+    check_cpufreq_dt(board_nodes)
     require(parts["kernel"].startswith(b"\x1f\x8b"), "Expected gzip kernel")
     decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
     kernel = decoder.decompress(parts.pop("kernel"), 128 << 20)
@@ -250,13 +277,13 @@ def manifest(path):
     require(re.fullmatch(r"[0-9.]+~[0-9a-f]{32}-r[0-9]+", packages["kernel"]),
             "Bad kernel ABI version in manifest")
     require("kmod-tun" not in packages, "kmod-tun conflicts with kmod-npu-tun")
-    for name, minimum in (("kernel", 8), ("kmod-zte-npu", 8), ("kmod-zte-zx279201", 8),
+    for name, minimum in (("kernel", 9), ("kmod-zte-npu", 9), ("kmod-zte-zx279201", 9),
                           ("kmod-mt7996e", 16), ("kmod-mac80211", 10), ("wpad-openssl", 9),
-                          ("usteer", 4), ("zte-core", 13), ("zte-miniolt", 3),
-                          ("zte-pon-tools", 10), ("luci-app-zte-pon", 5),
-                          ("luci-app-zte-sqm", 8), ("luci-app-zte-roam", 3),
-                          ("luci-app-zte-iptv", 10), ("zte-iptv-omcproxy", 3),
-                          ("sqm-npu-policy", 26), ("zte-iptv-msd", 4)):
+                          ("usteer", 4), ("zte-core", 14), ("zte-miniolt", 3),
+                          ("zte-pon-tools", 11), ("luci-app-zte-pon", 6),
+                          ("luci-app-zte-sqm", 9), ("luci-app-zte-roam", 3),
+                          ("luci-app-zte-iptv", 11), ("zte-iptv-omcproxy", 3),
+                          ("sqm-npu-policy", 27), ("zte-iptv-msd", 4)):
         suffix = re.search(r"(?:^|-r)(\d+)$", packages[name])
         require(suffix and int(suffix[1]) >= minimum, f"Stale package {name}: {packages[name]}")
     return packages
@@ -274,7 +301,11 @@ def check_ui_helpers(listing, read):
                 if row.endswith(" squashfs-root/" + name + " -> zte-core")]
         require(len(rows) == 1 and rows[0][:2] == ["lrwxrwxrwx", "0/0"],
                 f"Missing or incorrect zte-core symlink: {name}")
-    require(read(CORE).startswith(b"\x7fELF"), "Invalid zte-core binary")
+    core_bin = read(CORE)
+    require(core_bin.startswith(b"\x7fELF"), "Invalid zte-core binary")
+    for marker in (b"alarm_loss", b"--if-active", b"/var/run/sqm-npu-time-synced",
+                   b"oam_churning_cnt"):
+        require(marker in core_bin, f"Missing v1.4.3 feature in zte-core: {marker!r}")
     for name in HELPERS:
         require(read(name).startswith(b"#!"), f"Bad interpreter: {name}")
     helper = read("usr/sbin/zte-wifi7")
@@ -293,7 +324,15 @@ def check_ui_helpers(listing, read):
                           ("etc/init.d/usteer", (b"mld_band_steering",))):
         content = read(path)
         require(all(s in content for s in markers), f"Missing per-link support in {path}")
-    require(b"scaling_max_freq" in read("etc/init.d/cpufreq"), "CPU limit ignored at boot")
+    cpufreq_init = read("etc/init.d/cpufreq")
+    require(b"scaling_max_freq" in cpufreq_init and b"scaling_min_freq" in cpufreq_init and
+            b"1200000" in cpufreq_init and b"1400000" not in cpufreq_init,
+            "CPU 688..1200 MHz policy missing or unsafe cap in cpufreq init")
+    require(b"sqm-npu-time-synced" in read("etc/hotplug.d/ntp/30-sqm-npu-time-synced"),
+            "Missing RTC-less NTP history hotplug script")
+    sqm_cfg = read("etc/config/sqm-npu")
+    require(b"114.114.114.114" in sqm_cfg and b"1.1.1.1" not in sqm_cfg,
+            "Unexpected SQM default reflectors in etc/config/sqm-npu")
     wireless_ui = read("www/luci-static/resources/view/network/wireless.js")
     require(b"Edit radio settings" in wireless_ui and b"filterHTModesForBand" in wireless_ui and
             b"has_active_mlo_on_radio" in wireless_ui,

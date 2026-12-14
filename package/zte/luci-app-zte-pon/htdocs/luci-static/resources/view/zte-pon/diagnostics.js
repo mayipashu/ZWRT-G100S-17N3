@@ -323,15 +323,16 @@ return view.extend({
 		var confirmModal = function(title, body, confirmLabel, btnCls, btn, subcmd) {
 			ui.showModal(title, [
 				E('p', {}, body),
-				E('div', { 'class': 'right' }, [
-					E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': ui.hideModal }, '取消'),
+				E('div', { 'class': 'button-row right' }, [
+					E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-neutral', 'click': ui.hideModal }, '取消'),
 					' ',
 					E('button', {
+						'type': 'button',
 						'class': 'cbi-button ' + btnCls,
 						'click': function() { ui.hideModal(); self.runMiniOltAction(btn, subcmd, title); }
 					}, confirmLabel)
 				])
-			]);
+			], 'cbi-modal');
 		};
 
 		return E('div', { 'class': 'zont-card' }, [
@@ -352,6 +353,7 @@ return view.extend({
 					actionRow('校准下联 UX3326S 光模块',
 						'从只读 mtd3 分区加载原厂 LUT 校准表，全过程强制保持 1490nm tx_disable=1 关闭激光。',
 						E('button', {
+							'type': 'button',
 							'class': 'cbi-button cbi-button-neutral',
 							'click': function(ev) { self.runMiniOltAction(ev.currentTarget, 'calibrate', '下联光模块校准'); }
 						}, '执行下联校准')),
@@ -360,6 +362,7 @@ return view.extend({
 							? '持久化启用 zte-miniolt 并将 fttr0 动态桥接至 br-lan，启动 1490nm 下联激光。'
 							: '需先通过 SSH 执行 zte-miniolt-ctl import-oem <目录> 导入原厂 ARM32hf 运行库。',
 						E('button', {
+							'type': 'button',
 							'class': 'cbi-button cbi-button-action',
 							'disabled': oemReady ? null : 'disabled',
 							'click': function(ev) {
@@ -373,6 +376,7 @@ return view.extend({
 					actionRow('停用下联 Mini-OLT 服务',
 						'持久化关闭 zte-miniolt 服务、清空 fttr0 GEM 列表并强制拉高硬件 tx_disable=1。',
 						E('button', {
+							'type': 'button',
 							'class': 'cbi-button cbi-button-neutral',
 							'click': function(ev) {
 								confirmModal('停用下联 Mini-OLT 服务',
@@ -383,6 +387,7 @@ return view.extend({
 					actionRow('紧急关闭下联激光 (Laser-OFF)',
 						'立即向 ZX279201 硬件寄存器写入 tx_disable=1，切断 1490nm 下联发光。',
 						E('button', {
+							'type': 'button',
 							'class': 'cbi-button cbi-button-negative',
 							'click': function(ev) {
 								confirmModal('紧急关闭下联 1490nm 激光',
@@ -435,35 +440,40 @@ return view.extend({
 			]),
 			actionRow('重新注册光猫', '请求重新注册，期间会中断光纤业务。',
 				E('button', {
+					'type': 'button',
 					'class': 'cbi-button cbi-button-action',
 					'click': function(ev) { self.runAction(ev.currentTarget, 'register', '重新注册光猫'); }
 				}, '重新注册')),
 			actionRow('重载光猫配置', '将 /etc/config/pon 参数同步至内核驱动与 zte-pond。',
 				E('button', {
+					'type': 'button',
 					'class': 'cbi-button cbi-button-neutral',
 					'click': function(ev) { self.runAction(ev.currentTarget, 'apply', '重载光猫配置'); }
 				}, '重载配置')),
 			actionRow('重新校准 BOSA 光模块', '从原厂校准分区读取校准数据并写入光模块。',
 				E('button', {
+					'type': 'button',
 					'class': 'cbi-button cbi-button-neutral',
 					'click': function(ev) { self.runAction(ev.currentTarget, 'calibrate', '光模块校准'); }
 				}, '执行校准')),
 			actionRow('临时停用光口', '请求停止光口和 zte-pond，可能断网。此操作不修改开机配置。',
 				E('button', {
+					'type': 'button',
 					'class': 'cbi-button cbi-button-negative',
 					'click': function(ev) {
 						var btn = ev.currentTarget;
 						ui.showModal('确认停用光口', [
 							E('p', {}, '请求停用光口可能中断宽带。驱动回执不能证明激光器已停止发光，确定继续？'),
-							E('div', { 'class': 'right' }, [
-								E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': ui.hideModal }, '取消'),
+							E('div', { 'class': 'button-row right' }, [
+								E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-neutral', 'click': ui.hideModal }, '取消'),
 								' ',
 								E('button', {
+									'type': 'button',
 									'class': 'cbi-button cbi-button-negative',
 									'click': function() { ui.hideModal(); self.runAction(btn, 'stop', '停用光口'); }
 								}, '确认停用')
 							])
-						]);
+						], 'cbi-modal');
 					}
 				}, '停用光口'))
 		]);
@@ -488,16 +498,19 @@ return view.extend({
 			actionRow('备份原厂参数与校准分区', '下载保存原始 parameter tags 与 BOSA 校准二进制镜像。',
 				E('div', { 'style': 'display:flex; flex-wrap:wrap; gap:6px;' }, [
 					E('button', {
+						'type': 'button',
 						'class': 'cbi-button cbi-button-neutral',
 						'click': function(ev) { self.runBackupDownload(ev.currentTarget, 'backup-param', 'zte-pon-mtd-param.bin', '参数分区备份'); }
 					}, '参数分区 (.bin)'),
 					E('button', {
+						'type': 'button',
 						'class': 'cbi-button cbi-button-neutral',
 						'click': function(ev) { self.runBackupDownload(ev.currentTarget, 'backup-calib', 'zte-pon-mtd-calib.bin', '校准分区备份'); }
 					}, '校准分区 (.bin)')
 				])),
 			actionRow('导出诊断压缩包', '含光路快照、事件和报文，可能包含身份与认证信息，请妥善保管。',
 				E('button', {
+					'type': 'button',
 					'class': 'cbi-button cbi-button-action',
 					'click': function(ev) { self.runBackupDownload(ev.currentTarget, 'collect-debug', 'zte-pon-debug.tar.gz', '诊断包'); }
 				}, '导出 .tar.gz'))
