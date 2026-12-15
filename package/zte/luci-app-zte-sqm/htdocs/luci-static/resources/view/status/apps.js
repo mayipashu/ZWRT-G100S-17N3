@@ -1685,7 +1685,7 @@ return view.extend({
 		);
 
 		this.pageEl = E('section', { 'class': 'zsa-page', 'aria-label': '应用流量详情' }, [
-			E('header', { 'class': 'zsa-header' }, [
+			E('div', { 'class': 'zsa-header', role: 'banner' }, [
 				E('div', { 'class': 'zsa-title-wrap' }, [
 					E('span', { 'class': 'zsa-title-icon' }, makeSvgIcon(APP_ICON_PATHS.activity, 18, 'currentColor')),
 					E('h2', { 'class': 'zsa-title' }, '应用流量实时看板'),

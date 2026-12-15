@@ -214,7 +214,7 @@ return view.extend({
 		var r = { presetCards: {} };
 		this.refs = r;
 
-		var headerEl = E('header', { 'class': 'zont-header' }, [
+		var headerEl = E('div', { 'class': 'zont-header', role: 'banner' }, [
 			E('div', { 'class': 'zont-header-left' }, [
 				E('div', { 'class': 'zont-header-icon' }, [ makeIcon('mesh', 20) ]),
 				E('div', {}, [

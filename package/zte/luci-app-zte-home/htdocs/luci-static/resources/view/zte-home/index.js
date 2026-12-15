@@ -1071,7 +1071,7 @@ return view.extend({
 		if (typeof document !== 'undefined' && !document.fullscreenEnabled)
 			refs.fullBtn.classList.add('hide');
 
-		var topHeader = el('header', { 'class': 'top row' }, [
+		var topHeader = el('div', { 'class': 'top row', role: 'banner' }, [
 			refs.menuBtn,
 			el('h1', { text: '网络总览' }),
 			refs.statusWrap,
@@ -1121,7 +1121,7 @@ return view.extend({
 				]),
 				el('button', { type: 'button', 'class': 'node', 'data-detail': 'accel' }, [
 					el('span', { 'class': 'tile' }, [ makeIcon('cpu') ]),
-					el('span', { 'class': 'k', text: 'PPU / ZCAM' }),
+					el('span', { 'class': 'k', text: '硬件加速' }),
 					el('span', { 'class': 'v' }, [ '硬件连接占比 ', refs.topoNpuHit ]),
 					el('span', { 'class': 'way', 'aria-hidden': 'true' }, [ refs.topoNpuWay ])
 				]),
@@ -1361,7 +1361,7 @@ return view.extend({
 		refs.detailTitle = el('h2', { id: 'detail-h', text: '' });
 		refs.detailBody = el('div', { 'class': 'dialog-body' });
 		refs.detailDialog = el('dialog', { id: 'detail', 'aria-labelledby': 'detail-h' }, [
-			el('header', { 'class': 'row dialog-top' }, [
+			el('div', { 'class': 'row dialog-top' }, [
 				refs.detailIcon,
 				refs.detailTitle,
 				el('button', {
@@ -1406,7 +1406,7 @@ return view.extend({
 			'data-dismiss': '1'
 		}, [ makeIcon('x') ]);
 		refs.otaDialog = el('dialog', { id: 'otaDialog', 'aria-labelledby': 'ota-h' }, [
-			el('header', { 'class': 'row dialog-top' }, [
+			el('div', { 'class': 'row dialog-top' }, [
 				el('span', { 'class': 'dialog-ico' }, [ makeIcon('download') ]),
 				el('h2', { id: 'ota-h', text: '系统固件更新' }),
 				refs.otaCloseBtn
@@ -2515,14 +2515,14 @@ return view.extend({
 				appendRouteJump(refs.detailBody, 'pon');
 				appendRouteJump(refs.detailBody, 'diag');
 			} else if (key === 'accel') {
-				title = 'PPU / ZCAM 硬件加速';
+				title = '硬件加速';
 				ico = 'bolt';
 				appendSection(refs.detailBody, '硬件转发引擎', [
 					[ '硬件加速连接占比', npu.hw_flow_pct != null ? (Number(npu.hw_flow_pct).toFixed(1) + '%') : '--' ],
 					[ '硬件加速连接', npu.conntrack_hw != null ? npu.conntrack_hw : '--' ],
 					[ '软件加速连接', npu.conntrack_sw != null ? npu.conntrack_sw : '--' ],
 					[ '全部连接', npu.conntrack_total != null ? npu.conntrack_total : '--' ],
-					[ 'ZCAM 活跃表项', npu.zcam_used != null ? String(npu.zcam_used) : '--' ],
+					[ '硬件流表占用', npu.zcam_used != null ? String(npu.zcam_used) : '--' ],
 					[ '硬件流表加速', npu.hw_offload_enabled === true ? '已开启' : '未开启' ],
 					[ 'NAT 转发模式', Number(npu.fullcone) === 2 ? 'FullCone v2' : (Number(npu.fullcone) >= 1 ? 'FullCone NAT' : '标准 NAT') ],
 					[ '2.5G 桥接链路', npu.zx279201_ready === true ? ((npu.zx279201_speed_mbps || 2500) + ' Mbps 就绪') : (npu.zx279201_ready === false ? '未就绪' : '--') ],

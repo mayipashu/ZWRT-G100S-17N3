@@ -7,7 +7,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 ZTE = REPO / "package/zte"
-PRIVATE = re.compile(r"(?<![A-Za-z0-9])(?:769|770|771|772|773|PD0|D-13|woe-hw-d16|idm-direct-d15|PPU PC 607)(?![A-Za-z0-9])", re.I)
+PRIVATE = re.compile(r"(?<![A-Za-z0-9])(?:769|770|771|772|773|PD0|D-13|woe-hw-d16|idm-direct-d15|PPU PC 607|PPU / ZCAM|ZCAM 活跃表项)(?![A-Za-z0-9])", re.I)
 
 
 def public_lines():
@@ -53,3 +53,15 @@ class PublicCopy(unittest.TestCase):
             cfg = (REPO / f"configs/{board}-istoreos-25.12.defconfig").read_text()
             self.assertIn("CONFIG_PACKAGE_luci-app-store=y", cfg)
             self.assertNotRegex(cfg, r"(?m)^CONFIG_PACKAGE_(?:luci-app-)?quickstart=[ym]$")
+
+    def test_no_argon_conflicting_header_elements(self):
+        pat = re.compile(r"\b(?:E|el)\(\s*['\"]header['\"]")
+        bad = []
+        for app in ZTE.glob("luci-app-zte-*"):
+            for path in app.glob("htdocs/**/*.js"):
+                if not path.is_file():
+                    continue
+                for lineno, line in enumerate(path.read_text().splitlines(), 1):
+                    if pat.search(line):
+                        bad.append(f"{path.relative_to(REPO)}:{lineno}")
+        self.assertEqual(bad, [], f"Argon theme styles <header> globally; use <div> instead: {bad}")
