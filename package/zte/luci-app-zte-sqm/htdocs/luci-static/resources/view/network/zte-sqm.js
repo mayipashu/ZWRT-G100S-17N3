@@ -577,13 +577,13 @@ return view.extend({
 		o.noaliases = true;
 		o.rmempty = true;
 
-		o = s.taboption('basic', form.Value, 'upload', '上行带宽上限 (kbit/s)',
-			'填写实际测速的 90–95%（例如 100M 上行填 95000）；填 0 表示不限制总上行，仅按优先级调度。');
+		o = s.taboption('basic', form.Value, 'download', '下行带宽上限 (kbit/s)',
+			'填 0 不限制总下行带宽，也无法按带宽比例计算下行共享限额。');
 		o.validate = bandwidth;
 		o.placeholder = '0';
 
-		o = s.taboption('basic', form.Value, 'download', '下行带宽上限 (kbit/s)',
-			'填 0 不限制总下行带宽，也无法按带宽比例计算下行共享限额。');
+		o = s.taboption('basic', form.Value, 'upload', '上行带宽上限 (kbit/s)',
+			'填写实际测速的 90–95%（例如 100M 上行填 95000）；填 0 表示不限制总上行，仅按优先级调度。');
 		o.validate = bandwidth;
 		o.placeholder = '0';
 
