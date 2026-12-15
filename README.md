@@ -1,10 +1,10 @@
-# ZWRT v2.1.2 · 中兴 G100-17N3（512M / 256M 闪存双版）
+# ZWRT v2.2.0 · 中兴 G100-17N3（512M / 256M 闪存双版）
 
-[![Release v2.1.2](https://img.shields.io/badge/release-v2.1.2-2563eb)](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v2.1.2) [![Base iStoreOS 25.12.6](https://img.shields.io/badge/iStoreOS-25.12.6-0f766e)](https://github.com/istoreos/istoreos) [![Kernel Linux 7.3.8](https://img.shields.io/badge/Linux-7.3.8-334155)](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.1.2/packages.adb)
+[![Release v2.2.0](https://img.shields.io/badge/release-v2.2.0-2563eb)](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v2.2.0) [![Base iStoreOS 25.12.6](https://img.shields.io/badge/iStoreOS-25.12.6-0f766e)](https://github.com/istoreos/istoreos) [![Kernel Linux 7.3.8](https://img.shields.io/badge/Linux-7.3.8-334155)](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.2.0/packages.adb)
 
-基于 iStoreOS 25.12.6 和 Linux 7.3.8 的社区固件，面向采用 ZX279133 平台（512M 运行内存 + MT7993 Wi-Fi 7 + ZX279201 下联光口）的中兴 G100-17N3 系列光猫（提供 512M 闪存与 256M 闪存双版）。内置统一浅色 `ZWRT` 全局界面主题、全光首页、离线验签一键在线升级、纯配置光猫管理页、按需启动的多制式纯开源下联光口、内核级 `ksmbd` 共享，以及光纤接入、Wi-Fi 7、硬件加速、智能漫游和硬件流控。
+基于 iStoreOS 25.12.6 和 Linux 7.3.8 的社区固件，面向采用 ZX279133 平台（512M 运行内存 + MT7993 Wi-Fi 7 + ZX279201 下联光口）的中兴 G100-17N3 系列光猫（提供 512M 闪存与 256M 闪存双版）。内置统一纯浅色 `ZWRT` 全局界面主题、全光首页、离线验签一键在线升级、纯配置光猫管理页、按需启动的多制式纯开源下联光口、内核级 `ksmbd` 共享，以及光纤接入、Wi-Fi 7、硬件加速、智能漫游和硬件流控。
 
-**[下载 v2.1.2](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v2.1.2)** · [文件校验清单][sums] · [v2.1.2 内核软件源][kmods-v2] · [OTA 更新清单][ota-manifest] · [架构文档](docs/architecture/PATCH-INDEX.md) · [无线实测](docs/G100_WIFI_VALIDATION_ZH.md) · [问题反馈](https://github.com/Heroicus/ZWRT-G100S-17N3/issues)
+**[下载 v2.2.0](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v2.2.0)** · [文件校验清单][sums] · [v2.2.0 内核软件源][kmods-v2] · [OTA 更新清单][ota-manifest] · [架构文档](docs/architecture/PATCH-INDEX.md) · [无线实测](docs/G100_WIFI_VALIDATION_ZH.md) · [问题反馈](https://github.com/Heroicus/ZWRT-G100S-17N3/issues)
 
 > [!WARNING]
 > **按闪存大小选包，不按外壳印的 S / P 区分。** G100S-17N3 与 G100P-17N3 主控、512M 运行内存、Wi-Fi 7、双光口与 2.5G + 千兆网口完全相同，仅板载 **SPI-NAND 闪存容量（512M / 256M）**（对应 UBI 分区布局 464M / 213M，不能互刷）与 **RJ11 语音口数量**（G100P 为 4 口、G100S 为 1 口；开源固件当前均维持 SLIC 安全复位不启用 VoIP，专项逆向评估中）不同。为兼容既有设备一键在线 OTA，底层 `.bin` 文件名维持不变（512M 闪存选 `zte_g100s-17n3` / `g100s-17n3`，256M 闪存选 `zte_g100p-17n3-256m` / `g100p-17n3-256m`）。其他 ZX279133 机型也不适用。
@@ -18,17 +18,17 @@
 
 **验证范围**
 - **实机验证（256M 闪存版）**：基于 ZWRT 2.0 同源 Linux 7.3.8 内核、内核级 `ksmbd` 文件共享与回收后的保留内存布局（`idm_reserved=3M`）完成实机刷入与压测——有线实测 **1,740 Mbps**，移除 `quickstart` 前整机内存占用 **37%**，运行温度 **48.5°C**，内核全程 **0 oops**。
-- **v2.1.2 正式版增强与验证**：修复启用硬件智能流控（SQM）时解析默认中文规则文件 `custom_oaf.cfg` 触发 UTF-8 字节边界异常退出的问题，并同步加固全仓 Rust 文本前缀解析与流控配置失败回滚保护，同时在流控页将下行带宽上限调至上行上方防填反；为 5 GHz Wi-Fi 引入实测低延迟默认参数（单调分级 HE MU-EDCA、`DTIM=1`、关闭 `U-APSD`）并移除弱信号下易引发重传降速的激进重排缩短（保配置升级温和补齐且绝不覆写自定义配置）；吸收上游下联光口 `switchdev` 漫游表项即时清理与并发隔离锁加固、10G-EPON 协议解析加固及光猫诊断页原生 EPON OAM 展示；已通过 **396/396 项 Rust 全特性单元测试**、54/54 项宿主机门禁、265 个签名软件包逐包验签及真实 `usign` 离线验签。
+- **v2.2.0 正式版增强与验证**：彻底排查并修复下联光口（Mini-OLT）在真机上的启动锁死问题，实现纯开源出厂光模块标定分区解析、硬件/软件双重寄存器防护与停机紧急关光联锁（默认关闭、零常驻进程）；重写移动端（390px 窄屏）管理界面排版与下拉框定位并移除残留低对比暗色样式，根治手机端网页终端（TTYD）白屏问题并支持 HTTPS 混合内容检测与一键原生加密；针对苹果、小米、华为等多品牌手机统一优化 Wi-Fi 7 游戏低延迟默认参数，并加固无线智能流控硬件队列分类保护与规则事务化回滚；已通过多轮对抗安全复审（0 P0 / 0 P1）、**435/435 项 Rust 全特性单元测试 + 真实 2 MB 出厂分区标定验证**、58/58 项宿主机门禁、45/45 项发布检查、Chrome/WebKit 多端视口实测、265 个签名软件包逐包验签、真实 `usign` 离线验签及双板镜像解包复核。
 
 <details>
-<summary>查看 v2.1.2 两个升级镜像的 SHA-256</summary>
+<summary>查看 v2.2.0 两个升级镜像的 SHA-256</summary>
 
 | 闪存版本 | 文件名 | 大小 | SHA-256 |
 | --- | --- | ---: | --- |
-| **512M 闪存版（464M 可用单分区）** | `istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin` | 29,164,192 B | `9811c6480cf165eff6fab99cd41ab6237e48d0c31530fd064fce1dd222c53de7` |
-| **256M 闪存版（213M 可用单分区）** | `istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin` | 29,163,926 B | `cec85820af3e20113d761e0f5cf123557cfb4b5b3a19350e5f8d5f636508f5e9` |
+| **512M 闪存版（464M 可用单分区）** | `istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin` | 29,225,632 B | `0a7379462f40dd0e4031244320136ecf979c4bbe6ca1ceb4157fa30e61601a78` |
+| **256M 闪存版（213M 可用单分区）** | `istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin` | 29,225,366 B | `115e9a944002d5e4c7195bfdfa99023ed8e889fb7ea00d9687257e509fda4168` |
 
-镜像中的系统标识为 `iStoreOS 25.12.6 ZWRT-2.1.2`（构建源码提交 `0ba7814fc1`）。对应的[固件源码](https://github.com/Heroicus/ZWRT-G100S-17N3/commit/0ba7814fc1ba08534a196261cd71ec86245e69a9)与发布提交差异仅涉及 README；265 个软件源包（252 个 `7.3.8-r15` 内核模块与 13 个按需防火墙兼容包）均使用官方发布私钥逐包签署并发布至 `gh-pages`，同时完整保留 `v2.1.1` 软件源。过渡镜像与工具的校验值见[完整清单][sums]。
+镜像中的系统标识为 `iStoreOS 25.12.6 ZWRT-2.2.0`（构建源码提交 `e73a3fcee3`）。对应的[固件源码](https://github.com/Heroicus/ZWRT-G100S-17N3/commit/e73a3fcee373376d41ec8e00ab1e506f5b607c90)与发布提交差异仅涉及 README；265 个软件源包（252 个 `7.3.8-r16` 内核模块与 13 个按需防火墙兼容包）均使用官方发布私钥逐包签署并发布至 `gh-pages`，同时完整保留 `v2.1.1` 与 `v2.1.2` 软件源。过渡镜像与工具的校验值见[完整清单][sums]。
 
 </details>
 
@@ -51,7 +51,7 @@ uci -q get 'system.@system[0].compat_version'
 ## 同布局升级
 
 - **已运行 v2.0.0 及以后版本**：可直接在首页使用内置**一键在线 OTA**（自动查询 [OTA 更新清单][ota-manifest]，通过板型与分区布局校验、内存安全余量检查、流式 SHA-256 与 `sysupgrade -T` 干跑预检、刷写前二次复核等五重防变砖保护后再保留配置刷写）。
-- **从 v1.x 升级到 v2.0.0**：按以下步骤通过网页或 SSH 同布局升级：
+- **从 v1.5.0 / v1.x 升级到 v2.2.0**：按以下步骤通过网页或 SSH 同布局无损直刷（可保留配置）：
 
 1. 使用网线直连 LAN 口，先在 **系统 → 备份与升级** 导出配置。电脑同时连接光猫 Wi-Fi 和网线时，确认管理流量走网线。
 2. 核对下载文件的校验值。在 **系统 → 备份与升级** 上传 `.bin`，按页面提示核对兼容性。系统拒绝镜像时不要强制刷写。
@@ -147,7 +147,7 @@ iw dev | grep -E 'Interface|channel'
 
 ## 软件源、OTA 与构建
 
-[软件源目录](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/) · [v2.1.2 签名索引][kmods-v2] · [OTA 更新清单][ota-manifest] · [构建工作流](.github/workflows/build-istoreos-g100s.yml)
+[软件源目录](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/) · [v2.2.0 签名索引][kmods-v2] · [OTA 更新清单][ota-manifest] · [构建工作流](.github/workflows/build-istoreos-g100s.yml)
 
 发布流程为仓库内的 kernel 和 kmod APK 逐包签名，同时签署软件源索引。固件和过渡镜像用下载页的 SHA-256 清单核对。APK 公钥的 DER SHA-256 指纹为 `56b9ce0342b6c975d5223b160d7a9ec4b76953600908d3a165b1a2b680f12f2c`。
 
@@ -164,6 +164,7 @@ set -euo pipefail
 ./scripts/feeds install -a
 tools/g100s-17n3/prepare-cpufreq.sh
 tools/g100s-17n3/prepare-luci-wireless.sh
+tools/g100s-17n3/prepare-ttyd.sh
 work=$(mktemp -d)
 printf 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$(go env GOROOT)" > "$work/go.config"
 tools/g100s-17n3/prepare-dual-profile.sh "$work/dual.config" "$work/go.config"
@@ -188,10 +189,10 @@ tools/g100s-17n3/stage-dual-release.sh "$work/result" "$fingerprint"
 
 基于 [iStoreOS](https://github.com/istoreos/istoreos)、[OpenWrt](https://openwrt.org/) 和 [ZWRT](https://github.com/fxfall/ZWRT) 的工作。感谢 [Allen-1002](https://github.com/Allen-1002) 对平台、G100P 和 Wi-Fi 转发的贡献。项目按 [GPL-2.0-only](COPYING) 发布，各组件遵循其适用许可。
 
-[s-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.1.2/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin
-[p-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.1.2/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin
-[s-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.1.2/istoreos-zte-zx279133-zte_g100s-17n3.manifest
-[p-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.1.2/istoreos-zte-zx279133-zte_g100p-17n3-256m.manifest
-[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.1.2/SHA256SUMS.txt
-[kmods-v2]: https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.1.2/packages.adb
+[s-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.2.0/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin
+[p-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.2.0/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin
+[s-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.2.0/istoreos-zte-zx279133-zte_g100s-17n3.manifest
+[p-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.2.0/istoreos-zte-zx279133-zte_g100p-17n3-256m.manifest
+[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.2.0/SHA256SUMS.txt
+[kmods-v2]: https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.2.0/packages.adb
 [ota-manifest]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json
