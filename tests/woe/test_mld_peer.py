@@ -167,6 +167,11 @@ static int zte_wifi_mld5_add(struct net_device *dev, const u8 *addr, u8 idx,
     if (reset_race) engine.ser_in_progress=true;
     return 19;
 }
+static int zte_wifi_mld_add_ps(struct net_device *dev, const u8 *addr, u8 idx,
+                               u16 wcid, const u8 *mac, bool direct, u8 band, bool start_ps) {
+    assert(client.mlo && band==1 && start_ps);
+    return zte_wifi_mld5_add(dev,addr,idx,wcid,mac,direct);
+}
 static int zte_wifi_mld_add(struct net_device *dev, const u8 *addr, u8 idx,
                             u16 wcid, const u8 *mac, bool direct, u8 band) {
     assert(!device.mt76.mutex && dev==&host && wcid==99 && idx==43 && !band);

@@ -95,6 +95,15 @@ struct mt7996_ps_hw_snap {
 	u64 dmad_submitted, dmad_consumed;
 	u32 idm_pending;
 	bool valid;
+	ktime_t wake;
+	bool host_clear;
+};
+
+struct mt7996_ps_host_fence {
+	ktime_t wake;
+	unsigned long grace;
+	int token;
+	bool started, checked_frags, sealed, done;
 };
 
 struct mt7996_woe_ps_peer {
@@ -114,6 +123,7 @@ struct mt7996_woe_ps_peer {
 	u32 tcf_cookie, hold_entries, hold_exits;
 	u32 hold_free, hold_added, quiet, rolling, relief;
 	u64 idm_target, dmad_target;
+	struct mt7996_ps_host_fence host;
 	u32 last_queued, idm_waits, dmad_waits, inflight_waits;
 	unsigned long hold_seen, progress_at, due;
 	u32 progress_free, progress_taken, stalls, backoffs;
@@ -387,6 +397,93 @@ static void mt7996_ps_reschedule(struct mt7996_woe_ps *ps)
 	spin_unlock_irqrestore(&ps->lock, flags);
 }
 
+static bool mt7996_ps_pending_before(struct sk_buff_head *q, codel_time_t cut)
+{
+	struct sk_buff *skb;
+	bool pending;
+
+	spin_lock_bh(&q->lock);
+	skb = skb_peek(q);
+	pending = skb && codel_time_before_eq(IEEE80211_SKB_CB(skb)->control.enqueue_time,
+					      cut);
+	spin_unlock_bh(&q->lock);
+	return pending;
+}
+
+/* ps->io pins the binding. Never take the FQ or token lock under ps->lock.
+ * mt76_txq_schedule() holds RCU from dequeue through token publication.
+ * After the last such reader, every pre-wake skb is either retired or
+ * represented by a token carrying its original queue timestamp.
+ */
+static bool mt7996_ps_host_clear(struct mt7996_dev *dev,
+				 struct mt7996_woe_ps_peer *peer,
+				 struct ieee80211_sta *sta, ktime_t wake)
+{
+	struct mt7996_ps_host_fence *f = &peer->host;
+	codel_time_t cut = ktime_to_ns(wake) >> CODEL_SHIFT;
+	struct mt76_txwi_cache *t;
+	int n;
+
+	if (f->wake != wake)
+		*f = (struct mt7996_ps_host_fence){ .wake = wake };
+	if (f->done)
+		return true;
+	if (!f->started) {
+		if (ieee80211_sta_ps_before(sta, cut))
+			return false;
+		/* PS responses bypass the regular TXQs. Link pointers can
+		 * appear before mt76 initializes and publishes their WCIDs.
+		 */
+		for (n = 0; n < IEEE80211_MLD_MAX_NUM_LINKS; n++) {
+			struct mt7996_sta_link *link = mt7996_sta_link((void *)sta->drv_priv, n);
+
+			if (!link || mt76_wcid_ptr(dev, link->wcid.idx) != &link->wcid)
+				continue;
+			if (mt7996_ps_pending_before(&link->wcid.tx_pending, cut) ||
+			    mt7996_ps_pending_before(&link->wcid.tx_offchannel, cut))
+				return false;
+		}
+		f->grace = start_poll_synchronize_rcu();
+		f->started = true;
+	}
+	if (!f->checked_frags) {
+		if (!poll_state_synchronize_rcu(f->grace))
+			return false;
+		/* A dequeued skb can have queued fragments before exiting
+		 * RCU. Cover their own dequeue-to-submit interval too.
+		 */
+		if (ieee80211_sta_ps_before(sta, cut)) {
+			f->started = false;
+			return false;
+		}
+		f->grace = start_poll_synchronize_rcu();
+		f->checked_frags = true;
+	}
+	if (!f->sealed) {
+		if (!poll_state_synchronize_rcu(f->grace))
+			return false;
+		f->sealed = true;
+	}
+
+	/* TX_FREE and abort both remove the exact token. Resume at the
+	 * first outstanding ID, not at the beginning of a rolling queue.
+	 */
+	spin_lock_bh(&dev->mt76.token_lock);
+	for (n = 0; n < 64; n++) {
+		t = idr_get_next(&dev->mt76.token, &f->token);
+		if (!t) {
+			f->done = true;
+			break;
+		}
+		if (t->ps_owner == peer->wcid &&
+		    codel_time_before_eq(t->ps_enqueued, cut))
+			break;
+		f->token++;
+	}
+	spin_unlock_bh(&dev->mt76.token_lock);
+	return f->done;
+}
+
 /* For a TCF FIFO or a bound MLO link which already owns an IDM gate.
  * MLO only observes completion; it never enables a station-wide hold.
  * A work timeout, a rising queue or a large but shrinking tail is not
@@ -394,8 +491,7 @@ static void mt7996_ps_reschedule(struct mt7996_woe_ps *ps)
  * across IDM Q11 and WOE CPU_DMAD (sampled under ps->io outside ps->lock)
  * plus per-STA host_inflight headroom before flipping r36[29] back to HW.
  * Only sustained critical memory pressure allows early escape for TCF.
- * MLO shares its TXQ across links: after a bounded grace period freeze
- * the hardware epochs, not the continually replenished station backlog.
+ * Only post-fence MLO traffic may bypass the rolling backlog check.
  */
 static bool mt7996_ps_tcf_draining(struct mt7996_woe_ps *ps,
 				    struct mt7996_woe_ps_peer *peer,
@@ -434,6 +530,8 @@ static bool mt7996_ps_tcf_draining(struct mt7996_woe_ps *ps,
 		peer->progress_at = jiffies;
 		peer->slow_poll = false;
 	}
+	if (peer->mlo && (!hw || !hw->host_clear || hw->wake != peer->queued_at))
+		goto wait;
 	rolling_mlo = peer->mlo &&
 		jiffies - peer->wake_at >= msecs_to_jiffies(MT7996_PS_DRAIN_MS);
 	if (!rolling_mlo && (depth || snapshot.queued || non_aql)) {
@@ -650,9 +748,23 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 		if (READ_ONCE(peer->bound) &&
 		    (READ_ONCE(peer->holding) || READ_ONCE(peer->mlo)) &&
 		    READ_ONCE(peer->applied) && !READ_ONCE(peer->wanted) &&
-		    !time_after(READ_ONCE(peer->due), jiffies))
+		    !time_after(READ_ONCE(peer->due), jiffies)) {
 			mt7996_ps_hw_snapshot(ps->dev, READ_ONCE(peer->phy_idx),
 					      &hw);
+			if (peer->mlo) {
+				struct ieee80211_sta *sta;
+
+				rcu_read_lock();
+				spin_lock_irqsave(&ps->lock, flags);
+				sta = mt7996_ps_station(ps, peer);
+				hw.wake = peer->queued_at;
+				spin_unlock_irqrestore(&ps->lock, flags);
+				if (sta)
+					hw.host_clear = mt7996_ps_host_clear(ps->dev, peer,
+									    sta, hw.wake);
+				rcu_read_unlock();
+			}
+		}
 
 		spin_lock_irqsave(&ps->lock, flags);
 		if (!peer->pending || time_after(peer->due, jiffies))
@@ -717,7 +829,7 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 			mt7996_ps_defer(peer, msecs_to_jiffies(5U << peer->retries));
 			peer->retries++;
 		} else if (ret == -EAGAIN && peer->applied && !target &&
-			   peer->holding) {
+			   (peer->holding || peer->mlo)) {
 			/* The NPU still owns a verified IDM route. Do not
 			 * discard its FIFO or turn a subsequent doze into a
 			 * duplicate. A PM edge resets both deadline and retry.
@@ -725,7 +837,8 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 			if (peer->retries == 4)
 				peer->backoffs++;
 			peer->retries = 5;
-			peer->hold_zero = false;
+			if (peer->holding)
+				peer->hold_zero = false;
 			mt7996_ps_defer(peer, msecs_to_jiffies(250));
 		} else if (ret == -ESTALE) {
 			peer->bound = false;
@@ -894,6 +1007,7 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 		peer->rearm = false;
 		peer->sleep_pending = false;
 		peer->mlo = sta && sta->mlo;
+		peer->host = (struct mt7996_ps_host_fence){};
 		peer->rearms = peer->mlo ? link->sta->woe_mlo_rearms : 0;
 		peer->timing = false;
 		peer->holding = false;
@@ -935,8 +1049,11 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 		peer->phy_idx = link->wcid.phy_idx;
 		ether_addr_copy(peer->mac, mac);
 		peer->pending = false;
-		peer->applied = false;
-		peer->wanted = false;
+		/* MLO reservations start on IDM. Only the live binding may
+		 * release that gate, through the normal verified wake path.
+		 */
+		peer->applied = peer->mlo;
+		peer->wanted = peer->mlo;
 		peer->retries = 0;
 		/* Atomic lookup also catches a drain completed before bind. */
 		status = zte_wifi_mld_generation(peer->wcid, port, mac, &peer->generation);
@@ -947,7 +1064,10 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 			peer->revoked = true;
 			wiphy_work_queue(mt76_hw(ps->dev)->wiphy, &ps->dev->woe_rekey_work);
 		}
-		if (!READ_ONCE(link->twt.flowid_mask) &&
+		if (peer->mlo)
+			mt7996_woe_ps_request(ps, peer,
+				test_bit(MT_WCID_FLAG_PS, &link->wcid.flags));
+		else if (!READ_ONCE(link->twt.flowid_mask) &&
 		    (test_bit(MT_WCID_FLAG_PS, &link->wcid.flags) ||
 		     (READ_ONCE(link->woe_pm_fallback) &&
 		      READ_ONCE(link->rx_pm) == 2 &&
@@ -980,7 +1100,7 @@ void mt7996_zte_woe_ps_event(struct mt7996_dev *dev,
 	struct mt7996_woe_ps_peer *peer;
 	struct mt7996_woe_ps *ps;
 	unsigned long flags;
-	u8 port = READ_ONCE(link->woe_vport);
+	u8 port;
 	u16 idx = link->wcid.idx;
 
 	if (!ctx || !READ_ONCE(ctx->active) || READ_ONCE(ctx->ser_in_progress) ||
@@ -990,6 +1110,10 @@ void mt7996_zte_woe_ps_event(struct mt7996_dev *dev,
 
 	ps = &ctx->ps;
 	spin_lock_irqsave(&ps->lock, flags);
+	/* An event preceding bind is covered by the owner's PS snapshot;
+	 * an event following it must see the newly published vport.
+	 */
+	port = READ_ONCE(link->woe_vport);
 	if (!asleep && !ps->stopped && READ_ONCE(link->woe_retry) &&
 	    !time_after(link->woe_retry_due, jiffies) &&
 	    !test_bit(MT_WCID_FLAG_PS, &link->wcid.flags))
@@ -2256,7 +2380,10 @@ out:
 	    !READ_ONCE(ctx->active))
 		return -EAGAIN;
 
-	if (band)
+	if (sta->mlo)
+		ret = zte_wifi_mld_add_ps(ndev, bssid, bss_idx, wcid, sta->addr,
+					  zte_mld5_direct, band, true);
+	else if (band)
 		ret = zte_wifi_mld5_add(ndev, bssid, bss_idx, wcid, sta->addr,
 					zte_mld5_direct);
 	else

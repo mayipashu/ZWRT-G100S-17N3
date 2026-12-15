@@ -703,13 +703,21 @@ int main(void)
     expire(212);
     assert(!asleep(1) && events==count+1);
 
-    /* No cached pointer survives WCID removal or unbind. */
+    /* A key transition drops the vport but not the last accepted clear. */
     report(sleep,sizeof(sleep),0);
     jiffies++; observation(1,false);
+    assert(asleep(1) && link->woe_rx_deferred);
+    int scheduled=txq[1].scheduled;
+    link->woe_vport=0;
     mt7996_woe_ps_binding(&chip,link,false);
-    count=events; expire(252);
-    assert(asleep(1) && events==count && !link->woe_rx_deferred);
+    assert(!asleep(1) && txq[1].scheduled==scheduled+1 && !link->woe_rx_deferred);
+    link->woe_vport=18;
     mt7996_woe_ps_binding(&chip,link,true);
+    assert(!asleep(1) && link->woe_pm_fallback && !link->woe_rx_ps);
+    count=events; expire(252);
+    assert(!asleep(1) && events==count && txq[1].scheduled==scheduled+1);
+
+    /* No cached pointer survives WCID removal. */
     report(sleep,sizeof(sleep),0);
     jiffies++; observation(1,false);
     dev->wcid[4]=NULL;

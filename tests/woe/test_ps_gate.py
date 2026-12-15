@@ -167,7 +167,7 @@ static int zx279133_smmu0_write(struct zx279133_eth *e, u32 offset,
 '''
 
 CASES = r'''
-static void init(void)
+static void init_ps(bool start_ps)
 {
     assert(!spinning && !locked && !reading);
     memset(eth,0,sizeof(*eth));
@@ -188,9 +188,10 @@ static void init(void)
     reads=writes=fail_read=revoke_on_read=0;
     fail_setup=0;
     pending_work=0;
-    assert(zte_wifi_mld_add(&ap,primary,4,1,first,true,1)==17);
+    assert(zte_wifi_mld_add_ps(&ap,primary,4,1,first,true,1,start_ps)==17);
     assert(zte_wifi_mld_add(&ap,partner,8,2,second,true,0)==18);
 }
+static void init(void) { init_ps(false); }
 static void publish(unsigned int id)
 {
     struct zx279133_wifi_sta_entry *s=&eth->wifi_stas[id];
@@ -219,6 +220,13 @@ static void enter_sleep(void)
 }
 int main(void)
 {
+    /* The NPU worker may run before radio binding or any PS callback. */
+    init_ps(true);
+    assert(sta->dirty && sta->mld_ps && !eth->wifi_stas[2].mld_ps);
+    publish(1);
+    assert(out->mld_ps_active && (bss_rows[1][3]&BIT(29)));
+    assert(!zte_wifi_mld_ps_set_gen(1,17,first,false,out->mld_gen));
+    assert(!out->mld_ps_active && !(bss_rows[1][3]&BIT(29)));
     init();
     /* A PM event can precede the worker's first publication. */
     assert(!zte_wifi_mld_ps_set(1,17,first,true) && !writes && !reads);
@@ -399,6 +407,7 @@ def make_src(work):
              body(wifi, 'static bool zx279133_mld5_policy_ready('),
              body(wifi, 'static bool zx279133_mld5_eligible('),
              body(wifi[wifi.index('/* Shared by AP link removal'):], 'static void zx279133_mld5_retire('),
+             body(wifi, 'int zte_wifi_mld_add_ps('),
              body(wifi, 'int zte_wifi_mld_add('),
              body(wifi, 'static int zx279133_mld5_program('),
              body(wifi, 'void zx279133_mld5_drain_complete('),

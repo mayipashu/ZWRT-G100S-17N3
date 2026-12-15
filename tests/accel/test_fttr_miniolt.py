@@ -83,21 +83,23 @@ class MiniOltTests(unittest.TestCase):
         self.assertIn('zx201_laser_allowed = true;', store_fn)
 
         ioctl_fn = extract_func(src, 'static long zx201_miniolt_ioctl(')
-        self.assertIn('reg == ZX201_REG_GPON_DTX_TX_CFG && !zx201_laser_allowed', ioctl_fn)
+        self.assertIn('reg == ZX201_REG_GPON_DTX_TX_CFG &&', ioctl_fn)
+        self.assertIn('!zx201_laser_allowed || zx201_shutdown_failed', ioctl_fn)
         self.assertIn('wval |= ZX201_GPON_DTX_PONDIS_SOFT;', ioctl_fn)
         self.assertIn('reg == ZX201_REG_GPIO_DIR_OUT', ioctl_fn)
         self.assertIn('regmap_update_bits(zx201_miniolt_map, reg, mask', ioctl_fn)
         self.assertIn('ZX201_GPIO_BOB_CHIP_RESET', ioctl_fn)
 
         status_fn = extract_func(src, 'static ssize_t fttr_status_show(')
-        self.assertIn('unsigned int tx_dis_reg = ZX201_MINIOLT_TX_DIS_BIT;', status_fn)
-        self.assertIn('unsigned int dtx_tx_cfg = ZX201_GPON_DTX_PONDIS_SOFT;', status_fn)
-        self.assertIn('dtx_tx_cfg=0x%08x opt_ctrl_cfg=0x%08x laser_allowed=%u', status_fn)
         ctrl_show_fn = extract_func(src, 'static ssize_t fttr_ctrl_show(')
-        self.assertIn('unsigned int tx_dis_reg = ZX201_MINIOLT_TX_DIS_BIT;', ctrl_show_fn)
-        self.assertIn('unsigned int dtx_tx_cfg = ZX201_GPON_DTX_PONDIS_SOFT;', ctrl_show_fn)
+        for show in (status_fn, ctrl_show_fn):
+            self.assertIn('!zx201_read_interlock_locked(map, &st)', show)
+            self.assertIn('ready=0 read_error=1', show)
+            self.assertNotIn('(void)regmap_read', show)
+        self.assertIn('dtx_tx_cfg=0x%08x opt_ctrl_cfg=0x%08x laser_allowed=%u', status_fn)
 
-        # Compile and execute real zx201_miniolt_reg_allowed() + zx201_assert_laser_off_locked()
+        # Compile the actual allowlist, dual-register shutdown and interlock readback.
+        interlock = src[src.index('static bool zx201_gpio_sample('):src.index('static ssize_t fttr_status_show(')]
         allow_fn = extract_func(src, 'static bool zx201_miniolt_reg_allowed(')
         assert_off_fn = extract_func(src, 'static int zx201_assert_laser_off_locked(')
         harness = self.root / 'test_765.c'
@@ -106,6 +108,7 @@ class MiniOltTests(unittest.TestCase):
 #include <stdbool.h>
 #include <stdint.h>
 typedef uint32_t u32;
+typedef uint8_t u8;
 #define BIT(n) (1U << (n))
 #define ZX201_ID_REG 0x4cU
 #define ZX201_INNERPORT_MAC 0x090000U
@@ -117,6 +120,11 @@ typedef uint32_t u32;
 #define ZX201_REG_OLT_LED1 0x000008U
 #define ZX201_REG_OPTICAL_STATE 0x00000aU
 #define ZX201_REG_GPIO_DIR_OUT 0x000038U
+#define ZX201_REG_GPIO_IN 0x00003cU
+#define ZX201_GPIO_DIR_BIT(pin) BIT(16 + (pin))
+#define ZX201_GPIO_DATA_BIT(pin) BIT(pin)
+#define ZX201_GPIO_PON_ABS_SFP 2U
+#define ZX201_GPIO_BOB_CHIP_RESET 6U
 #define ZX201_REG_MINIOLT_TX_DIS 0x004400U
 #define ZX201_MINIOLT_TX_DIS_BIT BIT(0)
 #define ZX201_REG_GPON_OPT_CTRL_CFG 0x030065U
@@ -130,8 +138,11 @@ struct regmap {
     unsigned int saw_gpon;
     int fail_legacy;
     int fail_gpon;
+    unsigned int fail_read;
+    unsigned int invalid_read;
 };
 static bool zx201_laser_allowed = true;
+static bool zx201_shutdown_failed;
 static int zx201_miniolt_lock;
 #define lockdep_assert_held(l) ((void)(l))
 
@@ -147,7 +158,21 @@ static int regmap_set_bits(struct regmap *map, unsigned int reg, unsigned int bi
     }
     return -1;
 }
-''' + allow_fn + assert_off_fn + '''
+static int regmap_read(struct regmap *map, unsigned int reg, unsigned int *val)
+{
+    if (reg == map->fail_read)
+        return -5;
+    if (reg == map->invalid_read)
+        *val = ~0U;
+    else if (reg == ZX201_REG_MINIOLT_TX_DIS)
+        *val = map->saw_legacy;
+    else if (reg == ZX201_REG_GPON_DTX_TX_CFG)
+        *val = map->saw_gpon;
+    else
+        *val = 0;
+    return 0;
+}
+''' + allow_fn + assert_off_fn + interlock + '''
 int main(void)
 {
     /* RO allowed */
@@ -211,9 +236,36 @@ int main(void)
     struct regmap m2 = { .fail_legacy = -5, .fail_gpon = 0 };
     zx201_laser_allowed = true;
     assert(zx201_assert_laser_off_locked(&m2) == -5);
-    assert(!zx201_laser_allowed);
+    assert(zx201_laser_allowed && zx201_shutdown_failed);
     assert(m2.saw_legacy == ZX201_MINIOLT_TX_DIS_BIT);
     assert(m2.saw_gpon == ZX201_GPON_DTX_PONDIS_SOFT);
+    struct zx201_interlock st;
+    assert(!zx201_read_interlock_locked(&m2, &st));
+    m2.fail_legacy = 0;
+    m2.fail_gpon = -5;
+    assert(zx201_assert_laser_off_locked(&m2) == -5);
+    assert(zx201_laser_allowed && !zx201_read_interlock_locked(&m2, &st));
+    m2.fail_gpon = 0;
+    assert(zx201_assert_laser_off_locked(&m2) == 0);
+    assert(zx201_read_interlock_locked(&m2, &st) && st.tx_disable);
+    unsigned int regs[] = { ZX201_REG_MINIOLT_TX_DIS, ZX201_REG_GPON_DTX_TX_CFG,
+                            ZX201_REG_GPIO_DIR_OUT, ZX201_REG_GPIO_IN };
+    for (unsigned int i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+        m2.fail_read = regs[i];
+        assert(!zx201_read_interlock_locked(&m2, &st));
+        m2.fail_read = 0;
+        m2.invalid_read = regs[i];
+        assert(!zx201_read_interlock_locked(&m2, &st));
+        m2.invalid_read = 0;
+    }
+    m2.saw_gpon = 0;
+    assert(!zx201_read_interlock_locked(&m2, &st));
+    m2.saw_legacy = 0;
+    assert(zx201_read_interlock_locked(&m2, &st) && !st.tx_disable);
+    m2.fail_legacy = m2.fail_gpon = -5;
+    m2.fail_read = ZX201_REG_GPON_DTX_TX_CFG;
+    assert(zx201_assert_laser_off_locked(&m2) == -5);
+    assert(!zx201_laser_allowed && !zx201_read_interlock_locked(&m2, &st));
     return 0;
 }
 ''')

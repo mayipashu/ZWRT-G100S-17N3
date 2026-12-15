@@ -699,13 +699,31 @@ impl FttrSysfsStatus {
     /// Returns `true` ONLY when kernel `fttr_status` explicitly confirms laser is OFF
     /// (`tx_disable=1` AND `laser_allowed=0`).
     pub fn confirms_laser_off(&self) -> bool {
-        self.tx_disable == Some(true) && self.laser_allowed == Some(false)
+        self.ready != Some(false)
+            && self.tx_disable == Some(true)
+            && self.laser_allowed == Some(false)
+    }
+
+    pub(crate) fn verify_shutdown(&self) -> Result<()> {
+        if !self.confirms_laser_off() {
+            return Err(OltError::SafetyInterlock(format!(
+                "未确认下行激光已关闭 (tx_disable={:?}, laser_allowed={:?})",
+                self.tx_disable, self.laser_allowed
+            )));
+        }
+        if self.bob_reset_n != Some(false) {
+            return Err(OltError::SafetyInterlock(format!(
+                "未确认 GPIO6 硬件复位脚拉低 (bob_reset_n={:?})", self.bob_reset_n
+            )));
+        }
+        Ok(())
     }
 }
 
 /// Parses whitespace-separated `key=0`/`key=1` tokens from ZX279201 `fttr_status` / `fttr_ctrl`.
 pub fn parse_fttr_sysfs_status(text: &str) -> FttrSysfsStatus {
     let mut out = FttrSysfsStatus::default();
+    let mut dtx_disable = None;
     for tok in text.split_ascii_whitespace() {
         let Some((k, v)) = tok.split_once('=') else {
             continue;
@@ -716,6 +734,16 @@ pub fn parse_fttr_sysfs_status(text: &str) -> FttrSysfsStatus {
             _ => None,
         };
         match k {
+            // Never accept stale-looking interlock bits alongside a failed snapshot.
+            "read_error" if bit != Some(false) => return FttrSysfsStatus::default(),
+            "ready" if bit.is_none() => return FttrSysfsStatus::default(),
+            "dtx_tx_cfg" => {
+                let raw = v.strip_prefix("0x").and_then(|s| u32::from_str_radix(s, 16).ok());
+                match raw {
+                    None | Some(u32::MAX) => return FttrSysfsStatus::default(),
+                    Some(cfg) => dtx_disable = Some(cfg & gpon::GDTX_TX_CFG_PONDIS_SOFT != 0),
+                }
+            }
             "ready" => out.ready = bit,
             "pon_abs" => out.pon_abs = bit,
             "laser_allowed" => out.laser_allowed = bit,
@@ -726,6 +754,9 @@ pub fn parse_fttr_sysfs_status(text: &str) -> FttrSysfsStatus {
             "compat_active" => out.compat_active = bit,
             _ => {}
         }
+    }
+    if dtx_disable.is_some() && dtx_disable != out.tx_disable {
+        return FttrSysfsStatus::default();
     }
     out
 }
@@ -3004,23 +3035,27 @@ impl LaserSafetyGuard {
         operator_authorized: bool,
         xcvr: &mut crate::ux3326::Ux3326Transceiver,
     ) -> Result<()> {
+        self.try_laser_on(operator_authorized, xcvr)
+            .map_err(|e| crate::with_shutdown_error(e, self.assert_laser_off()))
+    }
+
+    fn try_laser_on(
+        &self,
+        operator_authorized: bool,
+        xcvr: &mut crate::ux3326::Ux3326Transceiver,
+    ) -> Result<()> {
         if !operator_authorized {
-            let _ = self.assert_laser_off();
             return Err(OltError::SafetyInterlock(
                 "未获得明确开光授权，拒绝开启下行激光器".to_string(),
             ));
         }
 
         // Never release reset here. Even a short pulse invalidates the earlier calibration.
-        if let Err(e) = xcvr.verify_for_transmit(self.bus.as_ref()) {
-            let _ = self.assert_laser_off();
-            return Err(e);
-        }
+        xcvr.verify_for_transmit(self.bus.as_ref())?;
         self.gpio6_released.store(true, Ordering::SeqCst);
 
         if let Some(ref ctrl) = self.fttr_ctrl_path {
             let status_path = self.fttr_status_path.as_deref().ok_or_else(|| {
-                let _ = self.assert_laser_off();
                 OltError::SafetyInterlock(
                     "缺少内核 fttr_status 回读路径，拒绝假装开启下行激光器".to_string(),
                 )
@@ -3030,27 +3065,21 @@ impl LaserSafetyGuard {
                 Ok(st) if st.bob_reset_n == Some(true) && st.module_present(Some(xcvr)))
             {
                 xcvr.invalidate_calibration();
-                let _ = self.assert_laser_off();
                 return Err(OltError::SafetyInterlock(
                     "未确认光模块在位并解除复位，拒绝开光".to_string(),
                 ));
             }
 
             fs::write(ctrl, "tx_disable=0\n").map_err(|e| {
-                let _ = self.assert_laser_off();
-                OltError::SafetyInterlock(format!("解锁内核激光控制节点失败，已强制关光: {e}"))
+                OltError::SafetyInterlock(format!("解锁内核激光控制节点失败: {e}"))
             })?;
 
             let st = read_fttr_sysfs_status(status_path).map_err(|e| {
-                let _ = self.assert_laser_off();
-                OltError::SafetyInterlock(format!(
-                    "回读内核 fttr_status 失败，已强制关光拒绝谎报开光: {e}"
-                ))
+                OltError::SafetyInterlock(format!("回读内核 fttr_status 失败: {e}"))
             })?;
             if !st.confirms_laser_allowed_for(Some(xcvr)) {
-                let _ = self.assert_laser_off();
                 return Err(OltError::SafetyInterlock(format!(
-                    "内核 fttr_status 完整回读未确认允许开光 (ready={:?}, pon_abs={:?}, bob_reset_n={:?}, tx_disable={:?}, fttr_ctrl_en={:?}, pon_configured={:?}, compat_active={:?}, laser_allowed={:?})，已强制关光",
+                    "内核 fttr_status 完整回读未确认允许开光 (ready={:?}, pon_abs={:?}, bob_reset_n={:?}, tx_disable={:?}, fttr_ctrl_en={:?}, pon_configured={:?}, compat_active={:?}, laser_allowed={:?})",
                     st.ready,
                     st.pon_abs,
                     st.bob_reset_n,
@@ -3062,20 +3091,15 @@ impl LaserSafetyGuard {
                 )));
             }
 
-            let tx_dis = self.bus.read32(top::REG_MINIOLT_TX_DIS).map_err(|e| {
-                let _ = self.assert_laser_off();
-                e
-            })?;
+            let tx_dis = self.bus.read32(top::REG_MINIOLT_TX_DIS)?;
             if tx_dis == 0xffff_ffff {
-                let _ = self.assert_laser_off();
                 return Err(OltError::Bus(
-                    "读取硬件主关光位 0x004400 返回全 1 异常 (0xffffffff)，已强制关光".to_string(),
+                    "读取硬件主关光位 0x004400 返回全 1 异常 (0xffffffff)".to_string(),
                 ));
             }
             if (tx_dis & top::MINIOLT_TX_DIS_BIT) != 0 {
-                let _ = self.assert_laser_off();
                 return Err(OltError::SafetyInterlock(
-                    "硬件主关光位 0x004400 仍处于关断状态，已强制关光".to_string(),
+                    "硬件主关光位 0x004400 仍处于关断状态".to_string(),
                 ));
             }
 
@@ -3087,36 +3111,28 @@ impl LaserSafetyGuard {
         // Offline / sysfs-less mode (e.g. InMemoryBus tests): still fail-closed unless unlocked.
         if let Some(ref status_path) = self.fttr_status_path {
             let st = read_fttr_sysfs_status(status_path).map_err(|e| {
-                let _ = self.assert_laser_off();
-                OltError::SafetyInterlock(format!("回读 fttr_status 失败，已保持关光: {e}"))
+                OltError::SafetyInterlock(format!("回读 fttr_status 失败: {e}"))
             })?;
             if !st.confirms_laser_allowed_for(Some(xcvr)) {
-                let _ = self.assert_laser_off();
                 return Err(OltError::SafetyInterlock(
-                    "fttr_status 回读未确认 laser_allowed=1，已保持关光状态".to_string(),
+                    "fttr_status 回读未确认 laser_allowed=1".to_string(),
                 ));
             }
             self.bus.set_laser_allowed_state(true);
         } else if !self.bus.is_laser_allowed() {
-            let _ = self.assert_laser_off();
             return Err(OltError::SafetyInterlock(
-                "底层激光安全联锁未解锁，已保持关光状态".to_string(),
+                "底层激光安全联锁未解锁".to_string(),
             ));
         }
 
-        let tx_dis = self.bus.read32(top::REG_MINIOLT_TX_DIS).map_err(|e| {
-            let _ = self.assert_laser_off();
-            e
-        })?;
+        let tx_dis = self.bus.read32(top::REG_MINIOLT_TX_DIS)?;
         if tx_dis == 0xffff_ffff {
-            let _ = self.assert_laser_off();
             return Err(OltError::Bus(
                 "读取硬件主关光位 0x004400 返回全 1 异常 (0xffffffff)，拒绝解除 MAC 激光静默"
                     .to_string(),
             ));
         }
         if (tx_dis & top::MINIOLT_TX_DIS_BIT) != 0 {
-            let _ = self.assert_laser_off();
             return Err(OltError::SafetyInterlock(
                 "硬件主关光位仍处于关断状态，拒绝解除 MAC 激光静默".to_string(),
             ));
@@ -3369,12 +3385,12 @@ mod tests {
 
             // If fttr_status falsely has tx_disable=1 alongside laser_allowed=1 -> MUST reject!
             let mut xcvr = calibrated_xcvr(&bus);
-            fs::write(&tmp_status, "bob_reset_n=1 tx_disable=1 laser_allowed=1\n").unwrap();
+            fs::write(&tmp_status, "pon_abs=0 bob_reset_n=1 tx_disable=1 laser_allowed=1\n").unwrap();
             bus.seed_reg(top::REG_MINIOLT_TX_DIS, 0);
-            assert!(matches!(
-                guard.request_laser_on(true, &mut xcvr),
-                Err(OltError::SafetyInterlock(_))
-            ));
+            let err = guard.request_laser_on(true, &mut xcvr).unwrap_err().to_string();
+            assert!(err.contains("完整回读未确认允许开光"));
+            assert!(err.contains("安全关光校验失败"));
+            assert!(!err.contains("已强制关光"));
             assert!(!guard.is_laser_active());
             assert!(!bus.is_laser_allowed());
         }
@@ -3572,6 +3588,19 @@ mod tests {
         let bob = full.replace("pon_abs=0", "pon_abs=1");
         assert!(!parse_fttr_sysfs_status(&bob).confirms_laser_allowed());
 
+        for bad in [
+            "ready=0 read_error=1",
+            "ready=0 tx_disable=1 laser_allowed=0",
+            "read_error=1 tx_disable=1 laser_allowed=0",
+            "tx_disable=unknown laser_allowed=0",
+            "tx_disable=1 laser_allowed=unknown",
+            "tx_disable=1 laser_allowed=0 dtx_tx_cfg=0xffffffff",
+            "tx_disable=1 laser_allowed=0 dtx_tx_cfg=unknown",
+            "tx_disable=1 laser_allowed=0 dtx_tx_cfg=0x00000000",
+        ] {
+            assert!(!parse_fttr_sysfs_status(bad).confirms_laser_off(), "{bad}");
+        }
+
         // Dropping ANY single required field must fail closed (never treat missing tx_disable as off).
         for drop_tok in [
             "ready=1",
@@ -3743,6 +3772,17 @@ mod tests {
         fs::remove_file(&ctrl_file).unwrap();
         fs::create_dir(&ctrl_file).unwrap();
         assert!(guard.shutdown_safe_off().is_err());
+        fs::write(&status_file, "ready=0 read_error=1\n").unwrap();
+        assert!(!guard.read_sysfs_status().unwrap().unwrap().confirms_laser_off());
+        assert!(guard.assert_laser_off().is_err());
+
+        let mut xcvr = calibrated_xcvr(&bus);
+        fs::write(&status_file, "pon_abs=0 bob_reset_n=1 tx_disable=1 laser_allowed=0").unwrap();
+        let err = guard.request_laser_on(true, &mut xcvr).unwrap_err().to_string();
+        assert!(err.contains("解锁内核激光控制节点失败"));
+        assert!(err.contains("安全关光校验失败"));
+        assert!(err.contains("写入关光控制节点失败"));
+        assert!(!err.contains("已强制关光"));
 
         // 2. fttr_status still claiming laser active after assert_laser_off -> MUST return SafetyInterlock!
         fs::remove_dir(&ctrl_file).unwrap();

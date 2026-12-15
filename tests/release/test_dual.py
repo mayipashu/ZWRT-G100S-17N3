@@ -257,7 +257,9 @@ class ReleaseTests(unittest.TestCase):
         mesh = "etc/uci-defaults/96-g100s-wifi-mesh"
         files[mesh] = b"factory_eht160 zte-wifi7 migrate-lowlat json_get_type kind ok"
         files["etc/uci-defaults/97-g100-zx201-conduit"] = b"network.zx201_conduit"
-        files["usr/sbin/wpad"] = b"mld_link_id mld_sta"
+        old_wpad = b"mld_link_id mld_sta"
+        capabilities = (b"dtim_period", b"uapsd_advertisement_enabled", b"mlo_5g_steered", b"mlo_prefer_5ghz")
+        files["usr/sbin/wpad"] = b" ".join((old_wpad, *capabilities))
         files["sbin/usteerd"] = b"mld_band_steering link_usable"
         files["etc/init.d/usteer"] = b"mld_band_steering"
         files["www/luci-static/resources/view/network/wireless.js"] = (
@@ -274,6 +276,10 @@ class ReleaseTests(unittest.TestCase):
         files["usr/share/sqm-npu/oaf.db"] = b"ZOAF" + b"\x00" * 8192
         check = VERIFY["check_ui_helpers"]
         check(listing, files.__getitem__)
+        for missing in (None, *capabilities):
+            wpad = files["usr/sbin/wpad"].replace(missing, b"") if missing else old_wpad
+            with self.subTest(wpad_missing=missing), self.assertRaisesRegex(ValueError, "usr/sbin/wpad"):
+                check(listing, {**files, "usr/sbin/wpad": wpad}.__getitem__)
         for name, marker in ((VERIFY["CORE"], b"migrate-lowlat.undo"), (mesh, b"json_get_type kind ok")):
             stale = {**files, name: files[name].replace(marker, b"")}
             with self.subTest(stale=name), self.assertRaisesRegex(ValueError, "migrat"):

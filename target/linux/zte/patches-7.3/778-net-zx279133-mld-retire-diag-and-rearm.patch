@@ -18,11 +18,15 @@ new reservation even when the WCID, port and MAC are identical.
  };
  
  bool zte_woe_available(void);
-@@ -498,6 +502,11 @@
+@@ -498,6 +502,15 @@
   * Only an existing MLD link output owned by this WCID and MAC may change.
   */
  int zte_wifi_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep);
 +int zte_wifi_mld_ps_set_gen(u16 wcid, u8 vport, const u8 *mac, bool asleep, u32 gen);
++/* Start gated until the radio has bound and rechecked the live WCID. */
++int zte_wifi_mld_add_ps(struct net_device *dev, const u8 *bssid, u8 bss_idx,
++			u16 wcid, const u8 *mac, bool direct, u8 band_idx,
++			bool start_ps);
 +/* Atomic snapshot. A matching tuple yields a nonzero generation with
 + * 0 while live, -EINPROGRESS while withdrawing, or the final error.
 + */
@@ -149,7 +153,19 @@ new reservation even when the WCID, port and MAC are identical.
  	}
  	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  	mutex_unlock(&zx279133_wifi_reg_lock);
-@@ -2467,6 +2498,10 @@
+@@ -2377,8 +2408,9 @@
+ /* Admission and ownership are one transaction. Eligibility-only mode
+  * does not reserve a slot, schedule work or issue any hardware writes.
+  */
+-int zte_wifi_mld_add(struct net_device *dev, const u8 *bssid, u8 bss_idx,
+-		     u16 wcid, const u8 *mac, bool direct, u8 band_idx)
++int zte_wifi_mld_add_ps(struct net_device *dev, const u8 *bssid, u8 bss_idx,
++			u16 wcid, const u8 *mac, bool direct, u8 band_idx,
++			bool start_ps)
+ {
+ 	struct zx279133_wifi_sta_entry *sta;
+ 	struct zx279133_wifi_slot *sl, *child;
+@@ -2467,6 +2499,10 @@
  	if (!direct)
  		goto release;
  
@@ -160,7 +176,30 @@ new reservation even when the WCID, port and MAC are identical.
  	child->mld_ps_active = false;
  	child->mld_ps_errno = 0;
  	child->mld5_reserved = true;
-@@ -2529,8 +2564,52 @@
+@@ -2483,7 +2519,7 @@
+ 	*sta = (struct zx279133_wifi_sta_entry) {
+ 		.wcid = wcid, .vport = ret, .mld5_parent = sl->vport, .sta_slot = slot,
+ 		.band_idx = band_idx, .bss_idx = bss_idx, .last_hw_active = jiffies,
+-		.valid = true, .dirty = true, .mld5 = true,
++		.valid = true, .dirty = true, .mld5 = true, .mld_ps = start_ps,
+ 	};
+ 	ether_addr_copy(sta->mac, mac);
+ release:
+@@ -2497,6 +2533,13 @@
+ 	mutex_unlock(&zx279133_wifi_retire_lock);
+ 	return ret;
+ }
++EXPORT_SYMBOL_GPL(zte_wifi_mld_add_ps);
++
++int zte_wifi_mld_add(struct net_device *dev, const u8 *bssid, u8 bss_idx,
++		     u16 wcid, const u8 *mac, bool direct, u8 band_idx)
++{
++	return zte_wifi_mld_add_ps(dev, bssid, bss_idx, wcid, mac, direct, band_idx, false);
++}
+ EXPORT_SYMBOL_GPL(zte_wifi_mld_add);
+ 
+ int zte_wifi_mld5_add(struct net_device *dev, const u8 *bssid, u8 bss_idx,
+@@ -2529,8 +2572,52 @@
  	       child->bss_idx == sta->bss_idx;
  }
  
@@ -214,7 +253,7 @@ new reservation even when the WCID, port and MAC are identical.
  	struct zx279133_wifi_slot *child, *parent;
  	struct zx279133_wifi_sta_entry *sta;
  	struct zx279133_eth *eth;
-@@ -2560,7 +2639,8 @@
+@@ -2560,7 +2647,8 @@
  
  	ret = -ESTALE;
  	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
@@ -224,7 +263,7 @@ new reservation even when the WCID, port and MAC are identical.
  		goto release;
  	parent = &eth->wifi_slots[sta->mld5_parent - ZX279133_WIFI_VPORT_BASE];
  	if (!parent->mld5_pinned || parent->vport != sta->mld5_parent ||
-@@ -2596,10 +2676,15 @@
+@@ -2596,10 +2684,15 @@
  		ret = -ESTALE;
  		goto release;
  	}
@@ -243,7 +282,7 @@ new reservation even when the WCID, port and MAC are identical.
  	child->mld_ps_errno = ret;
  	if (ret) {
  		/* The row could have changed even on a timed-out write. Do
-@@ -2607,7 +2692,6 @@
+@@ -2607,7 +2700,6 @@
  		 */
  		child->mld_ps_errors++;
  		WRITE_ONCE(child->hw_programmed, false);
@@ -251,7 +290,7 @@ new reservation even when the WCID, port and MAC are identical.
  		retire = true;
  	} else {
  		/* An -EAGAIN must not change what a future reset replays. */
-@@ -2627,6 +2711,19 @@
+@@ -2627,6 +2719,19 @@
  out:
  	mutex_unlock(&zx279133_wifi_retire_lock);
  	return ret;
@@ -271,7 +310,7 @@ new reservation even when the WCID, port and MAC are identical.
  }
  EXPORT_SYMBOL_GPL(zte_wifi_mld_ps_set);
  
-@@ -2807,6 +2904,7 @@
+@@ -2807,6 +2912,7 @@
  	for (unsigned int pass = 0; pass < 2U; pass++) {
  		for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++) {
  			struct zx279133_wifi_sta_entry snap;
@@ -279,7 +318,7 @@ new reservation even when the WCID, port and MAC are identical.
  			u8 tid_baid[8] = {};
  			bool tid_ba_valid[8] = {};
  			unsigned long flags;
-@@ -2932,9 +3030,10 @@
+@@ -2932,9 +3038,10 @@
  			    snap.sta_slot >= ZX279133_WIFI_MAX_STA_SLOTS)
  				continue;
  
@@ -292,7 +331,7 @@ new reservation even when the WCID, port and MAC are identical.
  				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  				retry = true;
  				continue;
-@@ -2952,7 +3051,7 @@
+@@ -2952,7 +3059,7 @@
  			if (ret) {
  				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
  				if (snap.mld5)
@@ -301,7 +340,7 @@ new reservation even when the WCID, port and MAC are identical.
  				retry |= zx279133_wifi_sta_retry(&eth->wifi_stas[i]);
  				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  				continue;
-@@ -2963,6 +3062,7 @@
+@@ -2963,6 +3070,7 @@
  			 * Reuse existing BAIDs and TCF QID on refresh.
  			 */
  			ret = zx279133_tcf_admit_locked(eth, &snap);
@@ -309,7 +348,7 @@ new reservation even when the WCID, port and MAC are identical.
  			for (t = 0; t < 8U && !ret; t++)
  				ret = zx279133_np_wltbl_tid_write_locked(
  					eth, snap.sta_slot * 8U + t,
-@@ -2978,7 +3078,8 @@
+@@ -2978,7 +3086,8 @@
  					  !zx279133_mld5_policy_ready(eth,
  						&eth->wifi_slots[snap.mld5_parent -
  							ZX279133_WIFI_VPORT_BASE])))
@@ -319,7 +358,7 @@ new reservation even when the WCID, port and MAC are identical.
  			if (ret || !eth->wifi_stas[i].valid ||
  			    eth->wifi_stas[i].dirty) {
  				eth->wifi_stas[i].hw_programmed = false;
-@@ -3013,7 +3114,7 @@
+@@ -3013,7 +3122,7 @@
  				eth->wifi_stas[i].zaddr = za;
  				eth->wifi_stas[i].zcam_valid = true;
  				if (snap.mld5)
@@ -328,7 +367,7 @@ new reservation even when the WCID, port and MAC are identical.
  				retry |= zx279133_wifi_sta_retry(&eth->wifi_stas[i]);
  				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  				continue;
-@@ -3523,7 +3624,7 @@
+@@ -3523,7 +3632,7 @@
  			/* Do not bind two identities to a TID block. The caller
  			 * gets a soft admission failure, not the previous lease.
  			 */
@@ -337,7 +376,7 @@ new reservation even when the WCID, port and MAC are identical.
  			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  			mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
  			rcu_read_unlock();
-@@ -4208,14 +4309,22 @@
+@@ -4208,14 +4317,22 @@
  		const struct zx279133_wifi_slot *sl = &eth->wifi_slots[i];
  
  		if (sl->mld5_reserved) {

@@ -92,6 +92,7 @@ class BackendTests(unittest.TestCase):
                       body(src, 'int zte_wltbl_sta_update('),
                       body(woe, 'bool zte_woe_any_enabled('),
                       body(src, 'static bool zx279133_mld5_eligible('),
+                      body(src, 'int zte_wifi_mld_add_ps('),
                       body(src, 'int zte_wifi_mld_add('),
                       body(src, 'int zte_wifi_mld5_add('),
                       body(src, 'static int zx279133_mld5_program('),

@@ -120,7 +120,16 @@ int main(void) {
     assert(!defer(-45));
     assert(ap.mlo_probe.steered==1 && ap.mlo_probe.fallback_admit==3);
     now.usec++;
-    assert(defer(-75)); /* precisely 15 s after the first probe */
+    assert(!defer(-75)); /* precisely 15 s after the first probe */
+    for (int interval=15; interval<=16; interval++) {
+        now.sec+=120; /* start a new discovery sequence */
+        unsigned suppressed=0;
+        for (int i=0;i<50;i++) {
+            if (i) now.sec+=interval;
+            suppressed+=defer(-45);
+        }
+        assert(suppressed==1);
+    }
 
     /* Fill and overflow at one instant. A live window must never be evicted. */
     for (unsigned i=1;i<4096;i++) {
@@ -129,9 +138,9 @@ int main(void) {
     }
     frame.sa[4]=frame.sa[5]=0;
     assert(!defer(-45));
-    now.sec+=15;
+    now.sec+=120;
     assert(defer(-45));
-    now.sec+=15;
+    now.sec+=120;
 
     /* A formerly authorized MLD can probe with EHT and no MLE on reconnect. */
     elems.probe_req_mle=NULL; ml_probe=false;

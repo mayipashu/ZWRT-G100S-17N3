@@ -684,13 +684,15 @@ impl OltEngine {
         Ux3326DiagSnapshot::unavailable(laser_on, false, self.unavailable_gpio6_released())
     }
 
-    fn effective_laser_state(&self) -> Option<bool> {
-        let status_path = self
-            .safety_guard
+    fn interlock_path(&self) -> Option<&Path> {
+        self.safety_guard
             .as_ref()
             .and_then(LaserSafetyGuard::fttr_status_path)
-            .or_else(|| self.spi_bus.as_deref()?.fttr_status_path());
-        if let Some(path) = status_path {
+            .or_else(|| self.spi_bus.as_deref()?.fttr_status_path())
+    }
+
+    fn effective_laser_state(&self) -> Option<bool> {
+        if let Some(path) = self.interlock_path() {
             let st = read_fttr_sysfs_status(path).ok()?;
             if st.confirms_laser_off() {
                 return Some(false);
@@ -727,25 +729,30 @@ impl OltEngine {
     /// 5. 任何步骤失败立即调用 `stop()` 安全关光并拉低 GPIO6 退出。
     pub fn start(&mut self, enable_laser: bool) -> Result<()> {
         crate::fabric::validate_pon_port(self.pon_port)?;
+        self.try_start(enable_laser).map_err(|e| {
+            let error = crate::with_shutdown_error(e, self.stop());
+            self.fault_state = Some(format_olt_error_zh(&error));
+            error
+        })
+    }
+
+    fn try_start(&mut self, enable_laser: bool) -> Result<()> {
         self.laser_enabled = false;
         self.initialized = false;
         self.fault_state = None;
 
         if enable_laser {
             if self.spi_bus.is_none() {
-                let _ = self.stop();
                 return Err(OltError::SafetyInterlock(
                     "缺少 ZX279201 SPI 总线句柄，拒绝开启下行激光器".to_string(),
                 ));
             }
             if self.ux3326.is_none() {
-                let _ = self.stop();
                 return Err(OltError::SafetyInterlock(
                     "未检测到有效 UX3326S 光模块对象，拒绝开启下行激光器".to_string(),
                 ));
             }
             if self.safety_guard.is_none() {
-                let _ = self.stop();
                 return Err(OltError::SafetyInterlock(
                     "未武装激光安全联锁守护对象 (LaserSafetyGuard)，拒绝开启下行激光器"
                         .to_string(),
@@ -755,82 +762,55 @@ impl OltEngine {
 
         if self.ux3326.is_some() {
             let Some(bus) = self.spi_bus.as_deref() else {
-                let _ = self.stop();
                 return Err(OltError::SafetyInterlock(
                     "初始化 UX3326S 光模块缺少 SPI 总线句柄，拒绝继续".to_string(),
                 ));
             };
-            let init_res = self
+            let snap = self
                 .ux3326
                 .as_mut()
                 .expect("ux3326 checked")
-                .initialize(bus, false);
-            match init_res {
-                Ok(snap) => {
-                    if !snap.hw_ready
-                        || !snap.gpio6_released
-                        || !snap.cal_loaded
-                        || !snap.init_verified
-                        || snap.brownout_alarm
-                    {
-                        let _ = self.stop();
-                        return Err(OltError::SafetyInterlock(
-                            "UX3326S 初始化状态未完整校验通过，拒绝放行开光".to_string(),
-                        ));
-                    }
-                }
-                Err(e) => {
-                    let _ = self.stop();
-                    return Err(e);
-                }
+                .initialize(bus, false)?;
+            if !snap.hw_ready
+                || !snap.gpio6_released
+                || !snap.cal_loaded
+                || !snap.init_verified
+                || snap.brownout_alarm
+            {
+                return Err(OltError::SafetyInterlock(
+                    "UX3326S 初始化状态未完整校验通过，拒绝放行开光".to_string(),
+                ));
             }
         }
 
-        if let Err(e) = self.hal.init_link(self.pon_port) {
-            let _ = self.stop();
-            return Err(e);
-        }
-        if let Err(e) = self.policy.apply_isolation_sysfs() {
-            let _ = self.stop();
-            return Err(e);
-        }
+        self.hal.init_link(self.pon_port)?;
+        self.policy.apply_isolation_sysfs()?;
 
         if enable_laser {
             let guard = self.safety_guard.as_ref().expect("safety_guard checked");
             let xcvr = self.ux3326.as_mut().expect("ux3326 checked");
             let bus = self.spi_bus.as_deref().expect("spi_bus checked");
             // MAC setup can reset the module. Check again across the kernel unlock, before TXEN.
-            if let Err(e) = guard
-                .request_laser_on(true, xcvr)
-                .and_then(|_| xcvr.verify_for_transmit(bus))
-            {
-                let _ = self.stop();
-                return Err(e);
-            }
+            guard.request_laser_on(true, xcvr)?;
+            xcvr.verify_for_transmit(bus)?;
         }
 
-        if let Err(e) = self.hal.set_tx_enable(self.pon_port, true, enable_laser) {
-            let _ = self.stop();
-            return Err(e);
-        }
+        self.hal.set_tx_enable(self.pon_port, true, enable_laser)?;
         self.initialized = true;
         self.laser_enabled = enable_laser;
-        if let Err(e) = self.send_broadcast_overhead() {
-            let _ = self.stop();
-            return Err(e);
-        }
+        self.send_broadcast_overhead()?;
         if enable_laser {
             if let Some(ref mut xcvr) = self.ux3326 {
                 match xcvr.sample_ddm() {
                     Ok(Some(_)) => {}
                     Ok(None) => {
-                        return Err(self.enter_fault_safe_off(
+                        return Err(OltError::SafetyInterlock(
                             "开光后 UX3326S 标定系数读回异常（未标定态），已请求关光"
                                 .to_string(),
                         ));
                     }
                     Err(e) => {
-                        return Err(self.enter_fault_safe_off(format!(
+                        return Err(OltError::SafetyInterlock(format!(
                             "开光后 UX3326S DDM 采样失败，已请求关光: {}",
                             format_olt_error_zh(&e)
                         )));
@@ -851,9 +831,11 @@ impl OltEngine {
         }
 
         if let Some(ref guard) = self.safety_guard {
-            if let Err(e) = guard.shutdown_safe_off() {
-                first_err.get_or_insert(e);
-            }
+            let shutdown = guard.shutdown_safe_off();
+            first_err = match first_err {
+                Some(e) => Some(crate::with_shutdown_error(e, shutdown)),
+                None => shutdown.err(),
+            };
         } else if let Some(ref bus) = self.spi_bus {
             let gpon_cfg = regs::pon_reg(gpon_reg::GDTX_TX_CFG, self.pon_port);
             if let Err(e) = bus.modify32(
@@ -1072,15 +1054,12 @@ impl OltEngine {
         if let Some(iso) = opts.isolate_override {
             cfg.client_isolate = iso;
         }
-        if let Err(e) = self.policy.set_config(cfg) {
-            let _ = self.stop();
-            drop(files_guard);
-            write_serve_fault_file(&opts.state_file, &format_olt_error_zh(&e));
-            return Err(e);
-        }
-
-        if let Err(e) = self.start(opts.enable_laser) {
-            let _ = self.stop();
+        let startup = self
+            .policy
+            .set_config(cfg)
+            .map_err(|e| crate::with_shutdown_error(e, self.stop()))
+            .and_then(|_| self.start(opts.enable_laser));
+        if let Err(e) = startup {
             drop(files_guard);
             write_serve_fault_file(&opts.state_file, &format_olt_error_zh(&e));
             return Err(e);
@@ -1136,17 +1115,14 @@ impl OltEngine {
         let stop_res = self.stop();
         drop(files_guard);
 
-        match (loop_res, stop_res) {
-            (Err(e), _) => {
-                write_serve_fault_file(&opts.state_file, &format_olt_error_zh(&e));
-                Err(e)
-            }
-            (Ok(()), Err(e)) => {
-                write_serve_fault_file(&opts.state_file, &format_olt_error_zh(&e));
-                Err(e)
-            }
-            (Ok(()), Ok(())) => Ok(()),
+        let result = match loop_res {
+            Err(e) => Err(crate::with_shutdown_error(e, stop_res)),
+            Ok(()) => stop_res,
+        };
+        if let Err(e) = &result {
+            write_serve_fault_file(&opts.state_file, &format_olt_error_zh(e));
         }
+        result
     }
 
     /// 显式触发一轮发现窗口（向未注册光猫开放静默窗口 / MPCP 发现 GATE）。
@@ -1331,9 +1307,10 @@ impl OltEngine {
             CliCommand::Diag => Ok(self.diag_json()),
             CliCommand::LaserOff => {
                 self.stop()?;
-                if self.effective_laser_state() != Some(false) {
-                    return Err(OltError::SafetyInterlock("未确认下行激光已关闭".to_string()));
-                }
+                let path = self.interlock_path().ok_or_else(|| {
+                    OltError::SafetyInterlock("未确认下行激光已关闭".to_string())
+                })?;
+                read_fttr_sysfs_status(path)?.verify_shutdown()?;
                 let mut j = JsonWriter::new();
                 j.begin_obj();
                 j.kv_str("操作", "安全关光");
@@ -3333,6 +3310,10 @@ mod tests {
         fs::write(&state_path, "tx_disable=1 laser_allowed=0\n").unwrap();
         let guard = engine.safety_guard.take().unwrap();
         engine.safety_guard = Some(guard.with_fttr_status_path(Some(state_path.clone())));
+        assert!(engine.execute_cli(&["laser-off"]).is_err());
+        fs::write(&state_path, "tx_disable=1 laser_allowed=0 bob_reset_n=1\n").unwrap();
+        assert!(engine.execute_cli(&["laser-off"]).is_err());
+        fs::write(&state_path, "tx_disable=1 laser_allowed=0 bob_reset_n=0\n").unwrap();
         let loff = engine.execute_cli(&["laser-off"]).unwrap();
         assert!(loff.contains("\"操作\":\"安全关光\""));
         assert!(loff.contains("\"下行激光已开启\":false"));
@@ -3431,6 +3412,9 @@ mod tests {
             active,
             sfp.as_str(),
             "tx_disable=1 laser_allowed=1",
+            "ready=0 read_error=1",
+            "read_error=1 tx_disable=1 laser_allowed=0",
+            "tx_disable=1 laser_allowed=0 dtx_tx_cfg=0xffffffff",
             "tx_disable=0 laser_allowed=0",
             "tx_disable=1",
             "laser_allowed=0",
@@ -3455,6 +3439,46 @@ mod tests {
         assert_eq!(engine.effective_laser_state(), Some(false));
         fs::remove_file(&path).unwrap();
         assert_eq!(engine.effective_laser_state(), None);
+    }
+
+    #[test]
+    fn serve_persists_startup_and_loop_errors_with_failed_shutdown() {
+        let dir = std::env::temp_dir().join(format!("zwrt_olt_fault_{}", std::process::id()));
+        let state = dir.join("state.json");
+        // A directory forces the service snapshot rename to fail, not the sibling fault file.
+        fs::create_dir_all(&state).unwrap();
+        let status = dir.join("fttr_status");
+        fs::write(&status, "ready=0 read_error=1\n").unwrap();
+        let bus = Arc::new(InMemoryBus::new_zx279201());
+        let guard = LaserSafetyGuard::arm(bus.clone(), 0, None, None)
+            .unwrap()
+            .with_fttr_status_path(Some(status));
+        let hal = Box::new(GponMacHal::new(bus.clone(), PonFamily::Gpon).unwrap());
+        let policy = MonitoringPolicy::new(
+            PolicyConfig::transparent(),
+            Box::new(MemoryFttrSysfs::new()),
+        );
+        let mut engine = OltEngine::new(0, hal, Box::new(DummyOmci), policy)
+            .with_spi_bus(bus)
+            .with_safety_guard(guard)
+            .with_led_controller(Box::new(MemoryPonLedController::new()));
+        for (enable_laser, cause) in [(true, "未检测到有效 UX3326S"), (false, "系统 I/O 错误")] {
+            let opts = ServeOptions {
+                state_file: state.clone(),
+                policy_mode: BusinessMode::TransparentBridge,
+                isolate_override: None,
+                enable_laser,
+            };
+            let err = engine.run_serve_loop(&opts, &AtomicBool::new(false), Some(1)).unwrap_err();
+            let fault = fs::read_to_string(serve_fault_file_path(&state)).unwrap();
+            for report in [err.to_string(), fault] {
+                assert!(report.contains(cause), "{report}");
+                assert!(report.contains("安全关光校验失败"), "{report}");
+                assert!(!report.contains("已强制关光"));
+            }
+            assert_eq!(engine.effective_laser_state(), None);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -474,7 +474,9 @@ def check_ui_helpers(listing, read):
             "Missing managed MLO migration result check")
     require(b"network.zx201_conduit" in read("etc/uci-defaults/97-g100-zx201-conduit"),
             "Missing LAN1 transport migration")
-    for path, markers in (("usr/sbin/wpad", (b"mld_link_id", b"mld_sta")),
+    for path, markers in (("usr/sbin/wpad", (b"mld_link_id", b"mld_sta", b"dtim_period",
+                                            b"uapsd_advertisement_enabled", b"mlo_5g_steered",
+                                            b"mlo_prefer_5ghz")),
                           ("sbin/usteerd", (b"mld_band_steering", b"link_usable")),
                           ("etc/init.d/usteer", (b"mld_band_steering",))):
         content = read(path)

@@ -18,8 +18,8 @@
  #mld_ap=0
  
 +# Bias discovery towards an active 5 GHz partner. On a 2.4 GHz MLD BSS,
-+# skip at most one strong broadcast probe response per known MLO peer in
-+# 15 seconds. Directed link discovery and admission are never restricted.
++# skip one strong wildcard response per MLO peer, then admit retries
++# until 120 seconds of inactivity. Never restrict directed discovery.
 +#mlo_prefer_5ghz=1
 +
  # AP MLD MAC address
@@ -79,7 +79,7 @@
  	struct mld_link_info partner_links[MAX_NUM_MLD_LINKS];
 --- a/src/ap/beacon.c
 +++ b/src/ap/beacon.c
-@@ -1336,6 +1336,107 @@
+@@ -1336,6 +1336,109 @@
  
  
  #ifdef CONFIG_IEEE80211BE
@@ -157,6 +157,8 @@
 +		if (!os_reltime_before(&now, &state->grace[i].until)) {
 +			slot = i;
 +		} else if (ether_addr_equal(addr, state->grace[i].addr)) {
++			state->grace[i].until = now;
++			state->grace[i].until.sec += 120;
 +			state->fallback_admit++;
 +			return false;
 +		}
@@ -176,7 +178,7 @@
 +			return false;
 +	}
 +
-+	now.sec += 15;
++	now.sec += 120;
 +	state->grace[slot].until = now;
 +	os_memcpy(state->grace[slot].addr, addr, ETH_ALEN);
 +	state->steered++;
@@ -187,7 +189,7 @@
  static bool parse_ml_probe_req(const struct ieee80211_eht_ml *ml, size_t ml_len,
  			       int *mld_id, u16 *links)
  {
-@@ -1441,6 +1542,7 @@
+@@ -1441,6 +1544,7 @@
  #ifdef CONFIG_IEEE80211BE
  	int mld_id;
  	u16 links;
@@ -195,7 +197,7 @@
  #endif /* CONFIG_IEEE80211BE */
  	struct hostapd_ubus_request req = {
  		.type = HOSTAPD_UBUS_PROBE_REQ,
-@@ -1700,9 +1802,15 @@
+@@ -1700,9 +1804,15 @@
  	os_memset(&params, 0, sizeof(params));
  
  #ifdef CONFIG_IEEE80211BE

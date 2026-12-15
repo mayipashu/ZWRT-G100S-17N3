@@ -68,7 +68,12 @@ static bool target[48];
 #define queue_delayed_work(q,w,d) do{if(!(w)->queued){(w)->queued=true;(w)->delay=(d);}}while(0)
 #define cancel_delayed_work_sync(w) do{assert(!held);(w)->queued=false;}while(0)
 struct ieee80211_sta {u8 addr[6]; u32 depth; u32 cap; bool hold, awake_probe; struct ieee80211_txq *txq[16]; void *drv_priv; bool mlo; u16 valid_links;};
-struct mt76_wcid {u16 idx; bool link_valid, sta_disabled, offchannel; u8 hw_key_idx; unsigned long flags; u8 phy_idx; int non_aql_packets, host_inflight; u16 ps_inflight_limit; bool drain_throttled; struct mt76_wcid *def_wcid;};
+struct sk_buff {struct {u32 enqueue_time;} control;};
+struct sk_buff_head {struct sk_buff *head;spinlock_t lock;};
+#define skb_peek(q) ((q)->head)
+#define IEEE80211_SKB_CB(skb) (skb)
+#define codel_time_before_eq(a,b) ((int32_t)((a)-(b))<=0)
+struct mt76_wcid {u16 idx; bool link_valid, sta_disabled, offchannel; u8 hw_key_idx; unsigned long flags; u8 phy_idx; int non_aql_packets, host_inflight; u16 ps_inflight_limit; bool drain_throttled; struct mt76_wcid *def_wcid; struct sk_buff_head tx_pending,tx_offchannel;};
 static unsigned long jiffies;
 static bool zte_tcf_hold = true;
 static int readers, unthrottles;
@@ -87,6 +92,29 @@ static void ieee80211_sta_ps_wake_state(struct ieee80211_sta *s,bool awake) {
 #define IEEE80211_NUM_TIDS 16
 #define atomic64_read(p) (*(p))
 #define time_after(a,b) ((long)((b)-(a))<0)
+#define ktime_to_ns(t) ((t)*1000)
+#define CODEL_SHIFT 10
+typedef u32 codel_time_t;
+static bool grace_busy;
+static unsigned long start_poll_synchronize_rcu(void) {
+    assert(!held && readers); return 1;
+}
+static bool poll_state_synchronize_rcu(unsigned long cookie) {
+    assert(cookie==1 && !held); return !grace_busy;
+}
+static u32 old_queued[10];
+static bool ieee80211_sta_ps_before(struct ieee80211_sta *s,codel_time_t cut) {
+    assert(!held && readers && cut<=(ktime_to_ns(ktime_get())>>CODEL_SHIFT));
+    return old_queued[s-stas]!=0;
+}
+struct mt76_txwi_cache {u16 ps_owner; u32 ps_enqueued;};
+struct idr {struct mt76_txwi_cache *slots[1024];};
+#define spin_lock_bh(p) do{assert(!held && !*(p)); *(p)=1;}while(0)
+#define spin_unlock_bh(p) do{assert(!held && *(p)); *(p)=0;}while(0)
+static struct mt76_txwi_cache *idr_get_next(struct idr *idr,int *id) {
+    while (*id<1024 && !idr->slots[*id]) (*id)++;
+    return *id==1024 ? NULL : idr->slots[*id];
+}
 struct ieee80211_sta_ps_window {
     u32 added,taken,queued;
     bool pressure,critical_pressure,air;
@@ -122,7 +150,7 @@ static int zte_wifi_mld_generation(u16 wcid, u8 vp, const u8 *mac, u32 *gen) {
 FIXTURE = r"""
 struct mt7996_zte_woe_ctx {struct mt7996_woe_ps ps; bool active,ser_in_progress;};
 struct mt7996_woe_band {struct mt7996_zte_woe_ctx *parent;};
-struct mt7996_dev {int woe_wake_suppressed;struct {struct mt7996_zte_woe_ctx *woe; struct mt76_wcid *wcid[1024]; struct mutex mutex; u16 token_count;} mt76;};
+struct mt7996_dev {int woe_wake_suppressed;struct {struct mt7996_zte_woe_ctx *woe; struct mt76_wcid *wcid[1024]; struct mutex mutex; u16 token_count; spinlock_t token_lock; struct idr token;} mt76;};
 static struct mt7996_ps_hw_snap mock_hw = {.valid=true};
 static int hw_snaps;
 static bool mt76_wcid_set_ps_inflight_limit(void *mdev, struct mt76_wcid *w, u16 lim) {
@@ -155,12 +183,16 @@ static int mt7996_zte_woe_sta_update(struct mt7996_dev *,struct ieee80211_vif *,
 struct mt7996_vif {u32 woe_link_gen;};
 struct mt7996_sta {
     struct mt7996_sta_link deflink;
+    struct mt7996_sta_link *secondary;
     struct mt7996_vif *vif;
     u8 deflink_id,woe_auth_bss,woe_auth_bssid[6];u32 woe_link_gen;
     bool woe_rekey_allowed,woe_rearm_tried,woe_mlo_pending;
     u8 woe_mlo_rearms,woe_setup_id;
     u16 woe_setup_wcid;
 };
+static struct mt7996_sta_link *mt7996_sta_link(struct mt7996_sta *m,int id) {
+    return id==0 ? &m->deflink : id==1 ? m->secondary : NULL;
+}
 struct mt7996_vif_link {struct {u8 idx,band_idx;} mt76;};
 struct ieee80211_bss_conf {bool enable_beacon,csa_active; const u8 *bssid;};
 static struct mt7996_vif_link viflink;
@@ -184,6 +216,7 @@ static struct mt7996_sta_link a = {.wcid={.idx=7,.link_valid=true},.woe_vport=17
 static struct mt7996_sta_link b = {.wcid={.idx=9,.link_valid=true},.woe_vport=46};
 static const u8 m1[6]={2,0,0,0,0,1},m2[6]={2,0,0,0,0,2};
 static int admissions, admit_result;
+static bool sleep_during_admit;
 static u8 next_port=17;
 static int mt7996_zte_woe_sta_update(struct mt7996_dev *d,struct ieee80211_vif *v,
                                      struct ieee80211_sta *s,bool valid) {
@@ -193,6 +226,11 @@ static int mt7996_zte_woe_sta_update(struct mt7996_dev *d,struct ieee80211_vif *
     admissions++;
     if (admit_result) return admit_result;
     retirement=0; lease++;
+    target[next_port]=true; /* NPU may publish before the radio binds. */
+    if (sleep_during_admit) {
+        m->deflink.wcid.flags=BIT(MT_WCID_FLAG_PS);
+        mt7996_zte_woe_ps_event(d,&m->deflink,true,true);
+    }
     m->deflink.woe_vport=next_port;
     mt7996_woe_ps_owner(&ctx,&m->deflink,s->addr,next_port,true);
     return 0;
@@ -549,6 +587,7 @@ static void bind_peer(void) {
     dev.mt76.wcid[7]=&link->wcid;
     stas[7].mlo=true; stas[7].drv_priv=&msta;
     memcpy(stas[7].addr,m1,6);
+    target[17]=true;
     mt7996_woe_ps_owner(&ctx,link,m1,17,true);
 }
 static void tick(unsigned int delta) {
@@ -569,7 +608,9 @@ int main(void) {
     mt7996_woe_ps_init(&ctx.ps,&dev);
     ctx.ps.tcf=true;
     bind_peer();
-    assert(p->bound && p->mlo);
+    assert(p->bound && p->mlo && p->applied && !p->wanted);
+    assert(drain() && !target[17] && writes==1);
+    writes=0;
     notify(link,true,true); tick(0);
     assert(target[17] && writes==1 && !p->holding && !stas[7].hold && !stas[7].cap);
     notify(link,false,true); tick(0);
@@ -641,15 +682,40 @@ int main(void) {
     (void)wake_after_hold;
     mt7996_woe_ps_init(&ctx.ps,&dev);
     bind_peer();
-    /* Shared TXQ, inflight and non-AQL traffic never go idle. Neither
-     * this backlog nor later HW submissions can move the frozen fence. */
-    stas[7].depth=800;
+    /* The original 800 queued and 300 inflight packets must retire even
+     * when the station backlog is continuously replenished. */
+    struct mt76_txwi_cache old_tx={7,0}, new_tx={7,0}, sibling={9,0};
+    for(int i=0;i<300;i++) dev.mt76.token.slots[i]=&old_tx;
+    old_queued[7]=stas[7].depth=800;
     win[7].queued=800; win[7].air=true;
     link->wcid.host_inflight=300; link->wcid.non_aql_packets=8;
     notify(link,true,true); tick(0); assert(target[17]);
     notify(link,false,true); tick(40);
     mock_hw.idm_started=10; mock_hw.idm_pending=2; mock_hw.dmad_submitted=30;
     tick(59); assert(!p->hold_zero && target[17]);
+    tick(1); assert(!p->hold_zero && target[17]);
+    /* New completions, even more than the wake depth, cannot hide an
+     * old skb still in another TID. Nor can an in-progress dequeue. */
+    old_queued[7]=1; link->host_free+=2000; tick(10);
+    assert(!p->hold_zero && target[17]);
+    old_queued[7]=0;
+    struct sk_buff response_frame={0};
+    msta.secondary=&b; dev.mt76.wcid[9]=&b.wcid;
+    b.wcid.tx_pending.head=&response_frame;
+    tick(10); assert(!p->host.started && !p->hold_zero && target[17]);
+    response_frame.control.enqueue_time=(u32)(ktime_to_ns(ktime_get())>>CODEL_SHIFT);
+    grace_busy=true; tick(10);
+    assert(!p->hold_zero && target[17]);
+    grace_busy=false; tick(1);
+    assert(!p->hold_zero && target[17] && p->host.sealed && p->host.token==0);
+    tick(1); new_tx.ps_enqueued=(u32)(ktime_to_ns(ktime_get())>>CODEL_SHIFT);
+    /* Recycle token 0 and all but the last old token. Another station's
+     * older token and post-fence traffic must not prolong our drain. */
+    for(int i=0;i<299;i++) dev.mt76.token.slots[i]=&new_tx;
+    dev.mt76.token.slots[301]=&sibling;
+    for(int i=0;i<5;i++) tick(1);
+    assert(!p->hold_zero && p->host.token==299 && target[17]);
+    dev.mt76.token.slots[299]=&new_tx;
     tick(1); assert(p->hold_zero && p->idm_target==12 && p->dmad_target==30);
     mock_hw.idm_started=90; mock_hw.dmad_submitted=99; mock_hw.idm_done=11;
     tick(1); assert(target[17]);
@@ -660,6 +726,11 @@ int main(void) {
 
     /* Sleep past the deadline. No polling or budget use until a genuine
      * setup-link wake, even though the old binding has been detached. */
+    mock_hw=(struct mt7996_ps_hw_snap){.valid=true};
+    memset(&dev.mt76.token,0,sizeof(dev.mt76.token));
+    b.wcid.tx_pending.head=NULL; msta.secondary=NULL;
+    stas[7].depth=win[7].queued=0; win[7].air=false;
+    link->wcid.host_inflight=link->wcid.non_aql_packets=0;
     link->wcid.flags=BIT(MT_WCID_FLAG_PS);
     retired(-EIO); tick(0); tick(50); keys();
     assert(!link->woe_vport && link->woe_retry && msta.woe_mlo_pending);
@@ -697,7 +768,46 @@ int main(void) {
         tick(1); keys(); keys();
         assert(admissions==old+2 && msta.woe_mlo_rearms==2);
         assert(!!link->woe_vport==!fail && !msta.woe_mlo_pending && !link->woe_retry);
-        assert(!drain());
+        if (!fail) assert(drain() && !target[17]);
+        else assert(!drain());
+    }
+    mt7996_woe_ps_stop(&ctx.ps);
+    return 0;
+}
+"""
+
+
+MLO_BACKOFF = MLO.split("int main(void)", 1)[0] + r"""
+int main(void) {
+    (void)wake_after_hold; (void)b;
+    mt7996_woe_ps_init(&ctx.ps,&dev);
+    bind_peer();
+    assert(drain() && !target[17]);
+    retired(-EIO); tick(0); tick(50);
+    sleep_during_admit=true;
+    keys();
+    assert(admissions==1 && p->bound && p->applied && p->wanted);
+    assert(target[17] && !p->pending && !drain());
+    link->wcid.flags=0;
+    for (int cancel=0;cancel<3;cancel++) {
+        int before=writes;
+        response=-EAGAIN;
+        notify(link,false,true);
+        for (int i=0; i<30 && writes<before+5; i++) tick(ctx.ps.work.delay);
+        assert(writes==before+5 && p->applied && !p->wanted && p->pending);
+        assert(p->retries==5 && ctx.ps.work.delay==250 && !p->holding);
+        tick(249); assert(writes==before+5);
+        tick(1); assert(writes==before+6 && ctx.ps.work.delay==250);
+        response=0;
+        if (!cancel) {
+            assert(drain() && !target[17] && !p->applied && !p->pending);
+            notify(link,true,true); assert(drain() && target[17]);
+        } else {
+            if (cancel==1) notify(link,true,true);
+            else mt7996_woe_ps_owner(&ctx,link,m1,17,false);
+            drain();
+            assert(writes==before+6 && target[17] && !p->pending);
+        }
     }
     mt7996_woe_ps_stop(&ctx.ps);
     return 0;
@@ -723,6 +833,9 @@ class PowerDispatchTests(unittest.TestCase):
 
     def test_mlo_rolling_backlog_sleep_port_reuse_and_transient_readmission(self):
         self.run_case(MLO_RETRY)
+
+    def test_mlo_sleep_during_admission_and_extended_wake_retries(self):
+        self.run_case(MLO_BACKOFF)
 
     def test_tcf_hold_until_drain(self):
         self.run_case(TCF_HOLD)

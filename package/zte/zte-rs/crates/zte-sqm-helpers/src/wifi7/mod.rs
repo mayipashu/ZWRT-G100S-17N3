@@ -95,7 +95,14 @@ pub fn run_with_mode(cli_args: &[String], mode: ApplyMode) -> i32 {
         ctx.state.pending = true;
     }
 
-    ctx.prepare();
+    let arg = cli_args.get(1).map(|s| s.as_str()).unwrap_or("");
+    if locked && matches!((cmd, cli_args.len(), arg),
+        ("migrate-lowlat", 1, _) | ("set-mlo", 2, "0" | "1"))
+    {
+        ctx.prepare_for_write();
+    } else {
+        ctx.prepare();
+    }
     if !ctx.state.pending {
         let res_path = state_dir.join("result");
         if let Ok(meta) = fs::metadata(&res_path) {
@@ -106,8 +113,6 @@ pub fn run_with_mode(cli_args: &[String], mode: ApplyMode) -> i32 {
             }
         }
     }
-
-    let arg = cli_args.get(1).map(|s| s.as_str()).unwrap_or("");
 
     match (cmd, cli_args.len(), arg) {
         ("status", 1, _) => {

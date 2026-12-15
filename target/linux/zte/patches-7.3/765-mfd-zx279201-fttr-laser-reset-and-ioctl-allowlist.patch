@@ -74,7 +74,7 @@ and Ethernet SerDes/MAC control denied via ioctl.
  #define ZX201_IOC_READ	0x35
  #define ZX201_IOC_WRITE	0x36
  
-@@ -107,9 +140,12 @@
+@@ -107,9 +140,13 @@
  
  static_assert(sizeof(struct zx201_miniolt_request) == 16);
  
@@ -85,10 +85,11 @@ and Ethernet SerDes/MAC control denied via ioctl.
 +static bool zx201_pon_configured;
 +static bool zx201_fttr_ctrl_active;
 +static bool zx201_laser_allowed;
++static bool zx201_shutdown_failed;
  static struct {
  	u64 reads;
  	u64 writes;
-@@ -133,25 +169,36 @@
+@@ -133,25 +170,36 @@
  }
  static DEVICE_ATTR_RO(miniolt_spi_stats);
  
@@ -138,7 +139,7 @@ and Ethernet SerDes/MAC control denied via ioctl.
  }
  
  static long zx201_miniolt_ioctl(struct file *file, unsigned int cmd,
-@@ -185,8 +232,20 @@
+@@ -185,8 +233,21 @@
  		ret = -EACCES;
  	else if (!zx201_miniolt_map)
  		ret = -ENODEV;
@@ -153,7 +154,8 @@ and Ethernet SerDes/MAC control denied via ioctl.
 +			ret = regmap_update_bits(zx201_miniolt_map, reg, mask,
 +						 wval & ZX201_GPIO_DATA_BIT(ZX201_GPIO_BOB_CHIP_RESET));
 +		} else {
-+			if (reg == ZX201_REG_GPON_DTX_TX_CFG && !zx201_laser_allowed)
++			if (reg == ZX201_REG_GPON_DTX_TX_CFG &&
++			    (!zx201_laser_allowed || zx201_shutdown_failed))
 +				wval |= ZX201_GPON_DTX_PONDIS_SOFT;
 +			ret = regmap_write(zx201_miniolt_map, reg, wval);
 +		}
@@ -161,7 +163,7 @@ and Ethernet SerDes/MAC control denied via ioctl.
  	else {
  		ret = regmap_read(zx201_miniolt_map, reg, &value);
  		if (!ret) {
-@@ -216,36 +275,21 @@
+@@ -216,36 +277,21 @@
  	.mode = 0600,
  };
  
@@ -204,7 +206,7 @@ and Ethernet SerDes/MAC control denied via ioctl.
  }
  
  /* Factory mode_gpon_syn_cfg_201() for chip 0x201d, in write order. */
-@@ -497,35 +541,257 @@
+@@ -497,35 +543,272 @@
  	return zx201_mac_configure(map, ZX201_RJ45_MAC, 6);
  }
  
@@ -215,11 +217,13 @@ and Ethernet SerDes/MAC control denied via ioctl.
 +	int ret_legacy, ret_gpon;
 +
 +	lockdep_assert_held(&zx201_miniolt_lock);
-+	zx201_laser_allowed = false;
 +	ret_legacy = regmap_set_bits(map, ZX201_REG_MINIOLT_TX_DIS,
 +				     ZX201_MINIOLT_TX_DIS_BIT);
 +	ret_gpon = regmap_set_bits(map, ZX201_REG_GPON_DTX_TX_CFG,
 +				   ZX201_GPON_DTX_PONDIS_SOFT);
++	zx201_shutdown_failed = ret_legacy || ret_gpon;
++	if (!zx201_shutdown_failed)
++		zx201_laser_allowed = false;
 +	return ret_legacy ? ret_legacy : ret_gpon;
 +}
  
@@ -312,44 +316,63 @@ and Ethernet SerDes/MAC control denied via ioctl.
 +	return !!(dir_out & ZX201_GPIO_DATA_BIT(pin));
 +}
 +
++struct zx201_interlock {
++	unsigned int dtx_tx_cfg;
++	bool pon_abs, bob_reset_n, tx_disable;
++};
++
++static bool zx201_read_interlock_locked(struct regmap *map, struct zx201_interlock *st)
++{
++	unsigned int gpio_dir_out, gpio_in, tx_dis_reg;
++
++	lockdep_assert_held(&zx201_miniolt_lock);
++	/* A failed write leaves permission uncertain even if it was already false. */
++	if (zx201_shutdown_failed ||
++	    regmap_read(map, ZX201_REG_GPIO_DIR_OUT, &gpio_dir_out) ||
++	    regmap_read(map, ZX201_REG_GPIO_IN, &gpio_in) ||
++	    regmap_read(map, ZX201_REG_MINIOLT_TX_DIS, &tx_dis_reg) ||
++	    regmap_read(map, ZX201_REG_GPON_DTX_TX_CFG, &st->dtx_tx_cfg) ||
++	    gpio_dir_out == ~0U || gpio_in == ~0U ||
++	    tx_dis_reg == ~0U || st->dtx_tx_cfg == ~0U)
++		return false;
++
++	st->pon_abs = zx201_gpio_sample(gpio_dir_out, gpio_in, ZX201_GPIO_PON_ABS_SFP);
++	st->bob_reset_n = zx201_gpio_sample(gpio_dir_out, gpio_in, ZX201_GPIO_BOB_CHIP_RESET);
++	st->tx_disable = !!(tx_dis_reg & ZX201_MINIOLT_TX_DIS_BIT);
++	return st->tx_disable == !!(st->dtx_tx_cfg & ZX201_GPON_DTX_PONDIS_SOFT);
++}
++
 +static ssize_t fttr_status_show(struct device *dev,
 +				struct device_attribute *attr, char *buf)
 +{
 +	struct regmap *map = dev_get_drvdata(dev);
-+	unsigned int chip_id = 0, uid0 = 0, uid1 = 0, uid2 = 0;
-+	unsigned int miniolt_sts = 0, init_sta = 0, serdes_rst = 0, optical_sts = 0;
-+	unsigned int gpio_dir_out = 0, gpio_in = 0;
-+	unsigned int tx_dis_reg = ZX201_MINIOLT_TX_DIS_BIT;
-+	unsigned int dtx_tx_cfg = ZX201_GPON_DTX_PONDIS_SOFT;
-+	unsigned int opt_ctrl_cfg = 0;
-+	unsigned int pon_ctrl = 0, pon_pll = 0, pon_rx = 0;
-+	unsigned int temp_efuse = 0, temp_raw = 0;
-+	bool pon_abs, bob_reset_n, tx_disable;
++	unsigned int chip_id, uid0, uid1, uid2;
++	unsigned int miniolt_sts, init_sta, serdes_rst, optical_sts;
++	unsigned int opt_ctrl_cfg;
++	unsigned int pon_ctrl, pon_pll, pon_rx;
++	unsigned int temp_efuse, temp_raw;
++	struct zx201_interlock st;
 +	ssize_t len;
 +
 +	mutex_lock(&zx201_miniolt_lock);
-+	(void)regmap_read(map, ZX201_ID_REG, &chip_id);
-+	(void)regmap_read(map, ZX201_REG_CHIP_UID0, &uid0);
-+	(void)regmap_read(map, ZX201_REG_CHIP_UID1, &uid1);
-+	(void)regmap_read(map, ZX201_REG_CHIP_UID2, &uid2);
-+	(void)regmap_read(map, ZX201_REG_MINIOLT_STATUS, &miniolt_sts);
-+	(void)regmap_read(map, ZX201_REG_INIT_STA, &init_sta);
-+	(void)regmap_read(map, ZX201_REG_SERDES_RST_STATE, &serdes_rst);
-+	(void)regmap_read(map, ZX201_REG_OPTICAL_STATE, &optical_sts);
-+	(void)regmap_read(map, ZX201_REG_GPIO_DIR_OUT, &gpio_dir_out);
-+	(void)regmap_read(map, ZX201_REG_GPIO_IN, &gpio_in);
-+	(void)regmap_read(map, ZX201_REG_MINIOLT_TX_DIS, &tx_dis_reg);
-+	(void)regmap_read(map, ZX201_REG_GPON_DTX_TX_CFG, &dtx_tx_cfg);
-+	(void)regmap_read(map, ZX201_REG_GPON_OPT_CTRL_CFG, &opt_ctrl_cfg);
-+	(void)regmap_read(map, ZX201_PON_CTRL, &pon_ctrl);
-+	(void)regmap_read(map, ZX201_PON_PLL_STATUS, &pon_pll);
-+	(void)regmap_read(map, ZX201_PON_RX_STATUS, &pon_rx);
-+	(void)regmap_read(map, ZX201_REG_EFUSE_TEMP_CAL, &temp_efuse);
-+	(void)regmap_read(map, ZX201_REG_TEMP_ADC_RAW, &temp_raw);
-+	pon_abs = zx201_gpio_sample(gpio_dir_out, gpio_in, ZX201_GPIO_PON_ABS_SFP);
-+	bob_reset_n = zx201_gpio_sample(gpio_dir_out, gpio_in, ZX201_GPIO_BOB_CHIP_RESET);
-+	tx_disable = !!(tx_dis_reg & ZX201_MINIOLT_TX_DIS_BIT) ||
-+		     !!(dtx_tx_cfg & ZX201_GPON_DTX_PONDIS_SOFT);
++	if (!zx201_read_interlock_locked(map, &st) ||
++	    regmap_read(map, ZX201_ID_REG, &chip_id) ||
++	    regmap_read(map, ZX201_REG_CHIP_UID0, &uid0) ||
++	    regmap_read(map, ZX201_REG_CHIP_UID1, &uid1) ||
++	    regmap_read(map, ZX201_REG_CHIP_UID2, &uid2) ||
++	    regmap_read(map, ZX201_REG_MINIOLT_STATUS, &miniolt_sts) ||
++	    regmap_read(map, ZX201_REG_INIT_STA, &init_sta) ||
++	    regmap_read(map, ZX201_REG_SERDES_RST_STATE, &serdes_rst) ||
++	    regmap_read(map, ZX201_REG_OPTICAL_STATE, &optical_sts) ||
++	    regmap_read(map, ZX201_REG_GPON_OPT_CTRL_CFG, &opt_ctrl_cfg) ||
++	    regmap_read(map, ZX201_PON_CTRL, &pon_ctrl) ||
++	    regmap_read(map, ZX201_PON_PLL_STATUS, &pon_pll) ||
++	    regmap_read(map, ZX201_PON_RX_STATUS, &pon_rx) ||
++	    regmap_read(map, ZX201_REG_EFUSE_TEMP_CAL, &temp_efuse) ||
++	    regmap_read(map, ZX201_REG_TEMP_ADC_RAW, &temp_raw)) {
++		mutex_unlock(&zx201_miniolt_lock);
++		return sysfs_emit(buf, "ready=0 read_error=1\n");
++	}
 +
 +	len = sysfs_emit(buf,
 +		"ready=1 chip_id=0x%08x uid=%08x%08x%08x\n"
@@ -360,13 +383,13 @@ and Ethernet SerDes/MAC control denied via ioctl.
 +		"dtx_tx_cfg=0x%08x opt_ctrl_cfg=0x%08x laser_allowed=%u\n",
 +		chip_id, uid0, uid1, uid2,
 +		miniolt_sts, init_sta, serdes_rst, optical_sts,
-+		pon_abs ? 1U : 0U, bob_reset_n ? 1U : 0U, tx_disable ? 1U : 0U,
++		st.pon_abs ? 1U : 0U, st.bob_reset_n ? 1U : 0U, st.tx_disable ? 1U : 0U,
 +		zx201_fttr_ctrl_active ? 1U : 0U,
 +		zx201_pon_configured ? 1U : 0U,
 +		(zx201_miniolt_map == map) ? 1U : 0U,
 +		pon_ctrl, pon_pll, pon_rx,
 +		temp_efuse, temp_raw,
-+		dtx_tx_cfg, opt_ctrl_cfg, zx201_laser_allowed ? 1U : 0U);
++		st.dtx_tx_cfg, opt_ctrl_cfg, zx201_laser_allowed ? 1U : 0U);
 +	mutex_unlock(&zx201_miniolt_lock);
 +	return len;
 +}
@@ -376,24 +399,18 @@ and Ethernet SerDes/MAC control denied via ioctl.
 +			      struct device_attribute *attr, char *buf)
 +{
 +	struct regmap *map = dev_get_drvdata(dev);
-+	unsigned int tx_dis_reg = ZX201_MINIOLT_TX_DIS_BIT;
-+	unsigned int dtx_tx_cfg = ZX201_GPON_DTX_PONDIS_SOFT;
-+	unsigned int gpio_dir_out = 0, gpio_in = 0;
-+	bool bob_reset_n, tx_disable;
++	struct zx201_interlock st;
 +	ssize_t len;
 +
 +	mutex_lock(&zx201_miniolt_lock);
-+	(void)regmap_read(map, ZX201_REG_MINIOLT_TX_DIS, &tx_dis_reg);
-+	(void)regmap_read(map, ZX201_REG_GPON_DTX_TX_CFG, &dtx_tx_cfg);
-+	(void)regmap_read(map, ZX201_REG_GPIO_DIR_OUT, &gpio_dir_out);
-+	(void)regmap_read(map, ZX201_REG_GPIO_IN, &gpio_in);
-+	bob_reset_n = zx201_gpio_sample(gpio_dir_out, gpio_in, ZX201_GPIO_BOB_CHIP_RESET);
-+	tx_disable = !!(tx_dis_reg & ZX201_MINIOLT_TX_DIS_BIT) ||
-+		     !!(dtx_tx_cfg & ZX201_GPON_DTX_PONDIS_SOFT);
++	if (!zx201_read_interlock_locked(map, &st)) {
++		mutex_unlock(&zx201_miniolt_lock);
++		return sysfs_emit(buf, "ready=0 read_error=1\n");
++	}
 +	len = sysfs_emit(buf,
 +		"tx_disable=%u bob_reset_n=%u fttr_ctrl_en=%u pon_configured=%u compat_active=%u laser_allowed=%u\n",
-+		tx_disable ? 1U : 0U,
-+		bob_reset_n ? 1U : 0U,
++		st.tx_disable ? 1U : 0U,
++		st.bob_reset_n ? 1U : 0U,
 +		zx201_fttr_ctrl_active ? 1U : 0U,
 +		zx201_pon_configured ? 1U : 0U,
 +		(zx201_miniolt_map == map) ? 1U : 0U,
@@ -432,7 +449,7 @@ and Ethernet SerDes/MAC control denied via ioctl.
 +		if (!ret)
 +			zx201_fttr_ctrl_active = true;
 +	} else if (!strcmp(s, "tx_disable=0")) {
-+		if (!zx201_fttr_ctrl_active) {
++		if (!zx201_fttr_ctrl_active || zx201_shutdown_failed) {
 +			ret = -EACCES;
 +		} else {
 +			ret = regmap_clear_bits(map, ZX201_REG_MINIOLT_TX_DIS,
@@ -470,7 +487,7 @@ and Ethernet SerDes/MAC control denied via ioctl.
  
  static ssize_t miniolt_serdes_show(struct device *dev,
  				  struct device_attribute *attr, char *buf)
-@@ -710,6 +976,9 @@
+@@ -710,6 +993,9 @@
  	&dev_attr_miniolt_serdes.attr,
  	&dev_attr_miniolt_gpon.attr,
  	&dev_attr_miniolt_gpon_counters.attr,
@@ -480,7 +497,7 @@ and Ethernet SerDes/MAC control denied via ioctl.
  	NULL,
  };
  
-@@ -1023,27 +1292,37 @@
+@@ -1023,27 +1309,37 @@
  			 id & ZX201_UNI_CDR_LOCK ? "locked" : "unlocked");
  
  	zx201_watch_rj45(bus, regmap);

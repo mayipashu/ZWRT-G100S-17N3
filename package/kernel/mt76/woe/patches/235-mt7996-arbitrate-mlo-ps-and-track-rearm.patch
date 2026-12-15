@@ -212,18 +212,22 @@ synchronous and the retry budget on the association, not a reusable vport.
  /* A bound single-link peer or bound 5 GHz MLO setup WCID can use verified
   * unicast RX PM bits on that link itself. No station pointer is retained.
   * Do not clear a firmware-owned PS bit on unbind, and never infer one MLO
-@@ -509,6 +537,10 @@
+@@ -509,7 +537,13 @@
  				(!sta->mlo || wcid->phy_idx == MT_BAND1) &&
  				!wcid->sta_disabled &&
  				READ_ONCE(link->woe_vport);
+-	if (!link->woe_pm_fallback && link->woe_rx_ps) {
 +	if (!link->woe_pm_fallback && mt7996_ps_retry_link(sta, link))
 +		goto out;
-+	if (!link->woe_pm_fallback)
++	/* A deferred clear was accepted on the bound setup link. Resolve
++	 * it before dropping fallback; a later sleep already cancelled it.
++	 */
++	if (!link->woe_pm_fallback && (link->woe_rx_ps || link->woe_rx_deferred)) {
 +		WRITE_ONCE(link->woe_rx_deferred, false);
- 	if (!link->woe_pm_fallback && link->woe_rx_ps) {
  		link->woe_rx_ps = false;
  		mt76_sta_ps_transition(&dev->mt76, wcid, false);
-@@ -520,6 +552,7 @@
+ 		sync_mlo = sta && sta->mlo;
+@@ -520,6 +554,7 @@
  		mt76_sta_ps_transition(&dev->mt76, wcid, true);
  		sync_mlo = sta && sta->mlo;
  	}
@@ -231,7 +235,7 @@ synchronous and the retry budget on the association, not a reusable vport.
  	spin_unlock_bh(&link->woe_ps_lock);
  	if (sync_mlo)
  		mt7996_sta_sync_mlo_ps(dev, sta);
-@@ -531,30 +564,60 @@
+@@ -531,30 +566,60 @@
   * since this chipset buffers the first outstanding frame in hardware.
   */
  void mt7996_mac_ps_update(struct mt7996_dev *dev,
@@ -247,7 +251,6 @@ synchronous and the retry budget on the association, not a reusable vport.
  	spin_lock_bh(&link->woe_ps_lock);
 +	if (source == MT7996_PS_EXPIRE && !link->woe_rx_deferred)
 +		goto out;
-+	WRITE_ONCE(link->woe_rx_deferred, false);
  	sta = wcid_to_sta(wcid);
  	if (!sta || wcid->sta_disabled || wcid->offchannel ||
  	    mt76_wcid_ptr(dev, wcid->idx) != wcid ||
@@ -274,11 +277,12 @@ synchronous and the retry budget on the association, not a reusable vport.
 -	if (!from_mcu && (!link->woe_pm_fallback ||
 -			  !READ_ONCE(link->woe_vport) ||
 -			  (sta->mlo && wcid->phy_idx != MT_BAND1)))
-+	if (!from_mcu && !mt7996_ps_retry_link(sta, link) &&
++	if (source == MT7996_PS_RX && !mt7996_ps_retry_link(sta, link) &&
 +	    (!link->woe_pm_fallback || !READ_ONCE(link->woe_vport) ||
 +	     (sta->mlo && wcid->phy_idx != MT_BAND1)))
  		goto out;
 +
++	WRITE_ONCE(link->woe_rx_deferred, false);
 +	/* A new sleep is immediate. Defer a conflicting clear to the
 +	 * bitmap deadline, not 40 ms after the last RX frame.
 +	 */
@@ -298,7 +302,7 @@ synchronous and the retry budget on the association, not a reusable vport.
  		atomic_inc(asleep ? &link->woe_ps_sleep : &link->woe_ps_wake);
  		link->woe_rx_ps = false;
  		mt76_sta_ps_transition(&dev->mt76, wcid, asleep);
-@@ -569,6 +632,40 @@
+@@ -569,6 +634,40 @@
  	spin_unlock_bh(&link->woe_ps_lock);
  	if (sync_mlo)
  		mt7996_sta_sync_mlo_ps(dev, sta);
@@ -339,7 +343,7 @@ synchronous and the retry budget on the association, not a reusable vport.
  }
  
  /* TWT ADD has a synchronous MCU reply. Older firmware may omit the
-@@ -590,6 +687,9 @@
+@@ -590,6 +689,9 @@
  	    test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
  		link->woe_rx_ps = false;
  		mt76_sta_ps_transition(&dev->mt76, wcid, false);
@@ -349,7 +353,7 @@ synchronous and the retry budget on the association, not a reusable vport.
  		mt7996_zte_woe_ps_event(dev, link, false, true);
  		sync_mlo = sta->mlo;
  	}
-@@ -901,19 +1001,9 @@
+@@ -901,19 +1003,9 @@
  	    (!hdr_trans || (rxd1 & MT_RXD1_NORMAL_GROUP_4)) &&
  	    ieee80211_is_data(fc)) {
  		struct mt7996_sta_link *link;
@@ -370,7 +374,21 @@ synchronous and the retry budget on the association, not a reusable vport.
  	}
  
  	if (!status->wcid || !ieee80211_is_data_qos(fc) || hw_aggr)
-@@ -2885,6 +2975,8 @@
+@@ -1354,6 +1446,13 @@
+ 
+ 	t = (struct mt76_txwi_cache *)(txwi + mdev->drv->txwi_size);
+ 	t->skb = tx_info->skb;
++#ifdef CONFIG_MT7996_ZTE_WOE
++	/* Publish immutable host-token identity before inserting into the
++	 * IDR. Completions may arrive on either link of the same MLD.
++	 */
++	t->ps_owner = wcid->def_wcid ? wcid->def_wcid->idx : wcid->idx;
++	t->ps_enqueued = info->control.enqueue_time;
++#endif
+ 
+ 	id = mt76_token_consume(mdev, &t);
+ 	if (id < 0)
+@@ -2885,6 +2984,8 @@
  		link = container_of(wcid, struct mt7996_sta_link, wcid);
  		spin_lock_bh(&link->woe_ps_lock);
  		WRITE_ONCE(link->rx_pm, 0);
@@ -402,3 +420,30 @@ synchronous and the retry budget on the association, not a reusable vport.
  	rcu_read_lock();
  	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
  		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, i);
+--- a/mt76.h
++++ b/mt76.h
+@@ -469,6 +469,10 @@
+ 
+ 	u8 qid;
+ 	u8 phy_idx;
++#ifdef CONFIG_MT7996_ZTE_WOE
++	u16 ps_owner;
++	u32 ps_enqueued;
++#endif
+ };
+ 
+ struct mt76_rx_tid {
+--- a/tx.c
++++ b/tx.c
+@@ -530,6 +530,11 @@
+ 		head = &wcid->tx_pending;
+ 
+ 	spin_lock_bh(&head->lock);
++#ifdef CONFIG_MT7996_ZTE_WOE
++	/* PS responses can bypass mac80211's per-TID FQ. */
++	if (wcid->def_wcid)
++		info->control.enqueue_time = codel_get_time();
++#endif
+ 	__skb_queue_tail(head, skb);
+ 	spin_unlock_bh(&head->lock);
+ 

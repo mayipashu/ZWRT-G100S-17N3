@@ -210,6 +210,14 @@ fn print_cli_help() {
     );
 }
 
+// Preserve the initiating error even when the emergency shutdown also fails.
+fn with_shutdown_error(cause: OltError, shutdown: Result<()>) -> OltError {
+    match shutdown {
+        Ok(()) => cause,
+        Err(e) => OltError::SafetyInterlock(format!("{cause}；安全关光校验失败: {e}")),
+    }
+}
+
 fn run_one_shot_laser_off(
     linux_bus: &LinuxSpiBus,
     pon_port: u8,
@@ -339,19 +347,9 @@ fn run_one_shot_laser_off(
 
     if let Some(status_path) = linux_bus.fttr_status_path() {
         any_hw_channel = true;
-        match read_fttr_sysfs_status(status_path) {
-            Ok(st) if !st.confirms_laser_off() => {
-                hard_err.get_or_insert_with(|| {
-                    format!(
-                        "关光后回读内核 fttr_status 未确认关光 (tx_disable={:?}, laser_allowed={:?})",
-                        st.tx_disable, st.laser_allowed
-                    )
-                });
-            }
-            Ok(_) => {}
-            Err(e) => {
-                hard_err.get_or_insert_with(|| format_olt_error_zh(&e));
-            }
+        // Neither sysfs shutdown command drives GPIO6 when /dev/peripheral is absent.
+        if let Err(e) = read_fttr_sysfs_status(status_path).and_then(|st| st.verify_shutdown()) {
+            hard_err.get_or_insert_with(|| format_olt_error_zh(&e));
         }
     }
 
@@ -407,43 +405,43 @@ pub fn arm_serve_safety_guard(
             "已绑定 fttr_ctrl 但缺少 fttr_status 回读路径，拒绝启动服务".to_string(),
         ));
     }
-    let mut ctrl_activated = false;
+    let verify_off = |path: &Path| {
+        if read_fttr_sysfs_status(path)?.confirms_laser_off() {
+            Ok(())
+        } else {
+            Err(OltError::SafetyInterlock("内核未确认下行激光已关闭".to_string()))
+        }
+    };
+    let cleanup = |cause| {
+        let (Some(ctrl), Some(status)) = (fttr_ctrl_path.as_deref(), fttr_status_path.as_deref())
+        else {
+            return cause;
+        };
+        // Attempt both writes even if the first fails.
+        let shutdown = fs::write(ctrl, "tx_disable=1\n")
+            .and(fs::write(ctrl, "disable=1\n"))
+            .map_err(OltError::from)
+            .and_then(|_| verify_off(status));
+        with_shutdown_error(cause, shutdown)
+    };
     if let Some(ref ctrl) = fttr_ctrl_path {
         fs::write(ctrl, "enable=1\n").map_err(|e| {
-            let _ = fs::write(ctrl, "tx_disable=1\n");
-            let _ = fs::write(ctrl, "disable=1\n");
-            OltError::SafetyInterlock(format!(
-                "激活内核 fttr_ctrl (enable=1) 失败，已强制安全关光: {e}"
-            ))
+            cleanup(OltError::SafetyInterlock(format!(
+                "激活内核 fttr_ctrl (enable=1) 失败: {e}"
+            )))
         })?;
-        ctrl_activated = true;
     }
 
-    match LaserSafetyGuard::arm(bus, pon_port, fttr_ctrl_path.clone(), gem_list_path) {
-        Ok(guard) => {
-            let mut g = guard.with_deactivate_ctrl_on_shutdown(ctrl_activated);
-            if let Some(ref status_path) = fttr_status_path {
-                if let Err(e) = read_fttr_sysfs_status(status_path) {
-                    let _ = g.shutdown_safe_off();
-                    return Err(OltError::SafetyInterlock(format!(
-                        "无法读取内核 fttr_status 状态节点，已安全停用: {}",
-                        format_olt_error_zh(&e)
-                    )));
-                }
-                g = g.with_fttr_status_path(fttr_status_path);
-            }
-            Ok(g)
-        }
-        Err(e) => {
-            if ctrl_activated {
-                if let Some(ref ctrl) = fttr_ctrl_path {
-                    let _ = fs::write(ctrl, "tx_disable=1\n");
-                    let _ = fs::write(ctrl, "disable=1\n");
-                }
-            }
-            Err(e)
+    let guard = LaserSafetyGuard::arm(bus, pon_port, fttr_ctrl_path.clone(), gem_list_path)
+        .map_err(cleanup)?
+        .with_deactivate_ctrl_on_shutdown(fttr_ctrl_path.is_some())
+        .with_fttr_status_path(fttr_status_path);
+    if let Some(path) = guard.fttr_status_path() {
+        if let Err(e) = verify_off(path) {
+            return Err(with_shutdown_error(e, guard.shutdown_safe_off()));
         }
     }
+    Ok(guard)
 }
 
 // The environment flag alone is not proof: the waiting init supervisor
@@ -720,6 +718,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         ) {
             Ok(g) => g,
             Err(e) => {
+                daemon::write_serve_fault_file(&opts.state_file, &format_olt_error_zh(&e));
                 eprintln!("{}", format_olt_error_zh(&e));
                 return 1;
             }
@@ -1386,6 +1385,23 @@ mod integration_tests {
         assert!(!allowed(Some("1")));
         fs::remove_file(&owner).unwrap();
         assert!(!allowed(Some("1")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_shot_without_peripheral_requires_confirmed_gpio6_reset() {
+        let dir = std::env::temp_dir().join(format!("zwrt_olt_off_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let ctrl = dir.join("fttr_ctrl");
+        let status = dir.join("fttr_status");
+        let bus = crate::bus::LinuxSpiBus::new(
+            dir.join("absent"), Some(ctrl.clone()), Some(status.clone()),
+        );
+        for (gpio, expected) in [("bob_reset_n=1", 1), ("", 1), ("bob_reset_n=0", 0)] {
+            fs::write(&status, format!("tx_disable=1 laser_allowed=0 {gpio}")).unwrap();
+            assert_eq!(super::run_one_shot_laser_off(&bus, 0, &dir.join("gems"), false), expected);
+            assert_eq!(fs::read_to_string(&ctrl).unwrap(), "disable=1\n");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

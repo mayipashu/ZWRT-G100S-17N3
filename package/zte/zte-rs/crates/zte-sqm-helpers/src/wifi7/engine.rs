@@ -2,10 +2,15 @@
 //! Atomic MLO in-place merge, backup integrity verification, hostapd readiness, and rollback engine.
 
 use std::collections::HashSet;
+use std::ffi::CString;
 use std::fs;
 use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use zte_sys::libc_ffi::{flock, LOCK_EX, LOCK_NB};
 
 use crate::common::{
     command_exists, create_temp_dir, create_temp_file, fs_sync, has_sysroot, list_dir_prefixed,
@@ -25,6 +30,8 @@ pub const CFG_PATH: &str = "/etc/config/wireless";
 pub const STATE_DIR: &str = "/var/run/zte-wifi7";
 pub const BACKUP_DIR: &str = "/etc/config/.zte-wifi7-original";
 const MIGRATION_UNDO: &str = "migrate-lowlat.undo";
+const MIGRATION_SWAP: &str = "migrate-lowlat.swap";
+type FileId = (u64, u64);
 const BACKUP_FILES: [&str; 5] = ["original", "aps", "enabled", "owner", "manifest"];
 
 #[derive(Clone, Debug, Default)]
@@ -50,6 +57,7 @@ pub struct ExpectedAp {
 #[derive(Clone, Debug, Default)]
 pub struct PreflightPlan {
     pub snapshot_bytes: Vec<u8>,
+    snapshot_id: FileId,
     pub snapshot_doc: UciDoc,
     pub low_dev: String,
     pub high_dev: String,
@@ -97,12 +105,29 @@ impl Wifi7Context {
         }
     }
 
+    // Only a mutating command holding the controller lock may undo a migration.
+    pub(super) fn prepare_for_write(&mut self) {
+        if resolve_path(BACKUP_DIR).join(MIGRATION_UNDO).exists() {
+            // A crash can occur after reload but before journal removal. Do not
+            // start radios on early boot when there is no running MLD.
+            let running = iw_dev_info_ok(IFNAME)
+                || resolve_path(&format!("/sys/class/net/{IFNAME}")).exists();
+            let other_aps = running.then(current_existing_aps);
+            if has_staged_uci() || !recover_migration(other_aps.as_deref(), None) {
+                self.state.pending = true;
+                self.state.reason = "无线配置或运行参数尚未恢复，已保留迁移记录".to_string();
+                return;
+            }
+        }
+        self.prepare();
+    }
+
     pub fn prepare(&mut self) {
         self.plan = PreflightPlan::default();
-        // A status reader that lost the flock must not undo an in-flight migration.
-        if !self.state.pending && !recover_migration() {
+        if fs::symlink_metadata(resolve_path(BACKUP_DIR).join(MIGRATION_UNDO)).is_ok() {
+            self.state.pending = true;
             self.state.supported = false;
-            self.state.reason = "无线迁移记录与当前配置不匹配，已保留现场".to_string();
+            self.state.reason = "无线迁移尚未完成，需恢复配置并核对热点运行参数".to_string();
             return;
         }
         let cfg = resolve_path(CFG_PATH);
@@ -126,6 +151,7 @@ impl Wifi7Context {
             self.state.reason = "无线配置不可读取或格式异常".to_string();
             return;
         };
+        self.plan.snapshot_id = (meta.dev(), meta.ino());
         self.plan.snapshot_bytes = bytes;
         self.plan.snapshot_doc = doc;
         self.preflight();
@@ -479,7 +505,7 @@ impl Wifi7Context {
         let cfg = resolve_path(CFG_PATH);
         if self.state.pending
             || has_staged_uci()
-            || fs::read(&cfg).ok().as_deref() != Some(self.plan.snapshot_bytes.as_slice())
+            || !matches_snapshot(&cfg, self.plan.snapshot_id, &self.plan.snapshot_bytes)
         {
             return Err(BUSY);
         }
@@ -569,11 +595,22 @@ impl Wifi7Context {
         if !self.valid_backup(sec) || !save_migration(&backup, &files) {
             return Err("无法保存无线迁移记录，未更改配置");
         }
+        let mut installed = self.plan.snapshot_id;
         let committed = files.iter().all(|&(path, old, new)| {
-            !has_staged_uci() && install_file_atomic(path, new, old)
+            if has_staged_uci() {
+                return false;
+            }
+            let wireless = path == cfg.as_path();
+            let Some(id) = install_file_atomic(path, new, old, wireless.then_some(installed)) else {
+                return false;
+            };
+            if wireless {
+                installed = id;
+            }
+            true
         }) && fs_sync()
             && self.valid_backup(migrated)
-            && fs::read(&cfg).ok().as_deref() == Some(text.as_bytes())
+            && matches_snapshot(&cfg, installed, text.as_bytes())
             && !has_staged_uci();
 
         // uci-defaults runs before netifd. Never start radios at boot.
@@ -584,20 +621,14 @@ impl Wifi7Context {
                 || (run_cmd_status_code("wifi", &["reload"]) == 0
                     && self.check_running(1, text.as_bytes(), &other_aps, Some(settings))
                     && self.valid_backup(migrated)
-                    && fs::read(&cfg).ok().as_deref() == Some(text.as_bytes())
+                    && matches_snapshot(&cfg, installed, text.as_bytes())
                     && !has_staged_uci()));
         if !ok {
-            if !recover_migration() {
-                return Err("无线配置恢复失败或存在并发修改，已保留迁移记录");
+            if !recover_migration(reload.then_some(other_aps.as_slice()), Some(installed)) {
+                return Err("无线配置或运行参数尚未恢复，已保留迁移记录");
             }
             if fs::read(&cfg).ok().as_deref() != Some(original.as_slice()) {
                 return Err("无线配置被并发修改，已保留新配置和匹配的恢复快照");
-            }
-            if reload
-                && (run_cmd_status_code("wifi", &["reload"]) != 0
-                    || !self.check_running(1, &original, &other_aps, None))
-            {
-                return Err("已恢复原配置，请检查无线运行状态");
             }
             return Err("无线配置迁移失败，已恢复原配置");
         }
@@ -606,6 +637,7 @@ impl Wifi7Context {
         }
         self.plan.snapshot_doc = doc;
         self.plan.snapshot_bytes = text.into_bytes();
+        self.plan.snapshot_id = installed;
         Ok(())
     }
 
@@ -1155,8 +1187,18 @@ impl Wifi7Context {
 }
 
 fn lowlat_settings(sec: &UciOrderedSection) -> Option<(u16, bool)> {
-    let dtim = parse_dtim_period(sec.get_option("dtim_period")?)?;
-    let (_, _, uapsd) = extract_ap_uapsd(sec).ok()??;
+    // The original managed AP can omit either option. Use the same defaults
+    // as wifi-scripts' wireless.wifi-iface schema, not the migration values.
+    let dtim = match sec.get_entry("dtim_period") {
+        None => 2,
+        Some(_) => parse_dtim_period(sec.get_option("dtim_period")?)?,
+    };
+    let uapsd = match extract_ap_uapsd(sec).ok()? {
+        Some((_, _, value)) => value,
+        None if sec.get_entry("uapsd").is_none()
+            && sec.get_entry("uapsd_advertisement_enabled").is_none() => true,
+        None => return None,
+    };
     Some((dtim, uapsd))
 }
 
@@ -1364,7 +1406,7 @@ fn finish_migration(backup: &Path) -> bool {
     fs::remove_file(backup.join(MIGRATION_UNDO)).is_ok() && sync_directory(backup)
 }
 
-fn recover_migration() -> bool {
+fn recover_migration(reload: Option<&[(String, u8)]>, installed: Option<FileId>) -> bool {
     let backup = resolve_path(BACKUP_DIR);
     let journal = backup.join(MIGRATION_UNDO);
     match fs::symlink_metadata(&backup) {
@@ -1389,7 +1431,8 @@ fn recover_migration() -> bool {
     };
 
     let cfg = resolve_path(CFG_PATH);
-    if !fs::symlink_metadata(&cfg).is_ok_and(|m| m.is_file())
+    let Ok(cfg_meta) = fs::symlink_metadata(&cfg) else { return false };
+    if !cfg_meta.is_file()
         || !BACKUP_FILES.iter().all(|name| {
             fs::symlink_metadata(backup.join(name)).is_ok_and(|m| m.is_file() && m.len() > 0)
         })
@@ -1409,7 +1452,8 @@ fn recover_migration() -> bool {
     }
     // Never overwrite a concurrent edit. Only repair metadata for a
     // managed AP whose digest is one of the two journalled identities.
-    let edited = live != old && live != new;
+    let live_id = (cfg_meta.dev(), cfg_meta.ino());
+    let edited = live != old && (live != new || installed.is_some_and(|id| id != live_id));
     let wanted = if edited { live.as_slice() } else { old };
     let Ok(text) = std::str::from_utf8(wanted) else { return false };
     let Ok(doc) = UciDoc::parse_strict(text) else { return false };
@@ -1430,35 +1474,126 @@ fn recover_migration() -> bool {
         (&owner, &own, digest),
         (&manifest, &meta, record),
     ];
-    restore.iter().all(|&(path, current, target)| {
-        current == target || install_file_atomic(path, target, current)
-    }) && fs_sync()
-        && restore.iter().all(|&(path, _, target)| fs::read(path).ok().as_deref() == Some(target))
-        && finish_migration(&backup)
+    // An interrupted exchange may hold a displaced external edit. Never
+    // discard it or remove the journal unless it is one of our two versions.
+    let swap = backup.join(MIGRATION_SWAP);
+    match fs::symlink_metadata(&swap) {
+        Ok(m) if m.is_file() && fs::read(&swap).is_ok_and(|v| v == old || v == new)
+            && fs::remove_file(&swap).is_ok() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    let matches = || restore.iter().all(|&(path, _, target)| {
+        fs::read(path).ok().as_deref() == Some(target)
+    });
+    if !restore.iter().all(|&(path, current, target)| {
+        let id = (path == cfg.as_path()).then_some(live_id);
+        current == target || install_file_atomic(path, target, current, id).is_some()
+    }) || !fs_sync() || !matches() {
+        return false;
+    }
+    if let Some(other_aps) = reload {
+        let Some(settings) = lowlat_settings(sec) else { return false };
+        // Do not apply another writer's changes. In that case only attest
+        // the already running AP, retaining the journal on a mismatch.
+        if has_staged_uci()
+            || (!edited && run_cmd_status_code("wifi", &["reload"]) != 0)
+            || !Wifi7Context::new().check_running(1, wanted, other_aps, Some(settings))
+            || !matches()
+            || has_staged_uci()
+        {
+            return false;
+        }
+    }
+    finish_migration(&backup)
 }
 
 fn install_cfg_atomic(new_bytes: &[u8], expected_current: &[u8]) -> bool {
-    install_file_atomic(&resolve_path(CFG_PATH), new_bytes, expected_current)
+    install_file_atomic(&resolve_path(CFG_PATH), new_bytes, expected_current, None).is_some()
 }
 
-fn install_file_atomic(cfg: &Path, new_bytes: &[u8], expected_current: &[u8]) -> bool {
-    // Keep interrupted staging files outside the fixed backup file set.
-    let wireless = resolve_path(CFG_PATH);
-    let Some(dir) = wireless.parent() else { return false };
-    let Ok((tmp, mut f)) = create_temp_file(dir, ".zte-wifi7.", 0o600) else {
+// libuci locks the package inode but drops that lock *before* its rename.
+// Exchange keeps the actual displaced inode available for post-commit checks.
+fn exchange_files(a: &Path, b: &Path) -> bool {
+    use std::os::raw::c_char;
+    extern "C" {
+        fn renameat2(afd: i32, a: *const c_char, bfd: i32, b: *const c_char, flags: u32) -> i32;
+    }
+    const AT_FDCWD: i32 = -100;
+    const RENAME_EXCHANGE: u32 = 2;
+    let (Ok(a), Ok(b)) = (
+        CString::new(a.as_os_str().as_bytes()),
+        CString::new(b.as_os_str().as_bytes()),
+    ) else {
         return false;
     };
-    let ok = f.write_all(new_bytes).is_ok()
-        && f.sync_all().is_ok()
-        && {
-            drop(f);
-            fs::read(cfg).ok().as_deref() == Some(expected_current)
-        }
-        && fs::rename(&tmp, cfg).is_ok();
-    if !ok {
-        let _ = fs::remove_file(&tmp);
+    unsafe { renameat2(AT_FDCWD, a.as_ptr(), AT_FDCWD, b.as_ptr(), RENAME_EXCHANGE) == 0 }
+}
+
+fn matches_snapshot(path: &Path, id: FileId, expected: &[u8]) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == id)
+        && fs::read(path).ok().as_deref() == Some(expected)
+}
+
+fn matches_file(path: &Path, file: &fs::File, expected: &[u8]) -> bool {
+    file.metadata().is_ok_and(|m| matches_snapshot(path, (m.dev(), m.ino()), expected))
+}
+
+fn install_file_atomic(
+    cfg: &Path, new_bytes: &[u8], expected_current: &[u8], snapshot: Option<FileId>,
+) -> Option<FileId> {
+    let old = fs::File::open(cfg).ok()?;
+    if unsafe { flock(old.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0
+        || snapshot.is_some_and(|id| !old.metadata().is_ok_and(|m| (m.dev(), m.ino()) == id))
+    {
+        return None;
     }
-    ok
+    let wireless = resolve_path(CFG_PATH);
+    let (tmp, mut f) = create_temp_file(wireless.parent()?, ".zte-wifi7.", 0o600).ok()?;
+    if unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0
+        || f.write_all(new_bytes).is_err()
+        || f.sync_all().is_err()
+        || !matches_file(cfg, &old, expected_current)
+    {
+        let _ = fs::remove_file(tmp);
+        return None;
+    }
+    // The journalled wireless replacement must remain discoverable if killed
+    // between the exchange and verification. Never replace an unresolved swap.
+    let staged = if snapshot.is_some() {
+        let swap = resolve_path(BACKUP_DIR).join(MIGRATION_SWAP);
+        let linked = fs::hard_link(&tmp, &swap).is_ok();
+        let _ = fs::remove_file(tmp);
+        if !linked { return None; }
+        swap
+    } else {
+        tmp
+    };
+    if !publish_checked(cfg, &old, expected_current, &staged, &f, new_bytes) {
+        return None;
+    }
+    f.metadata().ok().map(|m| (m.dev(), m.ino()))
+}
+
+fn publish_checked(
+    cfg: &Path, old: &fs::File, expected: &[u8], staged: &Path, new: &fs::File, replacement: &[u8],
+) -> bool {
+    if !exchange_files(staged, cfg) {
+        let _ = fs::remove_file(staged);
+        return false;
+    }
+    if matches_file(staged, old, expected) {
+        return fs::remove_file(staged).is_ok() && matches_file(cfg, new, replacement);
+    }
+    // A writer won the gap after our last check. Swap its file back only
+    // while ours is still installed. Keep any subsequent competing edit.
+    if matches_file(cfg, new, replacement)
+        && exchange_files(staged, cfg)
+        && matches_file(staged, new, replacement)
+    {
+        let _ = fs::remove_file(staged);
+    }
+    false
 }
 
 fn poll_sleep_tick() {
@@ -1722,6 +1857,59 @@ mod tests {
     }
 
     #[test]
+    fn migration_honours_uci_flock_and_preflight_inode() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnvGuard::new("wifi7-uci-lock-");
+        let mut ctx = managed_ap(&env, &[]);
+        let before = migration_files();
+        let cfg = resolve_path(CFG_PATH);
+        let writer = fs::File::open(&cfg).unwrap();
+        assert_eq!(unsafe { flock(writer.as_raw_fd(), LOCK_EX | LOCK_NB) }, 0);
+        assert!(ctx.migrate_lowlat().is_err());
+        assert_eq!(migration_files(), before);
+        drop(writer);
+
+        // A new inode is a concurrent commit even when bytes happen to match.
+        let tmp = env.root.join("uci-commit");
+        fs::write(&tmp, &before[0]).unwrap();
+        fs::rename(tmp, &cfg).unwrap();
+        let ino = fs::metadata(&cfg).unwrap().ino();
+        assert!(ctx.migrate_lowlat().is_err());
+        assert_eq!(fs::metadata(&cfg).unwrap().ino(), ino);
+        assert_eq!(migration_files(), before);
+    }
+
+    #[test]
+    fn migration_exchange_preserves_edits_after_last_check_in_both_directions() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnvGuard::new("wifi7-uci-rename-");
+        let cfg = env.root.join("wireless");
+        let stage = env.root.join("stage");
+        let tmp = env.root.join("uci");
+        for (before, after) in [("original", "migrated"), ("migrated", "original")] {
+            for in_place in [false, true] {
+                fs::write(&cfg, before).unwrap();
+                fs::write(&stage, after).unwrap();
+                let old = fs::File::open(&cfg).unwrap();
+                let new = fs::File::open(&stage).unwrap();
+                assert!(matches_file(&cfg, &old, before.as_bytes()));
+                // Reproduce exactly the interval after the final comparison.
+                if in_place {
+                    fs::write(&cfg, "independent").unwrap();
+                } else {
+                    fs::write(&tmp, "independent").unwrap();
+                    fs::rename(&tmp, &cfg).unwrap();
+                }
+                let ino = fs::metadata(&cfg).unwrap().ino();
+                assert!(!publish_checked(&cfg, &old, before.as_bytes(), &stage, &new, after.as_bytes()));
+                assert_eq!(fs::metadata(&cfg).unwrap().ino(), ino);
+                assert_eq!(fs::read_to_string(&cfg).unwrap(), "independent");
+                assert!(!stage.exists());
+            }
+        }
+    }
+
+    #[test]
     fn migrate_recovers_every_interrupted_replacement_before_preflight() {
         let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let env = TestEnvGuard::new("wifi7-undo-");
@@ -1749,18 +1937,28 @@ mod tests {
             }
             let cut = migration_files();
             let mut reader = Wifi7Context::new();
-            reader.state.pending = true;
             reader.prepare();
+            assert!(reader.state.pending);
             assert_eq!(migration_files(), cut);
             assert!(journal.exists());
 
             let mut restarted = Wifi7Context::new();
-            restarted.prepare();
+            restarted.prepare_for_write();
             assert!(restarted.state.supported, "mask={mask}: {}", restarted.state.reason);
             assert_eq!(migration_files(), before);
             assert!(!journal.exists());
             assert!(restarted.make_candidate(0));
         }
+
+        // A concurrent commit can have byte-identical content. A live rollback
+        // must not undo a replacement inode that this process did not publish.
+        assert!(save_migration(&backup, &files));
+        let prior = fs::metadata(&cfg).unwrap();
+        let tmp = env.root.join("uci-replaced");
+        fs::write(&tmp, &after[0]).unwrap();
+        fs::rename(&tmp, &cfg).unwrap();
+        assert!(recover_migration(None, Some((prior.dev(), prior.ino()))));
+        assert_eq!(migration_files(), after);
 
         // Unknown metadata must stop rollback before touching either other file.
         assert!(save_migration(&backup, &files));
@@ -1768,12 +1966,20 @@ mod tests {
         fs::write(&owner, &after[4]).unwrap();
         fs::write(&manifest, "concurrent").unwrap();
         let conflict = migration_files();
-        assert!(!recover_migration());
+        assert!(!recover_migration(None, None));
         assert_eq!(migration_files(), conflict);
         assert!(journal.exists());
         fs::write(&manifest, &after[5]).unwrap();
+        // Power loss between exchange and checking the displaced inode.
+        let swap = backup.join(MIGRATION_SWAP);
+        fs::write(&swap, "external edit").unwrap();
+        assert!(!recover_migration(None, None));
+        assert_eq!(fs::read_to_string(&swap).unwrap(), "external edit");
+        assert_eq!(migration_files(), after);
+        assert!(journal.exists());
+        fs::remove_file(swap).unwrap();
         fs::write(&journal, "truncated").unwrap();
-        assert!(!recover_migration());
+        assert!(!recover_migration(None, None));
         assert_eq!(migration_files(), after);
     }
 
@@ -1805,6 +2011,45 @@ printf '%s\n' "$2"
 "#, true);
         env.write("status0", "zte-mld0\n0\nENABLED\n1\n0\n", false);
         env.write("status1", "zte-mld0\n1\nENABLED\n1\n0\n", false);
+    }
+
+    #[test]
+    fn interrupted_live_reload_waits_for_writer_and_restores_runtime_before_unlink() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnvGuard::new("wifi7-reload-crash-");
+        let mut ctx = managed_ap(&env, &[("dtim_period", "3")]);
+        let before = migration_files();
+        ctx.migrate_lowlat().unwrap();
+        let after = migration_files();
+        let backup = resolve_path(BACKUP_DIR);
+        let journal = backup.join(MIGRATION_UNDO);
+        assert!(save_migration(&backup, &[
+            (&resolve_path(CFG_PATH), &before[0], &after[0]),
+            (&backup.join("owner"), &before[4], &after[4]),
+            (&backup.join("manifest"), &before[5], &after[5]),
+        ]));
+        mock_live_ap(&env);
+        for id in 0..2 {
+            env.write(&format!("status{id}"), &format!("zte-mld0\n{id}\nENABLED\n3\n0\n"), false);
+        }
+        env.write("wifi", r#"#!/bin/sh
+[ "$1" = reload ] || exit 1
+[ -f "$ZTE_SYSROOT/etc/config/.zte-wifi7-original/migrate-lowlat.undo" ] || exit 1
+for id in 0 1; do
+    printf 'zte-mld0\n%s\nENABLED\n3\n1\n' "$id" > "$ZTE_SYSROOT/status$id"
+done
+"#, true);
+        assert_eq!(crate::wifi7::run(&["status".into()]), 0);
+        assert_eq!(migration_files(), after);
+        assert!(journal.exists());
+        assert!(hostapd_lowlat_matches((3, false)));
+
+        let mut restarted = Wifi7Context::new();
+        restarted.prepare_for_write();
+        assert!(restarted.state.supported && restarted.state.active);
+        assert_eq!(migration_files(), before);
+        assert!(hostapd_lowlat_matches((3, true)));
+        assert!(!journal.exists());
     }
 
     #[test]
@@ -1843,9 +2088,16 @@ exit 1
         assert!(ctx.state.active);
         let before = migration_files();
         env.write("status1", "zte-mld0\n1\nENABLED\n2\n1\n", false);
-        assert!(ctx.migrate_lowlat().is_err());
+        let journal = resolve_path(BACKUP_DIR).join(MIGRATION_UNDO);
+        // Both APs are ENABLED, but the ineffective rollback left link 0 migrated.
+        assert!(ctx.migrate_lowlat().unwrap_err().contains("运行参数尚未恢复"));
         assert_eq!(migration_files(), before);
+        assert!(journal.exists());
         assert!(fs::read_to_string(env.root.join("checked")).unwrap().starts_with("0\n1\n"));
+        env.write("status0", "zte-mld0\n0\nENABLED\n2\n1\n", false);
+        ctx = Wifi7Context::new();
+        ctx.prepare_for_write();
+        assert!(!ctx.state.pending && !journal.exists());
         env.write("status1", "zte-mld0\n1\nENABLED\n1\n1\n", false);
         assert!(!hostapd_lowlat_matches((1, false)));
         env.write("status1", "zte-mld0\n1\nENABLED\n1\n0\n", false);
