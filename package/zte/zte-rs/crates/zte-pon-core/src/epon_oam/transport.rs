@@ -273,7 +273,9 @@ impl OamTransport for LinuxOamTransport {
     fn get_optical_ddm_raw(&mut self, ctx: &PonRuntimeState) -> Option<[u8; 10]> {
         let bus_ov = (ctx.cfg.i2c_bus >= 0).then_some(ctx.cfg.i2c_bus);
         if let (Some(a2), _) = read_bosa_ddm_raw(bus_ov) {
-            return Some(a2);
+            if a2.iter().any(|&b| b != 0) {
+                return Some(a2);
+            }
         }
         if let Ok(reader) = ShmReader::open(ZTE_PON_SHM_PATH, false) {
             if let Some(snap) = reader.read_snapshot() {

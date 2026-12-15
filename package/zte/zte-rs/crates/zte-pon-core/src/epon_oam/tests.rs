@@ -4,14 +4,15 @@
 
 use crate::epon_oam::ctc::{
     ctc_reset_state, ctc_session_state, decode_ddm_10b, encode_ddm_10b, encode_shm_ddm_10b,
-    CTC_ACTION_FAST_LEAVE_ADMIN_CTRL, CTC_ACTION_RESET_ONU, CTC_ADMIN_ACTIVATED,
-    CTC_ADMIN_DEACTIVATED, CTC_BRANCH_EXT_ACTION, CTC_BRANCH_EXT_ATTR, CTC_BRANCH_OBJ_CTX_20,
-    CTC_BRANCH_OBJ_CTX_21, CTC_LEAF_ACTIVE_PON_IF, CTC_LEAF_ETH_LINK_STATE,
-    CTC_LEAF_ETH_PORT_PAUSE, CTC_LEAF_FAST_LEAVE_ABILITY, CTC_LEAF_FAST_LEAVE_ADMIN_STATE,
-    CTC_LEAF_GROUP_NUM_MAX, CTC_LEAF_HOLDOVER_CFG, CTC_LEAF_MCAST_CONTROL, CTC_LEAF_MCAST_SWITCH,
-    CTC_LEAF_MCAST_TAG_OPER, CTC_LEAF_MCAST_VLAN, CTC_LEAF_ONU_CAP3, CTC_LEAF_OPTICAL_DIAG,
-    CTC_LEAF_PORT_LOOP_DETECT, CTC_LEAF_PWR_SAVE_CAP, CTC_LEAF_SERVICE_SLA, CTC_LEAF_VLAN,
-    CTC_MCAST_OP_ADD, CTC_MCAST_OP_CLEAR, CTC_MCAST_OP_DEL, CTC_MCAST_OP_LIST,
+    scale_optical_uw10, CTC_ACTION_FAST_LEAVE_ADMIN_CTRL, CTC_ACTION_RESET_ONU,
+    CTC_ADMIN_ACTIVATED, CTC_ADMIN_DEACTIVATED, CTC_BRANCH_EXT_ACTION, CTC_BRANCH_EXT_ATTR,
+    CTC_BRANCH_OBJ_CTX_20, CTC_BRANCH_OBJ_CTX_21, CTC_LEAF_ACTIVE_PON_IF, CTC_LEAF_ETH_LINK_STATE,
+    CTC_LEAF_ETH_PORT_DS_RATE, CTC_LEAF_ETH_PORT_PAUSE, CTC_LEAF_ETH_PORT_POLICING,
+    CTC_LEAF_FAST_LEAVE_ABILITY, CTC_LEAF_FAST_LEAVE_ADMIN_STATE, CTC_LEAF_GROUP_NUM_MAX,
+    CTC_LEAF_HOLDOVER_CFG, CTC_LEAF_MCAST_CONTROL, CTC_LEAF_MCAST_SWITCH, CTC_LEAF_MCAST_TAG_OPER,
+    CTC_LEAF_MCAST_VLAN, CTC_LEAF_ONU_CAP3, CTC_LEAF_ONU_PROTECT, CTC_LEAF_OPTICAL_DIAG,
+    CTC_LEAF_PORT_LOOP_DETECT, CTC_LEAF_PWR_SAVE_CAP, CTC_LEAF_PWR_SAVE_CFG, CTC_LEAF_SERVICE_SLA,
+    CTC_LEAF_VLAN, CTC_MCAST_OP_ADD, CTC_MCAST_OP_CLEAR, CTC_MCAST_OP_DEL, CTC_MCAST_OP_LIST,
     CTC_MCAST_SWITCH_CTC_CONTROLLABLE, CTC_MCAST_SWITCH_IGMP_SNOOPING, CTC_MCAST_TAG_KEEP,
     CTC_MCAST_TAG_STRIP, CTC_MCAST_TAG_TRANSLATE, CTC_OPCODE_CHURNING, CTC_OPCODE_EXT_SET_REQ,
     CTC_OPCODE_EXT_SET_RESP, CTC_OPCODE_EXT_VAR_REQ, CTC_OPCODE_EXT_VAR_RESP, CTC_OPCODE_ONU_AUTH,
@@ -695,5 +696,198 @@ fn test_ctc30_vlan_over_96b_readback_and_peer_rediscovery_clears_cache() {
     oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &get_p1));
     let tx_after = tr.pop_tx();
     assert_eq!((tx_after[33], tx_after[34]), (1, 0x00));
+    ctc_reset_state();
+}
+
+#[test]
+fn test_ctc30_hardening_mcast_dirty_tag_oper_autoneg_ddm_floor_and_64b_offer() {
+    let mut ctx = make_ctx(0x30);
+    let mut tr = TestOamTransport::new(None);
+
+    // 1. 0xC7/0x0044 Add / individual Delete / count=0 Delete / Clear mark datapath_dirty + due_ms
+    let e1: [u8; 10] = [0x00, 0x01, 0x01, 0x00, 0x5e, 0x00, 0x01, 0x01, 0x00, 50];
+    let mut mc_add = vec![
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_SET_REQ,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x44, 13, CTC_MCAST_OP_ADD, 0x01, 0x01,
+    ];
+    mc_add.extend_from_slice(&e1);
+    mc_add.push(0x00);
+
+    ctx.datapath_dirty = false;
+    ctx.datapath_due_ms = 0;
+    tr.now_ms = 60_000;
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &mc_add));
+    assert_eq!(tr.pop_tx()[25], CTC_VAR_IND_OK);
+    assert!(ctx.datapath_dirty);
+    assert_eq!(ctx.datapath_due_ms, 60_100);
+
+    ctx.datapath_dirty = false;
+    ctx.datapath_due_ms = 0;
+    tr.now_ms = 60_100;
+    let mut mc_del = mc_add.clone();
+    mc_del[8] = CTC_MCAST_OP_DEL;
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &mc_del));
+    assert_eq!(tr.pop_tx()[25], CTC_VAR_IND_OK);
+    assert!(ctx.datapath_dirty);
+    assert_eq!(ctx.datapath_due_ms, 60_200);
+
+    // Re-add then Delete with count=0 clears table and marks datapath_dirty
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &mc_add));
+    let _ = tr.pop_tx();
+    assert_eq!(ctc_session_state().mcast_ctrl_count, 1);
+
+    ctx.datapath_dirty = false;
+    ctx.datapath_due_ms = 0;
+    tr.now_ms = 60_200;
+    let mc_del_zero = [
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_SET_REQ,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x44, 3, CTC_MCAST_OP_DEL, 0x01, 0x00,
+        0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &mc_del_zero));
+    assert_eq!(tr.pop_tx()[25], CTC_VAR_IND_OK);
+    assert_eq!(ctc_session_state().mcast_ctrl_count, 0);
+    assert!(ctx.datapath_dirty);
+    assert_eq!(ctx.datapath_due_ms, 60_300);
+
+    // Clear (0x02) marks datapath_dirty
+    ctx.datapath_dirty = false;
+    ctx.datapath_due_ms = 0;
+    tr.now_ms = 60_300;
+    let mc_clear = [
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_SET_REQ,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x44, 1, CTC_MCAST_OP_CLEAR,
+        0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &mc_clear));
+    assert_eq!(tr.pop_tx()[25], CTC_VAR_IND_OK);
+    assert!(ctx.datapath_dirty);
+    assert_eq!(ctx.datapath_due_ms, 60_400);
+
+    // 2. 0xC7/0x0042 MulticastTagOper: strict w==1 for mode 0/1; mode 2 supports 1+4N and 2+4N
+    let tag_check = [
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_SET_REQ,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x42, 2, CTC_MCAST_TAG_KEEP, 0x00,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x42, 2, CTC_MCAST_TAG_STRIP, 0x00,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x42, 2, CTC_MCAST_TAG_TRANSLATE, 0x00,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x42, 6, CTC_MCAST_TAG_TRANSLATE, 0x02, 0x00, 77, 0x00, 99,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x42, 6, CTC_MCAST_TAG_TRANSLATE, 0x01, 0x00, 77, 0x00, 99,
+        0x00,
+    ];
+    ctx.mcast_vids.clear();
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &tag_check));
+    let tx_tag = tr.pop_tx();
+    assert_eq!(tx_tag[25], CTC_VAR_IND_BAD_PARAM);
+    assert_eq!(tx_tag[29], CTC_VAR_IND_BAD_PARAM);
+    assert_eq!(tx_tag[33], CTC_VAR_IND_BAD_PARAM);
+    assert_eq!(tx_tag[37], CTC_VAR_IND_BAD_PARAM);
+    assert_eq!(tx_tag[41], CTC_VAR_IND_OK);
+    assert_eq!(ctx.mcast_vids, vec![77]);
+
+    let get_tag = [
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_VAR_REQ,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x42,
+        0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &get_tag));
+    let tx_tag_get = tr.pop_tx();
+    let dec_tag = decode_epon_oam(&tx_tag_get).expect("decode 2+4N tag oper GET");
+    assert_eq!(dec_tag.variables[0].leaf, CTC_LEAF_MCAST_TAG_OPER);
+    assert!(dec_tag.variables[0].detail.contains("77->99"));
+
+    // 3. 0x09/0x000b guards sel.valid & w==0x80; invalid 0x37/0x36 rejects per-port leaves
+    let act_guard = [
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_SET_REQ,
+        CTC_BRANCH_OBJ_CTX_21, 0x00, 0x01, 4, 0x01, 0x00, 0x00, 0x01,
+        IEEE_BRANCH_ACTION, 0x00, 0x0b, 0x80,
+        IEEE_BRANCH_ACTION, 0x00, 0x0b, 0x86,
+        IEEE_BRANCH_ACTION, 0x00, 0x0b, 4, 0x00, 0x00, 0x00, 0x01,
+        CTC_BRANCH_OBJ_CTX_21, 0x00, 0x01, 4, 0x05, 0x00, 0x00, 0x01,
+        IEEE_BRANCH_ACTION, 0x00, 0x0b, 0x80,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x42, 1, CTC_MCAST_TAG_KEEP,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x44, 1, CTC_MCAST_OP_CLEAR,
+        0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &act_guard));
+    let tx_act = tr.pop_tx();
+    let mut off = 22usize;
+    assert_eq!((tx_act[off], tx_act[off + 3]), (CTC_BRANCH_OBJ_CTX_21, 4));
+    off += 8;
+    assert_eq!((tx_act[off], tx_act[off + 2], tx_act[off + 3]), (IEEE_BRANCH_ACTION, 0x0b, CTC_VAR_IND_OK));
+    off += 4;
+    // w=0x86 skipped; w=4 rejected with 0x86
+    assert_eq!((tx_act[off], tx_act[off + 2], tx_act[off + 3]), (IEEE_BRANCH_ACTION, 0x0b, CTC_VAR_IND_BAD_PARAM));
+    off += 4;
+    assert_eq!((tx_act[off], tx_act[off + 4]), (CTC_BRANCH_OBJ_CTX_21, 0x05));
+    off += 8;
+    assert_eq!((tx_act[off], tx_act[off + 2], tx_act[off + 3]), (IEEE_BRANCH_ACTION, 0x0b, CTC_VAR_IND_BAD_PARAM));
+    off += 4;
+    assert_eq!((tx_act[off], tx_act[off + 2], tx_act[off + 3]), (CTC_BRANCH_EXT_ATTR, 0x42, CTC_VAR_IND_BAD_PARAM));
+    off += 4;
+    assert_eq!((tx_act[off], tx_act[off + 2], tx_act[off + 3]), (CTC_BRANCH_EXT_ATTR, 0x44, CTC_VAR_IND_BAD_PARAM));
+
+    // Invalid port context GET on per-port leaves returns 0x86, while valid port returns new leaves
+    let get_bad_port = [
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_VAR_REQ,
+        CTC_BRANCH_OBJ_CTX_20, 0x00, 0x01, 1, 0x40,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x13,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x16,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x21,
+        0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &get_bad_port));
+    let tx_bad = tr.pop_tx();
+    assert_eq!(tx_bad[22 + 5 + 3], CTC_VAR_IND_BAD_PARAM);
+    assert_eq!(tx_bad[22 + 5 + 7], CTC_VAR_IND_BAD_PARAM);
+    assert_eq!(tx_bad[22 + 5 + 11], CTC_VAR_IND_BAD_PARAM);
+
+    let get_ext = [
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_VAR_REQ,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x0e,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x0f,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x13,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x16,
+        0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &get_ext));
+    let d_ext = decode_epon_oam(&tr.pop_tx()).expect("decode ext GET");
+    assert_eq!(d_ext.variables.len(), 4);
+    assert_eq!((d_ext.variables[0].leaf, d_ext.variables[0].width), (CTC_LEAF_PWR_SAVE_CFG, Some(7)));
+    assert_eq!((d_ext.variables[1].leaf, d_ext.variables[1].width), (CTC_LEAF_ONU_PROTECT, Some(4)));
+    assert_eq!((d_ext.variables[2].leaf, d_ext.variables[2].width), (CTC_LEAF_ETH_PORT_POLICING, Some(1)));
+    assert_eq!((d_ext.variables[3].leaf, d_ext.variables[3].width), (CTC_LEAF_ETH_PORT_DS_RATE, Some(1)));
+
+    // 4. DDM -40.0 dBm floor (raw <= 1) & all-zero transport guard
+    assert_eq!(scale_optical_uw10(0, 6.0), 0);
+    assert_eq!(scale_optical_uw10(1, 6.0), 1);
+    assert_eq!(scale_optical_uw10(100, 0.0), 100);
+    assert_eq!(scale_optical_uw10(100, 3.0103), 200);
+    assert_eq!(scale_optical_uw10(50_000, 10.0), u16::MAX);
+    let floor_raw = [0x28, 0x80, 0x80, 0xe8, 0x18, 0x6a, 0x00, 0x01, 0x00, 0x01];
+    let floor_dec = decode_ddm_10b(&floor_raw);
+    assert_eq!(floor_dec.tx_power_dbm, -40.0);
+    assert_eq!(floor_dec.rx_power_dbm, -40.0);
+
+    let mut tr_zero = TestOamTransport::new(Some([0u8; 10]));
+    let get_ddm = [0x11, 0x11, 0x11, CTC_OPCODE_EXT_VAR_REQ, CTC_BRANCH_EXT_ATTR, 0x00, 0x05, 0x00];
+    oam_process_frame_with(&mut ctx, &mut tr_zero, &make_olt_frame(0x0050, 0xfe, &get_ddm));
+    let tx_zero = tr_zero.pop_tx();
+    assert_eq!(&tx_zero[26..36], &DEFAULT_OPTICAL_DDM_RAW);
+
+    // 5. 64B-truncated Info OAMPDU with 19B CTC 0xFE Offer TLV (off=50, 50+19=69 > 64) still decodes
+    let mut offer_body = Vec::new();
+    offer_body.extend_from_slice(&[
+        0x01, 16, 0x01, 0x00, 0x05, 0x00, 0x14, 0x05, 0xee, 0x11, 0x11, 0x11, b'O', b'P', b'L', 0,
+        0x02, 16, 0x01, 0x00, 0x02, 0x00, 0x15, 0x05, 0xee, 0x11, 0x11, 0x11, 0, 1, 2, 3,
+        0xfe, 19, 0x11, 0x11, 0x11, 0x01, 0x00,
+        0x11, 0x11, 0x11, 0x30,
+        0x11, 0x11, 0x11, 0x21,
+        0x11, 0x11, 0x11, 0x20,
+        0x00,
+    ]);
+    let offer_frame = make_olt_frame(0x0050, 0x00, &offer_body);
+    assert!(offer_frame.len() >= 69);
+    let d_trunc = decode_epon_oam(&offer_frame[..64]).expect("decode 64B truncated CTC Offer Info");
+    assert!(d_trunc.summary.contains("CTC(offer=[0x30])"));
     ctc_reset_state();
 }

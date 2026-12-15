@@ -28,6 +28,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -141,33 +142,79 @@ static void oam_ctc_ensure_init(void)
 		oam_ctc_reset();
 }
 
-static uint16_t oam_parse_obj_context(uint8_t branch, uint16_t leaf,
-				      const uint8_t *data, size_t w)
+static inline bool oam_port_ctx_valid(uint16_t port_ctx)
 {
+	return port_ctx != OAM_CTC_PORT_INVALID;
+}
+
+static uint16_t oam_parse_obj_context(uint16_t leaf, const uint8_t *data, size_t w)
+{
+	uint16_t pnum = 0U;
+
 	if (leaf != 0x0001U)
 		return 0U;
-	if (branch == 0x36U && w == 1U) {
-		if (data[0] == 0x00U)
-			return 0U;
-		if (data[0] == 0xffU)
+	if (w == 1U) {
+		pnum = data[0];
+		if (pnum == 0xffU)
 			return OAM_CTC_PORT_ALL;
-		if (data[0] < OAM_CTC_MAX_PORTS)
-			return data[0];
+	} else if (w == 2U) {
+		pnum = oam_be16(data);
+		if (pnum == 0xffffU || pnum == 0x00ffU)
+			return OAM_CTC_PORT_ALL;
+	} else if (w == 4U) {
+		/* CTC 2.1/3.0 0x37/0x0001: [PortType:1][Frame/Slot:1][PortNo:2] */
+		if (data[0] != 0x00U && data[0] != 0x01U && data[0] != 0xffU)
+			return OAM_CTC_PORT_INVALID;
+		pnum = oam_be16(&data[2]);
+		if (pnum == 0xffffU || pnum == 0x00ffU)
+			return OAM_CTC_PORT_ALL;
+	} else {
 		return OAM_CTC_PORT_INVALID;
 	}
-	if (branch == 0x37U && w == 4U) {
-		uint32_t raw = oam_be32(data);
-		uint16_t lo16 = (uint16_t)(raw & 0xffffU);
 
-		if (lo16 == 0xffffU || (data[2] == 0x00U && data[3] == 0xffU))
-			return OAM_CTC_PORT_ALL;
-		if (lo16 == 0U)
-			return 0U;
-		if (lo16 < OAM_CTC_MAX_PORTS)
-			return lo16;
-		return OAM_CTC_PORT_INVALID;
+	if (pnum == 0U)
+		return 0U;
+	if (pnum < OAM_CTC_MAX_PORTS)
+		return pnum;
+	return OAM_CTC_PORT_INVALID;
+}
+
+static uint16_t oam_scale_optical_uw10(uint16_t raw, double offset_db)
+{
+	double scaled;
+
+	if (raw <= 1U || !isfinite(offset_db) || offset_db == 0.0)
+		return raw;
+	scaled = (double)raw * pow(10.0, offset_db / 10.0);
+	if (scaled <= 0.0)
+		return 0U;
+	if (scaled >= 65535.0)
+		return 65535U;
+	return (uint16_t)llround(scaled);
+}
+
+static void oam_fill_optical_ddm(const struct zte_pond_ctx *ctx, uint8_t out[10])
+{
+	uint8_t a2[10] = { 0 };
+
+	if (zte_read_bosa_ddm_raw(ctx->cfg.i2c_bus, a2, NULL) &&
+	    (unsigned int)(a2[0] | a2[1] | a2[2] | a2[3] | a2[4] |
+			   a2[5] | a2[6] | a2[7] | a2[8] | a2[9]) != 0U) {
+		uint16_t tx_raw = oam_scale_optical_uw10(oam_be16(&a2[6]), 0.0);
+		uint16_t rx_raw = oam_scale_optical_uw10(oam_be16(&a2[8]), 0.0);
+
+		memcpy(out, a2, 6U);
+		oam_put_be16(&out[6], tx_raw);
+		oam_put_be16(&out[8], rx_raw);
+		return;
 	}
-	return 0U;
+
+	/* Safe nominal fallback when optical I2C DDM is unavailable */
+	oam_put_be16(&out[0], 45U * 256U); /* 45.0 C */
+	oam_put_be16(&out[2], 33000U);     /* 3.30 V */
+	oam_put_be16(&out[4], 6000U);      /* 12.0 mA */
+	oam_put_be16(&out[6], 15000U);     /* ~+1.76 dBm */
+	oam_put_be16(&out[8], 100U);       /* -20.0 dBm */
 }
 
 static const struct oam_ctc_port_state *oam_ctc_port_get(uint16_t port_ctx)
@@ -874,7 +921,7 @@ static void handle_ctc_get(struct zte_pond_ctx *ctx,
 				if (w < 0x80U && pos + 1U + w <= len &&
 				    roff + 4U + w < sizeof(resp)) {
 					port_ctx = oam_parse_obj_context(
-						branch, leaf, &p[pos + 1], w);
+						leaf, &p[pos + 1], w);
 					resp[roff++] = branch;
 					oam_put_be16(&resp[roff], leaf);
 					roff += 2U;
@@ -948,13 +995,9 @@ static void handle_ctc_get(struct zte_pond_ctx *ctx,
 			resp[roff + 25] = 0U; /* BatteryBackup */
 			roff += 26U;
 		} else if (branch == 0xc7U && leaf == 0x0005U) {
-			/* OpticalTransceiverDiagnosis (10 bytes: Temp/Vcc/Bias/Tx/Rx) */
+			/* OpticalTransceiverDiagnosis (10B SFF-8472 live DDM) */
 			resp[roff++] = 10U;
-			oam_put_be16(&resp[roff + 0], 45U * 256U); /* 45 C */
-			oam_put_be16(&resp[roff + 2], 33000U);     /* 3.3 V */
-			oam_put_be16(&resp[roff + 4], 6000U);      /* 12 mA */
-			oam_put_be16(&resp[roff + 6], 15000U);     /* ~1.8 dBm */
-			oam_put_be16(&resp[roff + 8], 100U);       /* ~-20 dBm */
+			oam_fill_optical_ddm(ctx, &resp[roff]);
 			roff += 10U;
 		} else if (branch == 0xc7U && leaf == 0x0006U) {
 			/* ServiceSLA */
@@ -1003,95 +1046,153 @@ static void handle_ctc_get(struct zte_pond_ctx *ctx,
 			resp[roff + 0] = 0x00U;
 			resp[roff + 1] = 0x01U;
 			roff += 2U;
+		} else if (branch == 0xc7U && leaf == 0x000eU) {
+			/* PowerSavingConfig (7 bytes) */
+			resp[roff++] = 7U;
+			memset(&resp[roff], 0, 7U);
+			roff += 7U;
+		} else if (branch == 0xc7U && leaf == 0x000fU) {
+			/* OnuProtectionParameters (4 bytes) */
+			resp[roff++] = 4U;
+			memset(&resp[roff], 0, 4U);
+			roff += 4U;
 		} else if (branch == 0xc7U && leaf == 0x0011U) {
 			/* EthLinkState (per-port) */
-			const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
+			if (!oam_port_ctx_valid(port_ctx)) {
+				resp[roff++] = OAM_CTC_VAR_BAD_PARAM;
+			} else {
+				const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
 
-			resp[roff++] = 1U;
-			resp[roff++] = (ps->phy_admin_state == OAM_CTC_ADMIN_ACTIVATED) ?
-				       0x01U : 0x00U;
+				resp[roff++] = 1U;
+				resp[roff++] = (ps->phy_admin_state == OAM_CTC_ADMIN_ACTIVATED) ?
+					       0x01U : 0x00U;
+			}
 		} else if (branch == 0xc7U && leaf == 0x0012U) {
 			/* EthPortPause (per-port) */
-			const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
+			if (!oam_port_ctx_valid(port_ctx)) {
+				resp[roff++] = OAM_CTC_VAR_BAD_PARAM;
+			} else {
+				const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
 
-			resp[roff++] = 1U;
-			resp[roff++] = ps->eth_port_pause;
-		} else if (branch == 0xc7U && leaf == 0x0017U) {
-			/* PortLoopDetect (per-port) */
-			const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
-
-			resp[roff++] = 4U;
-			oam_put_be32(&resp[roff], ps->port_loop_detect);
-			roff += 4U;
-		} else if (branch == 0xc7U && leaf == 0x0021U) {
-			/* Port VLAN (per-port, full valid width <= 127B) */
-			const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
-
-			if (ps->vlan_len > 0U && ps->vlan_len <= OAM_CTC_MAX_VAR_WIDTH) {
-				resp[roff++] = ps->vlan_len;
-				memcpy(&resp[roff], ps->vlan_raw, ps->vlan_len);
-				roff += ps->vlan_len;
-			} else if (port_ctx == 0U && ctx->unicast_vid_cnt == 1U) {
-				resp[roff++] = 5U;
-				resp[roff + 0] = 0x01U; /* Tag */
-				oam_put_be16(&resp[roff + 1], 0x8100U);
-				oam_put_be16(&resp[roff + 3],
-					     ctx->unicast_vids[0] & 0x0fffU);
-				roff += 5U;
+				resp[roff++] = 1U;
+				resp[roff++] = ps->eth_port_pause;
+			}
+		} else if (branch == 0xc7U && leaf == 0x0013U) {
+			/* EthPortPolicing (1B: 0x00=disabled) */
+			if (!oam_port_ctx_valid(port_ctx)) {
+				resp[roff++] = OAM_CTC_VAR_BAD_PARAM;
 			} else {
 				resp[roff++] = 1U;
-				resp[roff++] = 0x00U; /* Transparent */
+				resp[roff++] = 0x00U;
+			}
+		} else if (branch == 0xc7U && leaf == 0x0016U) {
+			/* EthPortDSRateLimiting (1B: 0x00=disabled) */
+			if (!oam_port_ctx_valid(port_ctx)) {
+				resp[roff++] = OAM_CTC_VAR_BAD_PARAM;
+			} else {
+				resp[roff++] = 1U;
+				resp[roff++] = 0x00U;
+			}
+		} else if (branch == 0xc7U && leaf == 0x0017U) {
+			/* PortLoopDetect (per-port) */
+			if (!oam_port_ctx_valid(port_ctx)) {
+				resp[roff++] = OAM_CTC_VAR_BAD_PARAM;
+			} else {
+				const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
+
+				resp[roff++] = 4U;
+				oam_put_be32(&resp[roff], ps->port_loop_detect);
+				roff += 4U;
+			}
+		} else if (branch == 0xc7U && leaf == 0x0021U) {
+			/* Port VLAN (per-port, full valid width <= 127B) */
+			if (!oam_port_ctx_valid(port_ctx)) {
+				resp[roff++] = OAM_CTC_VAR_BAD_PARAM;
+			} else {
+				const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
+
+				if (ps->vlan_len > 0U && ps->vlan_len <= OAM_CTC_MAX_VAR_WIDTH) {
+					resp[roff++] = ps->vlan_len;
+					memcpy(&resp[roff], ps->vlan_raw, ps->vlan_len);
+					roff += ps->vlan_len;
+				} else if (port_ctx == 0U && ctx->unicast_vid_cnt == 1U) {
+					resp[roff++] = 5U;
+					resp[roff + 0] = 0x01U; /* Tag */
+					oam_put_be16(&resp[roff + 1], 0x8100U);
+					oam_put_be16(&resp[roff + 3],
+						     ctx->unicast_vids[0] & 0x0fffU);
+					roff += 5U;
+				} else {
+					resp[roff++] = 1U;
+					resp[roff++] = 0x00U; /* Transparent */
+				}
 			}
 		} else if (branch == 0xc7U && leaf == 0x0041U) {
 			/* MulticastVlan List */
-			size_t cnt = ctx->mcast_vid_cnt > 16U ? 16U : ctx->mcast_vid_cnt;
-			size_t i;
+			if (!oam_port_ctx_valid(port_ctx)) {
+				resp[roff++] = OAM_CTC_VAR_BAD_PARAM;
+			} else {
+				size_t cnt = ctx->mcast_vid_cnt > 16U ? 16U : ctx->mcast_vid_cnt;
+				size_t i;
 
-			resp[roff++] = (uint8_t)(1U + cnt * 2U);
-			resp[roff++] = 0x03U; /* List */
-			for (i = 0; i < cnt; i++) {
-				oam_put_be16(&resp[roff],
-					     ctx->mcast_vids[i] & 0x0fffU);
-				roff += 2U;
+				resp[roff++] = (uint8_t)(1U + cnt * 2U);
+				resp[roff++] = 0x03U; /* List */
+				for (i = 0; i < cnt; i++) {
+					oam_put_be16(&resp[roff],
+						     ctx->mcast_vids[i] & 0x0fffU);
+					roff += 2U;
+				}
 			}
 		} else if (branch == 0xc7U && leaf == 0x0042U) {
 			/* MulticastTagOper (per-port) */
-			const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
-			uint8_t n = (ps->mcast_tag_oper_len > 0U &&
-				     ps->mcast_tag_oper_len <= OAM_CTC_MAX_VAR_WIDTH) ?
-				    ps->mcast_tag_oper_len : 1U;
+			if (!oam_port_ctx_valid(port_ctx)) {
+				resp[roff++] = OAM_CTC_VAR_BAD_PARAM;
+			} else {
+				const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
+				uint8_t n = (ps->mcast_tag_oper_len > 0U &&
+					     ps->mcast_tag_oper_len <= OAM_CTC_MAX_VAR_WIDTH) ?
+					    ps->mcast_tag_oper_len : 1U;
 
-			resp[roff++] = n;
-			if (ps->mcast_tag_oper_len > 0U &&
-			    ps->mcast_tag_oper_len <= OAM_CTC_MAX_VAR_WIDTH)
-				memcpy(&resp[roff], ps->mcast_tag_oper, n);
-			else
-				resp[roff] = 0x00U;
-			roff += n;
+				resp[roff++] = n;
+				if (ps->mcast_tag_oper_len > 0U &&
+				    ps->mcast_tag_oper_len <= OAM_CTC_MAX_VAR_WIDTH)
+					memcpy(&resp[roff], ps->mcast_tag_oper, n);
+				else
+					resp[roff] = 0x00U;
+				roff += n;
+			}
 		} else if (branch == 0xc7U && leaf == 0x0043U) {
 			resp[roff++] = 1U;
 			resp[roff++] = g_oam_ctc.mcast_switch;
 		} else if (branch == 0xc7U && leaf == 0x0044U) {
 			/* MulticastControl List */
-			uint8_t elen = g_oam_ctc.mcast_ctrl_len;
+			if (!oam_port_ctx_valid(port_ctx)) {
+				resp[roff++] = OAM_CTC_VAR_BAD_PARAM;
+			} else {
+				uint8_t elen = g_oam_ctc.mcast_ctrl_len;
 
-			if (elen > OAM_CTC_MCAST_CTRL_MAX_BYTES)
-				elen = OAM_CTC_MCAST_CTRL_MAX_BYTES;
-			resp[roff++] = (uint8_t)(3U + elen);
-			resp[roff + 0] = 0x03U; /* List */
-			resp[roff + 1] = g_oam_ctc.mcast_ctrl_type;
-			resp[roff + 2] = g_oam_ctc.mcast_ctrl_count;
-			roff += 3U;
-			if (elen > 0U) {
-				memcpy(&resp[roff], g_oam_ctc.mcast_ctrl_entries, elen);
-				roff += elen;
+				if (elen > OAM_CTC_MCAST_CTRL_MAX_BYTES)
+					elen = OAM_CTC_MCAST_CTRL_MAX_BYTES;
+				resp[roff++] = (uint8_t)(3U + elen);
+				resp[roff + 0] = 0x03U; /* List */
+				resp[roff + 1] = g_oam_ctc.mcast_ctrl_type;
+				resp[roff + 2] = g_oam_ctc.mcast_ctrl_count;
+				roff += 3U;
+				if (elen > 0U) {
+					memcpy(&resp[roff], g_oam_ctc.mcast_ctrl_entries, elen);
+					roff += elen;
+				}
 			}
 		} else if (branch == 0xc7U && leaf == 0x0045U) {
 			/* GroupNumMax (per-port) */
-			const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
+			if (!oam_port_ctx_valid(port_ctx)) {
+				resp[roff++] = OAM_CTC_VAR_BAD_PARAM;
+			} else {
+				const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
 
-			resp[roff++] = 1U;
-			resp[roff++] = ps->group_num_max;
+				resp[roff++] = 1U;
+				resp[roff++] = ps->group_num_max;
+			}
 		} else if (branch == 0xc7U && leaf == 0x0046U) {
 			/* aFastLeaveAbility */
 			static const uint32_t modes_30[6] = {
@@ -1119,18 +1220,26 @@ static void handle_ctc_get(struct zte_pond_ctx *ctx,
 			roff += 4U;
 		} else if (branch == 0x07U && leaf == 0x0025U) {
 			/* IEEE aPhyAdminState (per-port) */
-			const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
+			if (!oam_port_ctx_valid(port_ctx)) {
+				resp[roff++] = OAM_CTC_VAR_BAD_PARAM;
+			} else {
+				const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
 
-			resp[roff++] = 4U;
-			oam_put_be32(&resp[roff], ps->phy_admin_state);
-			roff += 4U;
+				resp[roff++] = 4U;
+				oam_put_be32(&resp[roff], ps->phy_admin_state);
+				roff += 4U;
+			}
 		} else if (branch == 0x07U && leaf == 0x004fU) {
 			/* IEEE aAutoNegAdminState (per-port) */
-			const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
+			if (!oam_port_ctx_valid(port_ctx)) {
+				resp[roff++] = OAM_CTC_VAR_BAD_PARAM;
+			} else {
+				const struct oam_ctc_port_state *ps = oam_ctc_port_get(port_ctx);
 
-			resp[roff++] = 4U;
-			oam_put_be32(&resp[roff], ps->autoneg_admin_state);
-			roff += 4U;
+				resp[roff++] = 4U;
+				oam_put_be32(&resp[roff], ps->autoneg_admin_state);
+				roff += 4U;
+			}
 		} else if (branch == 0x07U && leaf == 0x0139U) {
 			/* IEEE aFECAbility: 2 = Supported */
 			resp[roff++] = 4U;
@@ -1207,7 +1316,7 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 			if (w < 0x80U && pos + 4U + w <= len &&
 			    roff + 4U + w < sizeof(resp)) {
 				port_ctx = oam_parse_obj_context(
-					branch, leaf, &p[pos + 4], w);
+					leaf, &p[pos + 4], w);
 				memcpy(&resp[roff], &p[pos], 4U + w);
 				roff += 4U + w;
 				pos += 4U + w;
@@ -1216,11 +1325,23 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 			break;
 		}
 		if (w >= 0x80U) {
-			if ((branch == 0xc9U && leaf == 0x0001U) ||
-			    (branch == 0x09U && leaf == 0x000bU)) {
+			/* Parameterless actions carry 0x80 indication with 0 payload bytes */
+			if (w == 0x80U &&
+			    ((branch == 0xc9U && leaf == 0x0001U) ||
+			     (branch == 0x09U && leaf == 0x000bU))) {
+				uint8_t act_status =
+					(branch == 0x09U && !oam_port_ctx_valid(port_ctx)) ?
+					OAM_CTC_VAR_BAD_PARAM : OAM_CTC_VAR_OK;
+
+				if (act_status == OAM_CTC_VAR_OK)
+					zte_pond_log_event(
+						ctx, "oam", "%s acknowledged",
+						(branch == 0xc9U) ?
+						"CTC ResetONU action" :
+						"IEEE acAutoNegRestartAutoConfig");
 				resp[roff + 0] = branch;
 				oam_put_be16(&resp[roff + 1], leaf);
-				resp[roff + 3] = OAM_CTC_VAR_OK;
+				resp[roff + 3] = act_status;
 				roff += 4U;
 			}
 			pos += 4U;
@@ -1262,7 +1383,9 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 			/* IEEE acPhyAdminControl (per-port) */
 			size_t ps_lo = 0, ps_hi = 0, i;
 
-			if (w == 4U) {
+			if (!oam_port_ctx_valid(port_ctx) || w != 4U) {
+				status = OAM_CTC_VAR_BAD_PARAM;
+			} else {
 				uint32_t v = oam_be32(val);
 
 				if (v != OAM_CTC_ADMIN_DEACTIVATED &&
@@ -1270,19 +1393,27 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 					status = OAM_CTC_VAR_BAD_PARAM;
 				} else if (!oam_ctc_port_range(port_ctx, ge_ports,
 							       &ps_lo, &ps_hi)) {
-					status = OAM_CTC_VAR_NO_RESOURCE;
+					status = OAM_CTC_VAR_BAD_PARAM;
 				} else {
 					for (i = ps_lo; i <= ps_hi; i++)
 						g_oam_ctc.ports[i].phy_admin_state = v;
 				}
-			} else {
-				status = OAM_CTC_VAR_BAD_PARAM;
 			}
+		} else if (branch == 0x09U && leaf == 0x000bU) {
+			/* IEEE acAutoNegRestartAutoConfig (parameterless per-port action) */
+			if (!oam_port_ctx_valid(port_ctx) || w != 0U)
+				status = OAM_CTC_VAR_BAD_PARAM;
+			else
+				zte_pond_log_event(
+					ctx, "oam",
+					"IEEE acAutoNegRestartAutoConfig acknowledged");
 		} else if (branch == 0x09U && leaf == 0x000cU) {
 			/* IEEE acAutoNegAdminControl (per-port) */
 			size_t ps_lo = 0, ps_hi = 0, i;
 
-			if (w == 4U) {
+			if (!oam_port_ctx_valid(port_ctx) || w != 4U) {
+				status = OAM_CTC_VAR_BAD_PARAM;
+			} else {
 				uint32_t v = oam_be32(val);
 
 				if (v != OAM_CTC_ADMIN_DEACTIVATED &&
@@ -1290,13 +1421,11 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 					status = OAM_CTC_VAR_BAD_PARAM;
 				} else if (!oam_ctc_port_range(port_ctx, ge_ports,
 							       &ps_lo, &ps_hi)) {
-					status = OAM_CTC_VAR_NO_RESOURCE;
+					status = OAM_CTC_VAR_BAD_PARAM;
 				} else {
 					for (i = ps_lo; i <= ps_hi; i++)
 						g_oam_ctc.ports[i].autoneg_admin_state = v;
 				}
-			} else {
-				status = OAM_CTC_VAR_BAD_PARAM;
 			}
 		} else if (branch == 0xc7U && leaf == 0x0006U) {
 			/* ServiceSLA */
@@ -1337,14 +1466,10 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 			/* EthPortPause (per-port) */
 			size_t ps_lo = 0, ps_hi = 0, i;
 
-			if (w == 1U && val[0] <= 0x03U) {
-				if (!oam_ctc_port_range(port_ctx, ge_ports,
-							&ps_lo, &ps_hi)) {
-					status = OAM_CTC_VAR_NO_RESOURCE;
-				} else {
-					for (i = ps_lo; i <= ps_hi; i++)
-						g_oam_ctc.ports[i].eth_port_pause = val[0];
-				}
+			if (oam_port_ctx_valid(port_ctx) && w == 1U && val[0] <= 0x03U &&
+			    oam_ctc_port_range(port_ctx, ge_ports, &ps_lo, &ps_hi)) {
+				for (i = ps_lo; i <= ps_hi; i++)
+					g_oam_ctc.ports[i].eth_port_pause = val[0];
 			} else {
 				status = OAM_CTC_VAR_BAD_PARAM;
 			}
@@ -1352,27 +1477,27 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 			/* PortLoopDetect (per-port) */
 			size_t ps_lo = 0, ps_hi = 0, i;
 
-			if (w == 4U) {
+			if (!oam_port_ctx_valid(port_ctx) || w != 4U) {
+				status = OAM_CTC_VAR_BAD_PARAM;
+			} else {
 				uint32_t v = oam_be32(val);
 
-				if (v != OAM_CTC_ADMIN_DEACTIVATED &&
-				    v != OAM_CTC_ADMIN_ACTIVATED) {
-					status = OAM_CTC_VAR_BAD_PARAM;
-				} else if (!oam_ctc_port_range(port_ctx, ge_ports,
-							       &ps_lo, &ps_hi)) {
-					status = OAM_CTC_VAR_NO_RESOURCE;
-				} else {
+				if ((v == OAM_CTC_ADMIN_DEACTIVATED ||
+				     v == OAM_CTC_ADMIN_ACTIVATED) &&
+				    oam_ctc_port_range(port_ctx, ge_ports,
+						       &ps_lo, &ps_hi)) {
 					for (i = ps_lo; i <= ps_hi; i++)
 						g_oam_ctc.ports[i].port_loop_detect = v;
+				} else {
+					status = OAM_CTC_VAR_BAD_PARAM;
 				}
-			} else {
-				status = OAM_CTC_VAR_BAD_PARAM;
 			}
 		} else if (branch == 0xc7U && leaf == 0x0021U) {
 			/* CTC Port VLAN configuration (per-port, full <= 127B cache) */
 			size_t ps_lo = 0, ps_hi = 0, i;
 
-			if (w >= 1U && w <= OAM_CTC_MAX_VAR_WIDTH) {
+			if (oam_port_ctx_valid(port_ctx) &&
+			    w >= 1U && w <= OAM_CTC_MAX_VAR_WIDTH) {
 				uint8_t vmode = val[0];
 				bool valid_len = false;
 
@@ -1387,11 +1512,10 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 				else if (vmode == 4U)
 					valid_len = (w >= 5U && ((w - 5U) % 4U) == 0U);
 
-				if (!valid_len) {
+				if (!valid_len ||
+				    !oam_ctc_port_range(port_ctx, ge_ports,
+							&ps_lo, &ps_hi)) {
 					status = OAM_CTC_VAR_BAD_PARAM;
-				} else if (!oam_ctc_port_range(port_ctx, ge_ports,
-							       &ps_lo, &ps_hi)) {
-					status = OAM_CTC_VAR_NO_RESOURCE;
 				} else {
 					for (i = ps_lo; i <= ps_hi; i++) {
 						memcpy(g_oam_ctc.ports[i].vlan_raw, val, w);
@@ -1443,7 +1567,7 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 			}
 		} else if (branch == 0xc7U && leaf == 0x0041U) {
 			/* MulticastVlan Add/Del/Clear */
-			if (w >= 1U) {
+			if (oam_port_ctx_valid(port_ctx) && w >= 1U) {
 				uint8_t op = val[0];
 				size_t rem_len = w - 1U;
 				size_t i;
@@ -1478,25 +1602,36 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 				status = OAM_CTC_VAR_BAD_PARAM;
 			}
 		} else if (branch == 0xc7U && leaf == 0x0042U) {
-			/* MulticastTagOper (per-port) */
+			/* MulticastTagOper (per-port): 0=Keep, 1=Strip (w==1), 2=Translate (1+4N or 2+4N) */
 			size_t ps_lo = 0, ps_hi = 0, i;
+			size_t pairs_off = 1U;
+			bool valid_42 = false;
 
-			if ((w == 1U && (val[0] == 0x00U || val[0] == 0x01U)) ||
-			    (w >= 5U && val[0] == 0x02U && ((w - 1U) % 4U) == 0U &&
-			     w <= OAM_CTC_MAX_VAR_WIDTH)) {
-				if (!oam_ctc_port_range(port_ctx, ge_ports,
-							&ps_lo, &ps_hi)) {
-					status = OAM_CTC_VAR_NO_RESOURCE;
-				} else {
-					for (i = ps_lo; i <= ps_hi; i++) {
-						memcpy(g_oam_ctc.ports[i].mcast_tag_oper, val, w);
-						g_oam_ctc.ports[i].mcast_tag_oper_len = w;
+			if (oam_port_ctx_valid(port_ctx) &&
+			    w >= 1U && w <= OAM_CTC_MAX_VAR_WIDTH) {
+				if ((val[0] == 0x00U || val[0] == 0x01U) && w == 1U) {
+					valid_42 = true;
+				} else if (val[0] == 0x02U) {
+					if (w >= 5U && ((w - 1U) % 4U) == 0U) {
+						valid_42 = true;
+						pairs_off = 1U;
+					} else if (w >= 6U &&
+						   w == 2U + 4U * (size_t)val[1]) {
+						valid_42 = true;
+						pairs_off = 2U;
 					}
-					if (val[0] == 0x02U) {
-						for (i = 1U; i + 4U <= w; i += 4U)
-							oam_add_mcast_vid(
-								ctx, oam_be16(&val[i]) & 0x0fffU);
-					}
+				}
+			}
+			if (valid_42 &&
+			    oam_ctc_port_range(port_ctx, ge_ports, &ps_lo, &ps_hi)) {
+				for (i = ps_lo; i <= ps_hi; i++) {
+					memcpy(g_oam_ctc.ports[i].mcast_tag_oper, val, w);
+					g_oam_ctc.ports[i].mcast_tag_oper_len = w;
+				}
+				if (val[0] == 0x02U) {
+					for (i = pairs_off; i + 4U <= w; i += 4U)
+						oam_add_mcast_vid(
+							ctx, oam_be16(&val[i]) & 0x0fffU);
 				}
 			} else {
 				status = OAM_CTC_VAR_BAD_PARAM;
@@ -1508,10 +1643,14 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 				status = OAM_CTC_VAR_BAD_PARAM;
 		} else if (branch == 0xc7U && leaf == 0x0044U) {
 			/* MulticastControl: incremental Add (merge+dedup+cap), individual Del, Clear */
-			if (w >= 1U && val[0] == 0x02U) {
+			if (!oam_port_ctx_valid(port_ctx) || w < 1U) {
+				status = OAM_CTC_VAR_BAD_PARAM;
+			} else if (val[0] == 0x02U) {
 				g_oam_ctc.mcast_ctrl_count = 0U;
 				g_oam_ctc.mcast_ctrl_entry_len = 0U;
 				g_oam_ctc.mcast_ctrl_len = 0U;
+				ctx->datapath_dirty = true;
+				ctx->datapath_due_ms = zte_mono_ms() + 100ULL;
 			} else if (w >= 3U && (val[0] == 0x00U || val[0] == 0x01U) &&
 				   val[1] <= 0x05U) {
 				uint8_t op = val[0];
@@ -1587,11 +1726,20 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 										oam_add_mcast_vid(ctx, vid);
 									}
 								}
+								ctx->datapath_dirty = true;
+								ctx->datapath_due_ms = zte_mono_ms() + 100ULL;
 							}
 						}
 					} else if (g_oam_ctc.mcast_ctrl_count == 0U) {
 						g_oam_ctc.mcast_ctrl_type = ctype;
 					}
+				} else if (status == OAM_CTC_VAR_OK && cnt == 0U) {
+					/* Delete with count=0 clears multicast control table */
+					g_oam_ctc.mcast_ctrl_count = 0U;
+					g_oam_ctc.mcast_ctrl_entry_len = 0U;
+					g_oam_ctc.mcast_ctrl_len = 0U;
+					ctx->datapath_dirty = true;
+					ctx->datapath_due_ms = zte_mono_ms() + 100ULL;
 				} else if (status == OAM_CTC_VAR_OK && cnt > 0U) {
 					/* Delete: match and remove requested records individually */
 					if (g_oam_ctc.mcast_ctrl_count > 0U &&
@@ -1624,6 +1772,8 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 						if (kcnt == 0U)
 							g_oam_ctc.mcast_ctrl_entry_len = 0U;
 					}
+					ctx->datapath_dirty = true;
+					ctx->datapath_due_ms = zte_mono_ms() + 100ULL;
 				}
 			} else {
 				status = OAM_CTC_VAR_BAD_PARAM;
@@ -1632,14 +1782,10 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 			/* GroupNumMax (per-port) */
 			size_t ps_lo = 0, ps_hi = 0, i;
 
-			if (w == 1U) {
-				if (!oam_ctc_port_range(port_ctx, ge_ports,
-							&ps_lo, &ps_hi)) {
-					status = OAM_CTC_VAR_NO_RESOURCE;
-				} else {
-					for (i = ps_lo; i <= ps_hi; i++)
-						g_oam_ctc.ports[i].group_num_max = val[0];
-				}
+			if (oam_port_ctx_valid(port_ctx) && w == 1U &&
+			    oam_ctc_port_range(port_ctx, ge_ports, &ps_lo, &ps_hi)) {
+				for (i = ps_lo; i <= ps_hi; i++)
+					g_oam_ctc.ports[i].group_num_max = val[0];
 			} else {
 				status = OAM_CTC_VAR_BAD_PARAM;
 			}
@@ -1657,6 +1803,12 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 			} else {
 				status = OAM_CTC_VAR_BAD_PARAM;
 			}
+		} else if (branch == 0xc9U && leaf == 0x0001U) {
+			zte_pond_log_event(ctx, "oam",
+					   "CTC ResetONU action acknowledged");
+		} else if (branch == 0xc9U && leaf == 0x0002U) {
+			zte_pond_log_event(ctx, "oam",
+					   "CTC SleepControl action acknowledged");
 		}
 
 		resp[roff + 0] = branch;

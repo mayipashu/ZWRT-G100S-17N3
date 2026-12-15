@@ -36,11 +36,14 @@ def verify_driver_fields(work):
         "-fsyntax-only", TOOLS / "src/ponctl.c", TOOLS / "src/pon_shm.c",
         TOOLS / "src/epon_oam.c", TOOLS / "src/main.c",
         TOOLS / "src/uci_cfg.c", TOOLS / "src/omci_flow.c")
+    run("cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wshadow", "-Wformat=2",
+        "-D_GNU_SOURCE", "-D_DARWIN_C_SOURCE", "-I", work, "-I", TOOLS / "src",
+        "-fsyntax-only", TOOLS / "src/epon_oam.c", TOOLS / "src/ponctl.c")
     binary = work / "epon_oam_test"
     run("cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-D_GNU_SOURCE",
         "-D_DARWIN_C_SOURCE", "-I", work, "-I", TOOLS / "src",
         ROOT / "tests/pon/epon_oam_test.c", TOOLS / "src/epon_oam.c",
-        "-o", binary)
+        "-lm", "-o", binary)
     run(binary)
     print("PASS: CTC 3.0 10G-EPON Sym OAM discovery, 7B confirm, LOID 0x05, 9B churning, Cap-1/2/3 & Port VLAN")
     binary = work / "fec"

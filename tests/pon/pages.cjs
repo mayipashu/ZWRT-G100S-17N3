@@ -39,7 +39,7 @@ class MapStub {
 const extend = x => x;
 const env = {
 	baseclass: {extend}, view: {extend}, E, form: {Map: MapStub},
-	poll: { add() {} }, dom: { content(el, node) { el.children = [node]; } },
+	poll: { add() {} }, dom: { content(el, node) { el.children = [].concat(node); } },
 	document: { hidden: true, createElement: E, head: E("head"), createElementNS: (_,tag) => E(tag), addEventListener() {},
 		getElementById: () => null, querySelector: () => null },
 	window: { confirm: () => false, setTimeout: f => f(), location: {hash: ''} },
@@ -283,13 +283,77 @@ async function test() {
 	assert.match(diag.outputEl.textContent,/#4 1.2s .*sample/);
 	const buttons = el => all(el).filter(e=>e.tag==='button' && /OMCI/.test(e.textContent));
 	assert.equal(buttons(page).length,1);
-	assert.equal(buttons(diag.render([{...data,driver:ep},events])).length,0);
+	const eponDiagPage = diag.render([{...data,driver:ep},events]);
+	assert.equal(buttons(eponDiagPage).length,0);
+	assert.equal(all(eponDiagPage).filter(e=>e.tag==='button' && /OAM 抓包分析/.test(e.textContent)).length,1);
 	diag.omciData = {frames:[{mic_ok:true,class_id:332},{mic_ok:false,class_id:84}]};
 	for (const [filter,n] of Object.entries({all:2,sec:1,flow:1,err:1})) {
 		diag.omciFilter = filter;
 		diag.renderOmciTable();
 		assert.equal(all(diag.omciWrapEl).filter(e=>e.tag==='tbody')[0].children.length,n);
 	}
+	// EPON OAM (protocol==='epon_oam') rendering, detail expand, protocol filter & search
+	diag.omciData = {
+		frames: [
+			{
+				mono_ns: 1000000000, dir: 'RX', len: 64, protocol: 'epon_oam',
+				flags: '0x0050', flags_num: 0x0050, oam_code: '0x00', oam_code_name: 'Information',
+				summary: 'Info Local Remote CTC-ExtTLV(ver=0x30)', hex: '0180c2000002'
+			},
+			{
+				mono_ns: 1500000000, dir: 'TX', len: 64, protocol: 'epon_oam',
+				flags: '0x0050', flags_num: 0x0050, oam_code: '0xfe', oam_code_name: 'OrgSpecific',
+				oui: '11:11:11', vendor: 'CTC', ext_opcode: '0x05', ext_opcode_num: 5,
+				ext_opcode_name: 'OnuAuth', summary: 'CTC OnuAuth Failure(0x04)', hex: '0180c2000002ff'
+			},
+			{
+				mono_ns: 2000000000, dir: 'RX', len: 64, protocol: 'epon_oam',
+				flags: '0x0050', flags_num: 0x0050, oam_code: '0xfe', oam_code_name: 'OrgSpecific',
+				oui: '11:11:11', vendor: 'CTC', ext_opcode: '0x03', ext_opcode_num: 3,
+				ext_opcode_name: 'ExtSetRequest', summary: 'CTC ExtSetRequest 0xc7/0x0021(PortVLAN)', hex: '0180c2000002aa'
+			},
+			{
+				mono_ns: 2500000000, dir: 'RX', len: 44, protocol: 'omci',
+				mic_ok: true, tci: 1, class_id: 332, me_name: 'EnhSec', entity_id: 1,
+				action: 9, action_name: 'Get', hex: '0001490a'
+			}
+		]
+	};
+	diag.omciQuery = '';
+	diag.omciProto = 'all';
+	for (const [filter, n] of Object.entries({ all: 4, oam: 3, omci: 1, sec: 2, flow: 1, err: 1 })) {
+		diag.omciFilter = filter;
+		diag.renderOmciTable();
+		assert.equal(all(diag.omciWrapEl).filter(e => e.tag === 'tbody')[0].children.length, n);
+	}
+	diag.omciFilter = 'sec';
+	diag.omciProto = 'epon_oam';
+	diag.renderOmciTable();
+	assert.equal(all(diag.omciWrapEl).filter(e => e.tag === 'tbody')[0].children.length, 1);
+	diag.omciFilter = 'all';
+	diag.omciProto = 'epon_oam';
+	diag.omciQuery = '11:11:11';
+	diag.selectedOmciIdx = 0;
+	diag.renderOmciTable();
+	const oamRows = all(diag.omciWrapEl).filter(e => e.tag === 'tbody')[0].children;
+	assert.equal(oamRows.length, 2);
+	const oamText = all(diag.omciWrapEl).map(n => n.textContent || '').join(' ');
+	assert.match(oamText, /\bOAM\b/);
+	assert.match(oamText, /0x0050/);
+	assert.match(oamText, /CTC OnuAuth/);
+	assert.match(oamText, /PortVLAN/);
+	assert.doesNotMatch(oamText, /ME \(undefined\)|undefined/);
+	const hexText = all(diag.omciHexEl).map(n => n.textContent || '').join(' ');
+	assert.match(hexText, /OAM · CTC OnuAuth/);
+	assert.doesNotMatch(hexText, /ME \(undefined\)|undefined/);
+	diag.omciQuery = 'ctc-exttlv';
+	diag.selectedOmciIdx = null;
+	diag.renderOmciTable();
+	assert.equal(all(diag.omciWrapEl).filter(e => e.tag === 'tbody')[0].children.length, 1);
+	diag.omciFilter = 'all';
+	diag.omciProto = 'all';
+	diag.omciQuery = '';
+	diag.selectedOmciIdx = null;
 	for (const action of ['apply','register','calibrate','stop']) {
 		assert(acl.write.file['/usr/sbin/zte-pon-mgr ' + action].includes('exec'));
 		command = cmd => {

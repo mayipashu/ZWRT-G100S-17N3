@@ -553,8 +553,14 @@ fn decode_var_payload(branch: u8, leaf: u16, data: &[u8], full_width: usize) -> 
             CTC_MCAST_TAG_KEEP => String::from("keep(0)"),
             CTC_MCAST_TAG_STRIP => String::from("strip(1)"),
             CTC_MCAST_TAG_TRANSLATE => {
+                let pairs_slice =
+                    if data.len() >= 6 && data.len() == 2 + 4 * usize::from(data[1]) {
+                        &data[2..]
+                    } else {
+                        &data[1..]
+                    };
                 let mut pairs = Vec::new();
-                for c in data[1..].chunks_exact(4) {
+                for c in pairs_slice.chunks_exact(4) {
                     let mv = rd_be16(&c[0..2]) & 0x0fff;
                     let uv = rd_be16(&c[2..4]) & 0x0fff;
                     pairs.push(format!("{mv}->{uv}"));

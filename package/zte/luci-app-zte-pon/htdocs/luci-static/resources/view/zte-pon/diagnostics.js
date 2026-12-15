@@ -99,22 +99,97 @@ function actionRow(title, desc, btnEl) {
 	]);
 }
 
-function matchOmciFilter(frame, filterKey, query) {
+function isEponOamFrame(frame) {
+	return !!(frame && frame.protocol === 'epon_oam');
+}
+
+function isEponOamError(frame) {
+	var flagsNum = Number(frame.flags_num);
+	if (isFinite(flagsNum) && (flagsNum & 0x0007) !== 0)
+		return true;
+	if (Array.isArray(frame.variables)) {
+		for (var i = 0; i < frame.variables.length; i++) {
+			var ind = frame.variables[i] && frame.variables[i].indication;
+			if (ind && String(ind).toLowerCase() !== '0x80')
+				return true;
+		}
+	}
+	return /Failure|BadParameters|NoResources|TooLong|NotSupported|err=/i.test(String(frame.summary || ''));
+}
+
+function formatOamFlags(f) {
+	if (f.flags)
+		return String(f.flags);
+	return isFinite(Number(f.flags_num))
+		? ('0x' + Number(f.flags_num).toString(16).padStart(4, '0'))
+		: '-';
+}
+
+function formatOamCode(f) {
+	if (f.ext_opcode_name)
+		return (f.vendor ? f.vendor + ' ' : '') + f.ext_opcode_name;
+	return f.oam_code_name || String(f.oam_code || '-');
+}
+
+function formatOamSummary(f) {
+	return f.summary || (f.oam_code_name || 'EPON OAM 0x8809');
+}
+
+function matchOmciFilter(frame, filterKey, query, protoFilter) {
+	var isOam = isEponOamFrame(frame);
 	var cid = Number(frame.class_id);
-	if (filterKey === 'err' && !(frame.mic_ok === false || Number(frame.result) > 0))
+	if (protoFilter === 'epon_oam' && !isOam)
 		return false;
-	if (filterKey === 'sec' && !(cid === 332 || cid === 131))
+	if (protoFilter === 'omci' && isOam)
 		return false;
-	if (filterKey === 'flow' && [84, 171, 262, 266, 268, 272, 277, 281, 309].indexOf(cid) === -1)
+	if (filterKey === 'oam' && !isOam)
 		return false;
+	if (filterKey === 'omci' && isOam)
+		return false;
+	if (filterKey === 'err') {
+		if (isOam) {
+			if (!isEponOamError(frame))
+				return false;
+		} else if (!(frame.mic_ok === false || Number(frame.result) > 0)) {
+			return false;
+		}
+	}
+	if (filterKey === 'sec') {
+		if (isOam) {
+			var extOp = Number(frame.ext_opcode_num);
+			var extName = String(frame.ext_opcode_name || '');
+			if (!(extOp === 5 || extOp === 9 || /auth|churn/i.test(extName)))
+				return false;
+		} else if (!(cid === 332 || cid === 131)) {
+			return false;
+		}
+	}
+	if (filterKey === 'flow') {
+		if (isOam) {
+			if (!/vlan|mcast|multicast|fastleave|sla/i.test(String(frame.summary || '')))
+				return false;
+		} else if ([84, 171, 262, 266, 268, 272, 277, 281, 309].indexOf(cid) === -1) {
+			return false;
+		}
+	}
 	if (query) {
-		var hay = (
-			String(frame.dir || '') + ' ' +
-			String(frame.action_name || frame.action || '') + ' ' +
-			String(frame.me_name || '') + ' ' +
-			String(frame.class_id != null ? frame.class_id : '') + ' ' +
-			String(frame.hex || '')
-		).toLowerCase();
+		var hay = [
+			frame.protocol,
+			frame.me_name,
+			frame.class_id != null ? frame.class_id : '',
+			frame.entity_id != null ? frame.entity_id : '',
+			frame.action_name || frame.action,
+			frame.tci != null ? frame.tci : '',
+			frame.oam_code_name,
+			frame.oam_code,
+			frame.ext_opcode_name,
+			frame.vendor,
+			frame.oui,
+			frame.flags,
+			frame.summary,
+			frame.hex,
+			frame.dir
+		].join(' ').toLowerCase();
 		if (hay.indexOf(query) === -1)
 			return false;
 	}
@@ -129,6 +204,7 @@ return view.extend({
 	consoleWrapEl: null,
 	omciData: null,
 	omciFilter: 'all',
+	omciProto: 'all',
 	omciQuery: '',
 	selectedOmciIdx: null,
 	eventsList: null,
@@ -239,7 +315,7 @@ return view.extend({
 		var d = this.omciData || {};
 		var frames = Array.isArray(d.frames) ? d.frames : [];
 		var q = String(this.omciQuery || '').trim().toLowerCase();
-		var filtered = frames.filter(function(f) { return matchOmciFilter(f, self.omciFilter, q); });
+		var filtered = frames.filter(function(f) { return matchOmciFilter(f, self.omciFilter, q, self.omciProto); });
 
 		if (this.omciHexEl)
 			this.omciHexEl.style.display = 'none';
@@ -250,13 +326,34 @@ return view.extend({
 			return;
 		}
 
+		var hasOam = false;
+		var hasOmci = false;
+		for (var fi = 0; fi < filtered.length; fi++) {
+			if (isEponOamFrame(filtered[fi]))
+				hasOam = true;
+			else
+				hasOmci = true;
+		}
+		var colProto = hasOam ? (hasOmci ? '协议 / 校验' : '协议') : '校验';
+		var colTci = hasOam ? (hasOmci ? 'TCI / 标志' : '标志') : 'TCI';
+		var colAct = hasOam ? (hasOmci ? '动作 / 指令' : '指令') : '动作';
+		var colEntity = hasOam ? (hasOmci ? '管理实体 / 摘要' : '摘要') : '管理实体';
+		var colHex = hasOam ? '原始报文（点击行展开）' : '报文摘要（点击行展开详情）';
+
 		var rows = filtered.map(function(f, idx) {
+			var isOam = isEponOamFrame(f);
 			var ts = isFinite(Number(f.mono_ns)) ? (Number(f.mono_ns) / 1e9).toFixed(3) + 's' : '-';
 			var dir = String(f.dir || '-').toUpperCase();
 			var tci = isFinite(Number(f.tci)) ? ('0x' + Number(f.tci).toString(16).padStart(4, '0')) : '-';
 			var eid = isFinite(Number(f.entity_id)) ? ('0x' + Number(f.entity_id).toString(16).padStart(4, '0')) : '-';
 			var act = (f.action_name || String(f.action || '-')) + (f.ak ? ' Resp' : '');
 			var me = (f.me_name || 'ME') + ' (' + f.class_id + ')';
+			var micOrProto = isOam
+				? api.badge('info', 'OAM', false)
+				: api.badge(f.mic_ok === false ? 'err' : 'muted', f.mic_ok === false ? '校验失败' : (dir === 'RX' && f.mic_ok === true ? '正常' : '-'), false);
+			var tciOrFlags = isOam ? formatOamFlags(f) : tci;
+			var actionOrCode = isOam ? formatOamCode(f) : act;
+			var entityOrSummary = isOam ? formatOamSummary(f) : (me + ' : ' + eid);
 			var hexFull = String(f.hex || '');
 			var hexShort = hexFull.length > 40 ? (hexFull.slice(0, 40) + '…') : (hexFull || '-');
 			var selected = self.selectedOmciIdx === idx;
@@ -271,10 +368,10 @@ return view.extend({
 				E('td', {}, String(idx + 1)),
 				E('td', {}, ts),
 				E('td', {}, api.badge(dir === 'RX' ? 'info' : 'muted', dir, false)),
-				E('td', {}, api.badge(f.mic_ok === false ? 'err' : 'muted', f.mic_ok === false ? '校验失败' : (dir === 'RX' && f.mic_ok === true ? '正常' : '-'), false)),
-				E('td', {}, tci),
-				E('td', {}, act),
-				E('td', {}, me + ' : ' + eid),
+				E('td', {}, micOrProto),
+				E('td', {}, tciOrFlags),
+				E('td', {}, actionOrCode),
+				E('td', {}, entityOrSummary),
 				E('td', { 'title': hexFull }, hexShort)
 			]);
 		});
@@ -285,11 +382,11 @@ return view.extend({
 					E('th', {}, '#'),
 					E('th', {}, '时间'),
 					E('th', {}, '方向'),
-					E('th', {}, '校验'),
-					E('th', {}, 'TCI'),
-					E('th', {}, '动作'),
-					E('th', {}, '管理实体'),
-					E('th', {}, '报文摘要（点击行展开详情）')
+					E('th', {}, colProto),
+					E('th', {}, colTci),
+					E('th', {}, colAct),
+					E('th', {}, colEntity),
+					E('th', {}, colHex)
 				])
 			]),
 			E('tbody', {}, rows)
@@ -297,10 +394,13 @@ return view.extend({
 
 		if (this.omciHexEl && this.selectedOmciIdx !== null && filtered[this.selectedOmciIdx]) {
 			var sel = filtered[this.selectedOmciIdx];
+			var selIsOam = isEponOamFrame(sel);
+			var selHeader = selIsOam
+				? ('帧 #' + (this.selectedOmciIdx + 1) + ' · OAM · ' + formatOamCode(sel) + ' · ' + formatOamSummary(sel))
+				: ('帧 #' + (this.selectedOmciIdx + 1) + ' · ' + (sel.me_name || 'ME') + ' (' + sel.class_id + ') · ' + (sel.action_name || sel.action || '-'));
 			this.omciHexEl.style.display = '';
 			dom.content(this.omciHexEl, [
-				E('div', { 'style': 'margin-bottom:4px; font-weight:620;' },
-					'帧 #' + (this.selectedOmciIdx + 1) + ' · ' + (sel.me_name || 'ME') + ' (' + sel.class_id + ') · ' + (sel.action_name || sel.action || '-')),
+				E('div', { 'style': 'margin-bottom:4px; font-weight:620;' }, selHeader),
 				E('div', {}, String(sel.hex || '(空载荷)'))
 			]);
 		}
@@ -559,7 +659,7 @@ return view.extend({
 		this.eventsWrapEl = E('div', { 'class': 'zont-table-wrap' });
 		this.renderEventsTable();
 
-		/* OMCI Packet Filter & Search Bar */
+		/* OMCI / EPON OAM Packet Filter & Search Bar */
 		var filters = [
 			{ key: 'all', label: '全部报文' },
 			{ key: 'err', label: '仅异常帧' },
@@ -567,10 +667,23 @@ return view.extend({
 			{ key: 'flow', label: '业务流映射' }
 		];
 		this.filterChipEls = [];
+		var omciProtoSelect = E('select', {
+			'class': 'zont-search-input',
+			'style': 'width:auto;min-width:108px;',
+			'change': function(ev) {
+				self.omciProto = ev.currentTarget.value || 'all';
+				self.selectedOmciIdx = null;
+				self.renderOmciTable();
+			}
+		}, [
+			E('option', { 'value': 'all' }, '全部协议'),
+			E('option', { 'value': 'omci' }, 'OMCI'),
+			E('option', { 'value': 'epon_oam' }, 'EPON OAM')
+		]);
 		var omciSearchInput = E('input', {
 			'type': 'search',
 			'class': 'zont-search-input',
-			'placeholder': '按管理实体或载荷筛选…',
+			'placeholder': '按协议、管理实体、指令或载荷筛选…',
 			'input': function(ev) {
 				self.omciQuery = ev.currentTarget.value || '';
 				self.selectedOmciIdx = null;
@@ -595,6 +708,7 @@ return view.extend({
 				return chip;
 			}).concat([
 				E('span', { 'class': 'zont-toolbar-spacer' }),
+				omciProtoSelect,
 				omciSearchInput
 			])
 		);
@@ -624,7 +738,7 @@ return view.extend({
 				])
 			]),
 			E('div', { 'class': 'zont-toolbar' }, [
-				epon ? '' : E('button', {
+				E('button', {
 					'type': 'button',
 					'class': 'cbi-button cbi-button-action',
 					'click': function(ev) {
@@ -643,7 +757,7 @@ return view.extend({
 								'抓取失败：' + (err && err.message ? err.message : String(err))));
 						}).then(function() { b.disabled = false; });
 					}
-				}, 'OMCI 抓包分析'),
+				}, epon ? 'OAM 抓包分析' : 'OMCI 抓包分析'),
 				E('button', {
 					'type': 'button',
 					'class': 'cbi-button cbi-button-neutral',

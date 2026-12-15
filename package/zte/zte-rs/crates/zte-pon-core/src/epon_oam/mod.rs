@@ -18,8 +18,8 @@ mod tests;
 
 pub use ctc::{
     ctc_reset_state, ctc_session_state, decode_ddm_10b, encode_ddm_10b, encode_shm_ddm_10b,
-    CtcPortState, CtcSessionState, OpticalDdmReading, CTC_MAX_VAR_WIDTH, CTC_MCAST_CTRL_MAX_BYTES,
-    DEFAULT_OPTICAL_DDM_RAW,
+    scale_optical_uw10, CtcPortState, CtcSessionState, OpticalDdmReading, CTC_MAX_VAR_WIDTH,
+    CTC_MCAST_CTRL_MAX_BYTES, DEFAULT_OPTICAL_DDM_RAW,
 };
 pub use decode::{
     ctc_ext_opcode_name, ctc_leaf_name, decode_epon_oam, oam_code_name, oam_flag_names,

@@ -21,6 +21,19 @@
 
 /* Minimal stubs required by epon_oam.c without pulling in daemon main.c */
 static uint64_t g_fake_now_ms = 10000ULL;
+static bool g_mock_ddm_ok = false;
+static uint8_t g_mock_ddm_raw[10] = { 0 };
+
+bool zte_read_bosa_ddm_raw(int bus_override, uint8_t a2_60[10], int *bus_out)
+{
+	(void)bus_override;
+	if (bus_out)
+		*bus_out = g_mock_ddm_ok ? 0 : -1;
+	if (!g_mock_ddm_ok)
+		return false;
+	memcpy(a2_60, g_mock_ddm_raw, 10U);
+	return true;
+}
 
 uint64_t zte_mono_ms(void)
 {
@@ -452,6 +465,218 @@ int main(void)
 	zte_oam_process_frame(ctx, rx, rx_len);
 	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
 	assert(tx[25] == 3U && tx[26] == 0x03U && tx[28] == 0U);
+
+	/* 13. 0xC7/0x0044 Add / individual Del / cnt=0 Del / Clear all mark datapath_dirty */
+	ctx->datapath_dirty = false;
+	ctx->datapath_due_ms = 0ULL;
+	g_fake_now_ms = 20000ULL;
+	mc_set[8] = 0x01U; /* Add mc_e1 */
+	memcpy(&mc_set[11], mc_e1, 10);
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, mc_set, 22U);
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(tx[25] == 0x80U);
+	assert(ctx->datapath_dirty && ctx->datapath_due_ms == g_fake_now_ms + 100ULL);
+
+	ctx->datapath_dirty = false;
+	ctx->datapath_due_ms = 0ULL;
+	g_fake_now_ms = 20100ULL;
+	mc_set[8] = 0x00U; /* Individual Delete mc_e1 */
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, mc_set, 22U);
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(tx[25] == 0x80U);
+	assert(ctx->datapath_dirty && ctx->datapath_due_ms == g_fake_now_ms + 100ULL);
+
+	/* Re-add mc_e2 then Delete with count=0 clears table and marks datapath_dirty */
+	mc_set[8] = 0x01U;
+	memcpy(&mc_set[11], mc_e2, 10);
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, mc_set, 22U);
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(tx[25] == 0x80U);
+
+	ctx->datapath_dirty = false;
+	ctx->datapath_due_ms = 0ULL;
+	g_fake_now_ms = 20200ULL;
+	{
+		static const uint8_t mc_del_zero[] = {
+			0x11, 0x11, 0x11, 0x03,
+			0xc7, 0x00, 0x44, 0x03, 0x00, 0x01, 0x00,
+			0x00
+		};
+		rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, mc_del_zero, sizeof(mc_del_zero));
+		zte_oam_process_frame(ctx, rx, rx_len);
+		tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+		assert(tx[25] == 0x80U);
+		assert(ctx->datapath_dirty && ctx->datapath_due_ms == g_fake_now_ms + 100ULL);
+	}
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, get_mc, sizeof(get_mc));
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(tx[25] == 3U && tx[28] == 0U);
+
+	/* Clear (0x02) marks datapath_dirty */
+	ctx->datapath_dirty = false;
+	ctx->datapath_due_ms = 0ULL;
+	g_fake_now_ms = 20300ULL;
+	{
+		static const uint8_t mc_clear[] = {
+			0x11, 0x11, 0x11, 0x03,
+			0xc7, 0x00, 0x44, 0x01, 0x02,
+			0x00
+		};
+		rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, mc_clear, sizeof(mc_clear));
+		zte_oam_process_frame(ctx, rx, rx_len);
+		tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+		assert(tx[25] == 0x80U);
+		assert(ctx->datapath_dirty && ctx->datapath_due_ms == g_fake_now_ms + 100ULL);
+	}
+
+	/* 14. 0xC7/0x0042 MulticastTagOper: mode 0/1 strict w==1, mode 2 accepts 1+4N and 2+4N */
+	{
+		static const uint8_t tag_bad_m0[] = {
+			0x11, 0x11, 0x11, 0x03,
+			0xc7, 0x00, 0x42, 0x02, 0x00, 0x00, /* mode 0 with w=2 -> 0x86 */
+			0xc7, 0x00, 0x42, 0x02, 0x01, 0x00, /* mode 1 with w=2 -> 0x86 */
+			0xc7, 0x00, 0x42, 0x02, 0x02, 0x00, /* mode 2 with w=2 -> 0x86 */
+			0xc7, 0x00, 0x42, 0x06, 0x02, 0x02, 0x00, 77, 0x00, 99, /* count mismatch -> 0x86 */
+			0xc7, 0x00, 0x42, 0x01, 0x01, /* mode 1 with w=1 -> 0x80 */
+			0x00
+		};
+		rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, tag_bad_m0, sizeof(tag_bad_m0));
+		zte_oam_process_frame(ctx, rx, rx_len);
+		tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+		assert(tx[25] == 0x86U);
+		assert(tx[29] == 0x86U);
+		assert(tx[33] == 0x86U);
+		assert(tx[37] == 0x86U);
+		assert(tx[41] == 0x80U);
+	}
+	{
+		/* Mode 2 count-prefixed 2+4N payload: [0x02][cnt=1][mvid=77][uvid=99] */
+		static const uint8_t tag_2_4n[] = {
+			0x11, 0x11, 0x11, 0x03,
+			0x37, 0x00, 0x01, 0x04, 0x01, 0x00, 0x00, 0x01,
+			0xc7, 0x00, 0x42, 0x06, 0x02, 0x01, 0x00, 77, 0x00, 99,
+			0x00
+		};
+		static const uint8_t get_tag_p1[] = {
+			0x11, 0x11, 0x11, 0x01,
+			0x37, 0x00, 0x01, 0x04, 0x01, 0x00, 0x00, 0x01,
+			0xc7, 0x00, 0x42,
+			0x00
+		};
+		ctx->mcast_vid_cnt = 0U;
+		rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, tag_2_4n, sizeof(tag_2_4n));
+		zte_oam_process_frame(ctx, rx, rx_len);
+		tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+		assert(tx[33] == 0x80U);
+		assert(ctx->mcast_vid_cnt == 1U && ctx->mcast_vids[0] == 77U);
+
+		rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, get_tag_p1, sizeof(get_tag_p1));
+		zte_oam_process_frame(ctx, rx, rx_len);
+		tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+		assert(tx[33] == 6U && tx[34] == 0x02U && tx[35] == 0x01U);
+		assert(rd_be16(&tx[36]) == 77U && rd_be16(&tx[38]) == 99U);
+	}
+
+	/* 15. 0x09/0x000b guards sel.valid & w==0x80; invalid 0x37/0x36 rejects per-port GET/SET */
+	{
+		static const uint8_t act_ok_and_bad[] = {
+			0x11, 0x11, 0x11, 0x03,
+			0x37, 0x00, 0x01, 0x04, 0x01, 0x00, 0x00, 0x01, /* valid port 1 */
+			0x09, 0x00, 0x0b, 0x80,                         /* valid w=0x80 -> 0x80 */
+			0x09, 0x00, 0x0b, 0x86,                         /* non-0x80 ind -> skipped */
+			0x09, 0x00, 0x0b, 0x04, 0x00, 0x00, 0x00, 0x01, /* non-empty payload -> 0x86 */
+			0x37, 0x00, 0x01, 0x04, 0x05, 0x00, 0x00, 0x01, /* invalid PortType=0x05 */
+			0x09, 0x00, 0x0b, 0x80,                         /* invalid port -> 0x86 */
+			0xc7, 0x00, 0x42, 0x01, 0x00,                   /* invalid port -> 0x86 */
+			0xc7, 0x00, 0x44, 0x01, 0x02,                   /* invalid port -> 0x86 */
+			0x00
+		};
+		rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, act_ok_and_bad, sizeof(act_ok_and_bad));
+		zte_oam_process_frame(ctx, rx, rx_len);
+		tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+		off = 22U;
+		assert(tx[off] == 0x37U && tx[off + 3] == 4U); off += 8U;
+		assert(tx[off] == 0x09U && rd_be16(&tx[off + 1]) == 0x000bU && tx[off + 3] == 0x80U); off += 4U;
+		/* w=0x86 was skipped; next entry is w=4 rejected with 0x86 */
+		assert(tx[off] == 0x09U && rd_be16(&tx[off + 1]) == 0x000bU && tx[off + 3] == 0x86U); off += 4U;
+		assert(tx[off] == 0x37U && tx[off + 3] == 4U && tx[off + 4] == 0x05U); off += 8U;
+		assert(tx[off] == 0x09U && rd_be16(&tx[off + 1]) == 0x000bU && tx[off + 3] == 0x86U); off += 4U;
+		assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x0042U && tx[off + 3] == 0x86U); off += 4U;
+		assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x0044U && tx[off + 3] == 0x86U);
+	}
+	{
+		static const uint8_t get_invalid_port[] = {
+			0x11, 0x11, 0x11, 0x01,
+			0x36, 0x00, 0x01, 0x01, 0x40, /* port 64 > max -> invalid */
+			0xc7, 0x00, 0x12,
+			0xc7, 0x00, 0x13,
+			0xc7, 0x00, 0x16,
+			0xc7, 0x00, 0x21,
+			0x00
+		};
+		rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, get_invalid_port, sizeof(get_invalid_port));
+		zte_oam_process_frame(ctx, rx, rx_len);
+		tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+		off = 22U;
+		assert(tx[off] == 0x36U && tx[off + 3] == 1U); off += 5U;
+		assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x0012U && tx[off + 3] == 0x86U); off += 4U;
+		assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x0013U && tx[off + 3] == 0x86U); off += 4U;
+		assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x0016U && tx[off + 3] == 0x86U); off += 4U;
+		assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x0021U && tx[off + 3] == 0x86U);
+	}
+
+	/* 16. 0xC7/0x0005 OpticalTransceiverDiagnosis: fallback, all-zero guard, and live DDM (-40 dBm raw<=1 floor) */
+	{
+		static const uint8_t get_ddm[] = { 0x11, 0x11, 0x11, 0x01, 0xc7, 0x00, 0x05, 0x00 };
+
+		g_mock_ddm_ok = false;
+		rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, get_ddm, sizeof(get_ddm));
+		zte_oam_process_frame(ctx, rx, rx_len);
+		tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+		assert(tx[25] == 10U && rd_be16(&tx[26]) == 45U * 256U && rd_be16(&tx[34]) == 100U);
+
+		g_mock_ddm_ok = true;
+		memset(g_mock_ddm_raw, 0, sizeof(g_mock_ddm_raw));
+		rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, get_ddm, sizeof(get_ddm));
+		zte_oam_process_frame(ctx, rx, rx_len);
+		tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+		assert(tx[25] == 10U && rd_be16(&tx[26]) == 45U * 256U); /* all-zero falls back */
+
+		/* Live DDM with rx_raw=1 (-40.0 dBm floor) */
+		static const uint8_t live_a2[10] = {
+			0x28, 0x80, 0x80, 0xe8, 0x18, 0x6a, 0x4e, 0x20, 0x00, 0x01
+		};
+		memcpy(g_mock_ddm_raw, live_a2, 10U);
+		rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, get_ddm, sizeof(get_ddm));
+		zte_oam_process_frame(ctx, rx, rx_len);
+		tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+		assert(tx[25] == 10U && memcmp(&tx[26], live_a2, 10U) == 0);
+		g_mock_ddm_ok = false;
+	}
+
+	/* 17. Additional CTC 3.0 GET leaves (0x000e, 0x000f, 0x0013, 0x0016) */
+	{
+		static const uint8_t get_ext[] = {
+			0x11, 0x11, 0x11, 0x01,
+			0xc7, 0x00, 0x0e,
+			0xc7, 0x00, 0x0f,
+			0xc7, 0x00, 0x13,
+			0xc7, 0x00, 0x16,
+			0x00
+		};
+		rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, get_ext, sizeof(get_ext));
+		zte_oam_process_frame(ctx, rx, rx_len);
+		tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+		off = 22U;
+		assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x000eU && tx[off + 3] == 7U); off += 11U;
+		assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x000fU && tx[off + 3] == 4U); off += 8U;
+		assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x0013U && tx[off + 3] == 1U && tx[off + 4] == 0U); off += 5U;
+		assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x0016U && tx[off + 3] == 1U && tx[off + 4] == 0U);
+	}
 
 	close(fds[0]);
 	close(fds[1]);
