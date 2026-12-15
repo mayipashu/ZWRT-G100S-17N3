@@ -1,8 +1,10 @@
-# ZWRT · 中兴 G100S-17N3 / G100P-17N3
+# ZWRT v2.0.0 · 中兴 G100S-17N3 / G100P-17N3
 
-基于 iStoreOS 25.12.6 和 Linux 7.3.8 的社区固件，面向采用 ZX279133 平台和 MT7993 无线芯片的两款中兴光猫。可以在 LuCI 中管理光纤接入、宽带拨号、Wi-Fi 7、硬件加速和流控。
+[![Release v2.0.0](https://img.shields.io/badge/release-v2.0.0-2563eb)](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v2.0.0) [![Base iStoreOS 25.12.6](https://img.shields.io/badge/iStoreOS-25.12.6-0f766e)](https://github.com/istoreos/istoreos) [![Kernel Linux 7.3.8](https://img.shields.io/badge/Linux-7.3.8-334155)](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.0.0/packages.adb)
 
-**[下载 v1.5.0](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v1.5.0)** · [文件校验清单][sums] · [架构文档](docs/architecture/PATCH-INDEX.md) · [无线实测](docs/G100_WIFI_VALIDATION_ZH.md) · [问题反馈](https://github.com/Heroicus/ZWRT-G100S-17N3/issues)
+基于 iStoreOS 25.12.6 和 Linux 7.3.8 的社区固件，面向采用 ZX279133 平台和 MT7993 无线芯片的两款中兴光猫。内置全新全光极速首页、一键在线 OTA 升级、精简纯配置光猫管理页、内核级 `ksmbd` 共享，以及光纤接入、Wi-Fi 7、硬件加速、智能漫游和硬件流控。
+
+**[下载 v2.0.0](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v2.0.0)** · [文件校验清单][sums] · [v2.0.0 内核软件源][kmods-v2] · [OTA 更新清单][ota-manifest] · [架构文档](docs/architecture/PATCH-INDEX.md) · [无线实测](docs/G100_WIFI_VALIDATION_ZH.md) · [问题反馈](https://github.com/Heroicus/ZWRT-G100S-17N3/issues)
 
 > [!WARNING]
 > **先核对型号和分区。** G100S 的 464M 指 UBI 分区容量，G100P 的 256M 指整片闪存容量。两款设备的内核位置和启动环境不同，不能互刷。其他 ZX279133 机型也不适用。
@@ -14,17 +16,19 @@
 | **G100S-17N3** | 512 / 464 MiB | `zte,g100s-17n3` | `2.0` | [下载 G100S .bin][s-bin] · [安装指南](docs/INSTALL_GUIDE_ZH.md) |
 | **G100P-17N3** | 256 / 213 MiB | `zte,g100p-17n3-256m` | `1.0` | [下载 G100P .bin][p-bin] · [安装指南](docs/G100P_256M_PORT_ZH.md) |
 
-**验证范围**　v1.5.0（`r0+1-063b815b7b`，`LINUX_RELEASE=10`）已在 G100S-17N3 实机完成刷入验证：在完整继承 v1.4.4 硬件加速、BCM-NAT Fullcone 共存、双核隔离与全部 iStoreOS/LuCI/Samba4 功能的基础上，将全部 21 个 ZTE 用户态工具、守护进程与重型 Shell 脚本全面重写为零外部依赖、4 层解耦的纯 Rust 工作空间（[package/zte/zte-rs](package/zte/zte-rs)，11 个无环 Crate / 74,780 行代码，`-D warnings` 零警告），编译为单一动态 musl AArch64 PIE 多调用入口 `/usr/sbin/zte-core`（`1,575,547 B` / `.apk` `820 KiB`），并通过 C `_Static_assert` 逐字节对齐内核 UAPI 与 `rpcd_zte_pon.so` 3,224 B SeqLock v4 共享内存；实测原生 ARM64 `zte-npu-status` 纯内核路径提速 **14.28×**（`9.571 ms → 0.670 ms`，0 次子进程派生，缺页中断 -98.0%）、含外部工具完整路径提速 **6.12×**（`16.707 ms → 2.730 ms`）；同步关闭 `TRANSPARENT_HUGEPAGE=ALWAYS`、`KSM`、`HUGETLBFS`、`DEBUG_INFO`、`KPROBES`、`FTRACE` 并启用 ZRAM `LZ4`+`zstd` 双后端与 sysctl 调优，未压缩内核 `Image` 直降 **-966,656 B**。双板型升级镜像、过渡镜像与 251 个签名内核包均已通过 146 项 Rust 单测、全量仓库门禁、DTB/SquashFS 权限检查与逐包签名核验（G100P-17N3 与过渡镜像未在本版实机启动）。
+**验证范围**
+- **实机验证（G100P-17N3）**：基于 ZWRT 2.0 同源 Linux 7.3.8 内核、内核级 `ksmbd` 文件共享与回收后的保留内存布局（`idm_reserved=3M`）完成实机刷入与压测——有线实测 **1,740 Mbps**，移除 `quickstart` 前整机内存占用 **37%**，运行温度 **48.5°C**，内核全程 **0 oops**。
+- **v2.0.0 最终正式版新增部分**：全新极速全光首页（`luci-app-zte-home`，完整取代 `quickstart`）、纯 Rust 一键在线 OTA 引擎（`zte-ota`）以及 4 个纯配置光猫管理页，已通过 **325/325 项 Rust 单元测试**、AArch64 交叉编译、全部 JS / Python / 发布门禁、252 个签名内核包逐包验签及 2× Retina 界面走查；本最终正式版完整镜像（`r0+6-e07403a0dd`）的实机刷后复核待发布后补充确认（双板型过渡镜像同样已完成离线构建与校验，未在本版实机启动）。
 
 <details>
-<summary>查看 v1.5.0 两个升级镜像的 SHA-256</summary>
+<summary>查看 v2.0.0 两个升级镜像的 SHA-256</summary>
 
-| 文件 | SHA-256 |
-| --- | --- |
-| G100S 464M | `87b4ece107409a9f21be035f6d42139f48fb79504813e8a7129f95abfcda64e8` |
-| G100P 256M | `4fed89741d49811525bc4221f0ad20a8731edde2db4c05c9e880cfe9405fca86` |
+| 文件 | 大小 | SHA-256 |
+| --- | ---: | --- |
+| G100S 464M | 30,075,551 B | `7004b08f6d9bc4803ac0d585bcd18d1bcbae6db97c50ac966ca7b4b8fe1886c3` |
+| G100P 256M | 30,075,285 B | `8cf4fa467921af4513c2d1ffe8fd704fc20d1516573d375c9b15349b604fb865` |
 
-镜像中的系统修订号为 `r0+1-063b815b7b`。对应的[固件源码](https://github.com/Heroicus/ZWRT-G100S-17N3/commit/063b815b7bc94c163a57f802644f3554158a1193)与发布提交差异仅涉及 README；251 个内核软件包（`7.3.8~6806ade43db518a8b23bba3cbff831c9-r10`）均使用官方发布公钥对应私钥逐包签署并发布至 `gh-pages`。过渡镜像与工具的校验值见[完整清单][sums]。
+镜像中的系统标识为 `iStoreOS 25.12.6 ZWRT-2.0.0`（修订号 `r0+6-e07403a0dd`）。对应的[固件源码](https://github.com/Heroicus/ZWRT-G100S-17N3/commit/e07403a0dd345863116a9d1e715e07d052ff74e9)与发布提交差异仅涉及 README；252 个内核软件包（`7.3.8~6806ade43db518a8b23bba3cbff831c9-r11`）均使用官方发布私钥逐包签署并发布至 `gh-pages`。过渡镜像与工具的校验值见[完整清单][sums]。
 
 </details>
 
@@ -46,6 +50,9 @@ uci -q get 'system.@system[0].compat_version'
 
 ## 同布局升级
 
+- **已运行 v2.0.0 及以后版本**：可直接在首页使用内置**一键在线 OTA**（自动查询 [OTA 更新清单][ota-manifest]，通过板型与分区布局校验、内存安全余量检查、流式 SHA-256 与 `sysupgrade -T` 干跑预检、刷写前二次复核等五重防变砖保护后再保留配置刷写）。
+- **从 v1.x 升级到 v2.0.0**：按以下步骤通过网页或 SSH 同布局升级：
+
 1. 使用网线直连 LAN 口，先在 **系统 → 备份与升级** 导出配置。电脑同时连接光猫 Wi-Fi 和网线时，确认管理流量走网线。
 2. 核对下载文件的校验值。在 **系统 → 备份与升级** 上传 `.bin`，按页面提示核对兼容性。系统拒绝镜像时不要强制刷写。
 3. 同布局升级可选择保留配置。开始写入后保持供电。重启会暂时中断有线、无线和宽带连接。
@@ -57,16 +64,19 @@ uci -q get 'system.@system[0].compat_version'
 sysupgrade -T /tmp/sysupgrade.bin && sysupgrade -k /tmp/sysupgrade.bin
 ```
 
-## 光猫模块
+## 首页、光猫管理与系统瘦身
 
-| LuCI 页面 | 可以核对什么 |
+v2.0.0 使用原生轻量首页取代原 `quickstart`，用内核级 `ksmbd` 替代 `samba4` / `unishare`，并把状态与配置分离：日常监控和一键在线升级集中在首页，**光猫管理**下仅保留 4 个干净的纯配置页面，固件体积由约 44 MB 降至约 30 MB，显著节省内存与闪存空间。
+
+| LuCI 页面 | 功能说明 |
 | --- | --- |
-| **概览状态** | PON 注册、业务就绪、光功率、温度、端口与流量、FTTR 下行 Mini-OLT 与 UX3326S 光模块状态。LOS 时隐藏无效光功率。LAN1 电口协商速率、内部 2500BASE-X 和 10G 主干分别显示。 |
-| **光猫配置** | 按设备能力选择接入制式，配置认证、WAN、VLAN、NAT、设备标识及 FTTR 下行 Mini-OLT 开关（默认安全关闭）。出厂标识可以先回填到表单，核对后再应用。 |
-| **硬件加速** | 对照已保存设置与当前流表、硬件连接数、WOE 站点、无线信道和带宽。可设置 MRU、MLO、TCP、**`688–1200 MHz` 固定轨调频**与八级硬件队列 SQM（内置 103 款应用 OAF 识别库、`#152/#155` 国内反射源自动降速及无 RTC 历史持久化）。 |
-| **智能漫游** | 统一管理 `usteer` 11k/11v/802.11r 智能频段与跨 AP 漫游策略（含均衡/积极等预设、客户端与事件视图，默认保护 MLO 与老旧终端）。 |
-| **诊断维护** | 查看运行事件、诊断数据和适用制式的 OMCI 记录，导出备份。重注册、校准和停用光口可能中断业务。 |
-| **应用流量** | 位于 **状态 → 应用流量**，配合 QuickStart 首页原生「活跃应用」只读卡片与内置 99 款官方应用图标，按具体应用和终端展示实时速率、使用时长、今日流量与 24 小时趋势（不重复显示队列与流控开关）。 |
+| **网络总览（首页）** | 原生极速全光首页，一屏查看光纤光功率、宽带状态、Wi-Fi 7、端口速率、终端活跃度、应用流量与**一键在线 OTA 升级**，不再依赖常驻内存的 `quickstart`。 |
+| **光猫管理 → 光猫配置** | 按设备能力选择接入制式，配置认证、WAN、VLAN、NAT、设备标识及 FTTR 下行 Mini-OLT 开关（默认安全关闭）。出厂标识可先回填到表单，核对后再应用。 |
+| **光猫管理 → 硬件加速** | 配置 NPU 硬件流表、无线硬件卸载、MRU、MLO、TCP 加速、`688–1200 MHz` 固定轨调频与八级硬件队列 SQM（内置 103 款应用识别、国内反射源自动降速及无 RTC 历史持久化）。 |
+| **光猫管理 → 全光无缝漫游** | 统一管理 `usteer` 802.11k/11v/802.11r 智能频段引导与跨 AP 漫游策略（提供均衡/积极等预设，默认保护 MLO 与老旧终端）。 |
+| **光猫管理 → 诊断维护** | 查看运行事件、诊断数据与适用制式的 OMCI 记录，导出配置备份。重注册、校准和停用光口可能中断业务。 |
+| **状态 → 应用流量** | 按具体应用和终端展示实时速率、使用时长、今日流量与 24 小时趋势。 |
+| **服务 → 网络共享（ksmbd）** | 由内核态 `ksmbd` 提供 SMB 局域网文件共享，大幅降低常驻内存与闪存占用。 |
 
 接入制式要与运营商线路一致。XG-PON 显示 O5 时还需检查业务就绪和 WAN 地址。FTTR 下行 Mini-OLT 配备 ZX279201 双寄存器硬件激光互锁，服务停止或异常退出时自动关断 1490nm 发射；无物理从光猫接入时无法核对从设备注册与下行转发。各字段的来源和限制见[光猫模块核对记录](docs/PON_VALIDATION_ZH.md)。
 
@@ -101,13 +111,14 @@ sysupgrade -T /tmp/sysupgrade.bin && sysupgrade -k /tmp/sysupgrade.bin
 
 | 文档 | 覆盖芯片 / 子系统 | 核心内容 |
 | --- | --- | --- |
-| [**技术总览与实战文章**](docs/COMMUNITY-POST.md) | 全平台总览 | 五大芯片级工程突破、实测数据、边界说明与开源构建指引 |
-| [**01 · ZX279133 NPU / SQM / CPUFreq**](docs/architecture/01-zx279133-npu-sqm-cpufreq.md) | `ZX279133` SoC | PPU/SE-DDR/TM/IDM 数据面、硬件 SQM v5 + 103 款 OAF + `#152/#155` Autorate、无 RTC 历史、`761`/`767`/`768`/`230`/`231` 稳定性加固、`688–1200 MHz` 固定供电轨验证 |
-| [**02 · MT7993 WOE 省电与 Wi-Fi 7 MLO**](docs/architecture/02-mt7993-woe-ps-and-wifi7-mlo.md) | `MT7993` / `mt76` / `mac80211` | WOE 省电丢包与乱序根因、TCF 队列与 `ps_hold` 屏障（`219..232`/`381..385`/`754`/`763`/`764`）、MLO 非对称 2.4G 省电降速修复 |
-| [**03 · ZX279201 Mini-OLT 与 10G-EPON**](docs/architecture/03-zx279201-miniolt-and-10gepon.md) | `ZX279201` + `UX3326S` / `GN28L95` / `GN28L96` | 下行 FTTR 1490nm Class B+ 双寄存器激光互锁（`765`/`766`）、`libctsgw` 隔离、10G-EPON Sym CTC 3.0 OAM / 9 字节三重搅动与对称/非对称校准路由 |
-| [**04 · FTTR 802.11k/v 智能漫游**](docs/architecture/04-fttr-roaming.md) | `hostapd` + `usteer` | `hostapd r9` Beacon 信道报告、`usteer r4` 三级 11k 探测 + 11v BTM + 防乒乓 + FDB 门控清理、`luci-app-zte-roam` |
-| [**05 · 单入口 LuCI 与 QuickStart 卡片**](docs/architecture/05-luci-single-entry-and-quickstart-card.md) | LuCI 25.12 + iStoreOS | 五页统一 `光猫模块`、原生 `quickstart-card-v1` Vue 3 只读卡片、99 款本地应用图标、无队列应用流量页、MLO 安全射频编辑 |
-| [**补丁与软件包总索引（PATCH-INDEX）**](docs/architecture/PATCH-INDEX.md) | 全仓库速查 | 按芯片分类的内核补丁、用户态包版本（`LINUX_RELEASE=9`）、构建/迁移工具与自动化测试入口 |
+| [**技术总览与实战文章**](docs/COMMUNITY-POST.md) | 全平台总览 | 芯片级工程实践、实测数据、边界说明与开源构建指引 |
+| [**01 · ZX279133 NPU / SQM / CPUFreq**](docs/architecture/01-zx279133-npu-sqm-cpufreq.md) | `ZX279133` SoC | 硬件转发数据面、八级硬件队列 SQM 与应用识别、无 RTC 历史持久化、稳定性加固与固定供电轨调频 |
+| [**02 · MT7993 WOE 省电与 Wi-Fi 7 MLO**](docs/architecture/02-mt7993-woe-ps-and-wifi7-mlo.md) | `MT7993` / `mt76` / `mac80211` | 无线硬件卸载省电暂存与排空屏障、双频 MLD 硬件卸载与非对称省电降速修复 |
+| [**03 · ZX279201 Mini-OLT 与 10G-EPON**](docs/architecture/03-zx279201-miniolt-and-10gepon.md) | `ZX279201` + 光模块 | 下行 FTTR 1490nm 双寄存器硬件激光互锁、10G-EPON OAM 与对称/非对称校准路由 |
+| [**04 · FTTR 802.11k/v 智能漫游**](docs/architecture/04-fttr-roaming.md) | `hostapd` + `usteer` | Beacon 信道报告、三级 11k 探测、11v 漫游引导、防乒乓与平滑切换 |
+| [**05 · LuCI 页面体系与前端演进**](docs/architecture/05-luci-single-entry-and-quickstart-card.md) | LuCI 25.12 + iStoreOS | 光猫管理模块、应用流量视图与 MLO 安全射频编辑设计记录 |
+| [**07 · 一键在线 OTA 引擎与接口契约**](docs/architecture/07-zte-ota-api.md) | `zte-ota` / `luci.zte-ota` | 零常驻内存纯 Rust OTA 引擎、五重防变砖校验、`ubus/rpcd` 接口与清单发布规范 |
+| [**补丁与软件包总索引（PATCH-INDEX）**](docs/architecture/PATCH-INDEX.md) | 全仓库速查 | 按芯片分类的内核补丁、用户态包版本、构建/迁移工具与自动化测试入口 |
 
 ## 常见问题
 
@@ -133,9 +144,9 @@ iw dev | grep -E 'Interface|channel'
 
 核对 `/etc/apk/repositories.d/g100s-kmods.list` 与本机固件版本。旧版软件源继续保留，旧设备无需改指向最新版。请勿关闭签名检查或强装不匹配的内核模块。
 
-## 软件源与构建
+## 软件源、OTA 与构建
 
-[软件源目录](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/) · [v1.5.0 签名索引](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.5.0/packages.adb) · [构建工作流](.github/workflows/build-istoreos-g100s.yml)
+[软件源目录](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/) · [v2.0.0 签名索引][kmods-v2] · [OTA 更新清单][ota-manifest] · [构建工作流](.github/workflows/build-istoreos-g100s.yml)
 
 发布流程为仓库内的 kernel 和 kmod APK 逐包签名，同时签署软件源索引。固件和过渡镜像用下载页的 SHA-256 清单核对。APK 公钥的 DER SHA-256 指纹为 `56b9ce0342b6c975d5223b160d7a9ec4b76953600908d3a165b1a2b680f12f2c`。
 
@@ -176,8 +187,10 @@ tools/g100s-17n3/stage-dual-release.sh "$work/result" "$fingerprint"
 
 基于 [iStoreOS](https://github.com/istoreos/istoreos)、[OpenWrt](https://openwrt.org/) 和 [ZWRT](https://github.com/fxfall/ZWRT) 的工作。感谢 [Allen-1002](https://github.com/Allen-1002) 对平台、G100P 和 Wi-Fi 转发的贡献。项目按 [GPL-2.0-only](COPYING) 发布，各组件遵循其适用许可。
 
-[s-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.5.0/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin
-[p-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.5.0/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin
-[s-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.5.0/istoreos-zte-zx279133-zte_g100s-17n3.manifest
-[p-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.5.0/istoreos-zte-zx279133-zte_g100p-17n3-256m.manifest
-[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.5.0/SHA256SUMS.txt
+[s-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.0/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin
+[p-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.0/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin
+[s-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.0/istoreos-zte-zx279133-zte_g100s-17n3.manifest
+[p-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.0/istoreos-zte-zx279133-zte_g100p-17n3-256m.manifest
+[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.0/SHA256SUMS.txt
+[kmods-v2]: https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.0.0/packages.adb
+[ota-manifest]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json
