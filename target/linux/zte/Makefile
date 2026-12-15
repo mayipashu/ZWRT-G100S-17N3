@@ -15,7 +15,8 @@ KERNEL_PATCHVER:=7.3
 # v2.0.1 refreshes the complete kernel/kmod ABI (offload, thermal and crypto).
 # v2.1.0 adds 775 WOE reorder lock/BA hardening and 765 Mini-OLT UX3326 fixes.
 # v2.1.1 adds 776 sw flowtable direct-xmit encap accounting and 766 FTTR hardening.
-LINUX_RELEASE:=14
+# v2.1.2 adds 766 FTTR switchdev FDB eviction notifier and isolate lock hardening.
+LINUX_RELEASE:=15
 
 DEVICE_TYPE:=basic
 

@@ -3,8 +3,8 @@ include $(TOPDIR)/rules.mk
 LUCI_TITLE:=智能流量管理
 LUCI_DESCRIPTION:=按设备查看应用流量、使用时长和定时上网策略
 LUCI_DEPENDS:=@TARGET_zte_zx279133 +luci-base +sqm-npu-policy +zte-core
-PKG_VERSION:=2.1.1
-PKG_RELEASE:=12
+PKG_VERSION:=2.1.2
+PKG_RELEASE:=13
 
 define Build/Prepare/luci-app-zte-sqm
 	rm -f $(PKG_BUILD_DIR)/root/usr/sbin/zte-npu-status \

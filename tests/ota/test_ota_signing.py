@@ -65,7 +65,7 @@ class SignedRelease(unittest.TestCase):
                                      hashlib.sha512(key).digest()[:8] + fp + key))
         self.pub.write_bytes(wire(b"Ed" + fp + bytes(self.key.verify_key)))
         self.args = ["--public", self.pub, "--secret", self.secret, "--backend", "pynacl"]
-        self.build = ["--build-id", BUILD, "--sequence", "211"]
+        self.build = ["--build-id", BUILD, "--sequence", "212"]
 
     def cli(self, *args, success=True):
         res = subprocess.run([sys.executable, *map(str, args)], capture_output=True, text=True)
@@ -77,7 +77,7 @@ class SignedRelease(unittest.TestCase):
             source = self.tmp / "raw"
             source.write_bytes(image(board))
             signed = self.release / (board.replace(",", "_") + "-squashfs-sysupgrade.bin")
-            self.cli(SIGN, "image", source, signed, "--version", "2.1.1", *self.build, *self.args)
+            self.cli(SIGN, "image", source, signed, "--version", "2.1.2", *self.build, *self.args)
             desc = OTA["verify_image"](signed, self.pub.read_bytes())
             self.assertEqual(desc["board"], board)
             self.assertEqual(desc["build_id"], BUILD)
@@ -90,7 +90,7 @@ class SignedRelease(unittest.TestCase):
         for image_file in list(self.release.glob("*.bin")):
             image_file.rename(self.release / (verifier["PREFIX"] + image_file.name))
         latest = self.tmp / "latest.json"
-        self.cli(GEN, "--signed", "--release-dir", self.release, "--tag", "v2.1.1",
+        self.cli(GEN, "--signed", "--release-dir", self.release, "--tag", "v2.1.2",
                  "--public", self.pub, "--output", latest, "--expires-at", int(time.time()) + 3600,
                  *self.build)
         self.cli(SIGN, "sign", latest, str(latest) + ".sig", *self.args)
@@ -107,7 +107,7 @@ class SignedRelease(unittest.TestCase):
         self.stage()
         latest = self.tmp / "latest.json"
         expires = int(time.time()) + 3600
-        common = ["--release-dir", self.release, "--tag", "v2.1.1", "--public", self.pub,
+        common = ["--release-dir", self.release, "--tag", "v2.1.2", "--public", self.pub,
                   "--output", latest, *self.build]
         self.cli(GEN, "--signed", *common, "--expires-at", "100", success=False)
         self.cli(GEN, "--signed", *common, success=False)
@@ -115,7 +115,7 @@ class SignedRelease(unittest.TestCase):
         parsed = json.loads(latest.read_bytes())
         self.assertEqual(parsed["schema"], "zwrt-ota-manifest/v1")
         stable = parsed["channels"]["stable"]
-        self.assertEqual(stable["release_sequence"], 211)
+        self.assertEqual(stable["release_sequence"], 212)
         self.assertEqual(stable["build_id"], BUILD)
         self.assertEqual(stable["expires_at"], expires)
         self.cli(GEN, "--verify", latest, success=False)
@@ -125,20 +125,20 @@ class SignedRelease(unittest.TestCase):
 
         # Direct one-step --signed --secret writes both manifest and detached .sig.
         direct = self.tmp / "direct-latest.json"
-        self.cli(GEN, "--signed", "--release-dir", self.release, "--tag", "v2.1.1",
+        self.cli(GEN, "--signed", "--release-dir", self.release, "--tag", "v2.1.2",
                  "--channel", "beta", "--merge-existing", latest,
                  "--output", direct, "--expires-at", expires, *self.build, *self.args)
         self.assertTrue(Path(str(direct) + ".sig").is_file())
         self.cli(GEN, "--verify", direct, "--signed", "--public", self.pub)
         merged = json.loads(direct.read_bytes())
         self.assertEqual(merged["schema"], "zwrt-ota-manifest/v1")
-        self.assertEqual(merged["channels"]["stable"]["release_sequence"], 211)
-        self.assertEqual(merged["channels"]["beta"]["release_sequence"], 211)
+        self.assertEqual(merged["channels"]["stable"]["release_sequence"], 212)
+        self.assertEqual(merged["channels"]["beta"]["release_sequence"], 212)
 
         # Merging an unsigned manifest into --signed must fail.
         unsigned = self.tmp / "unsigned.json"
-        self.cli(GEN, "--release-dir", self.release, "--tag", "v2.1.1", "--output", unsigned)
-        self.cli(GEN, "--signed", "--release-dir", self.release, "--tag", "v2.1.1",
+        self.cli(GEN, "--release-dir", self.release, "--tag", "v2.1.2", "--output", unsigned)
+        self.cli(GEN, "--signed", "--release-dir", self.release, "--tag", "v2.1.2",
                  "--channel", "beta", "--merge-existing", unsigned, "--public", self.pub,
                  "--output", self.tmp / "bad-merge.json", "--expires-at", expires,
                  *self.build, success=False)
@@ -161,7 +161,7 @@ class SignedRelease(unittest.TestCase):
         source = self.tmp / "bad"
         for bad in [image("zte,g100s-17n3", duplicate=True), image("zte,g100s-17n3", kernel=b"bad")]:
             source.write_bytes(bad)
-            self.cli(SIGN, "image", source, self.tmp / "out", "--version", "2.1.1",
+            self.cli(SIGN, "image", source, self.tmp / "out", "--version", "2.1.2",
                      *self.build, *self.args, success=False)
             self.assertFalse((self.tmp / "out").exists())
 
