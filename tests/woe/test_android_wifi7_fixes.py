@@ -20,6 +20,7 @@ WIFI_DEVICE_SCHEMA = (
     ROOT
     / "package/network/config/wifi-scripts/files-ucode/usr/share/schema/wireless.wifi-device.json"
 )
+WIFI_MESH_96 = ROOT / "target/linux/zte/zx279133/base-files/etc/uci-defaults/96-g100s-wifi-mesh"
 MRU_HELPER = ROOT / "package/zte/luci-app-zte-sqm/root/usr/sbin/zte-mru"
 ARCHIVE = os.environ.get("MT76_ARCHIVE")
 
@@ -438,13 +439,14 @@ int main(void)
         data = json.loads(WIFI_DEVICE_SCHEMA.read_text())
         props = data["properties"]
 
-        expected_ac = {
-            "be": {"aci": 0, "aifsn": 8, "ecwmin": 4, "ecwmax": 10, "timer": 8},
-            "bk": {"aci": 1, "aifsn": 15, "ecwmin": 5, "ecwmax": 10, "timer": 8},
-            "vi": {"aci": 2, "aifsn": 5, "ecwmin": 5, "ecwmax": 7, "timer": 8},
-            "vo": {"aci": 3, "aifsn": 5, "ecwmin": 5, "ecwmax": 7, "timer": 8},
+        # Global schema keeps clean upstream OpenWrt defaults (zero WMM inversion).
+        expected_upstream = {
+            "be": {"aci": 0, "aifsn": 8, "ecwmin": 9, "ecwmax": 10, "timer": 255},
+            "bk": {"aci": 1, "aifsn": 15, "ecwmin": 9, "ecwmax": 10, "timer": 255},
+            "vi": {"aci": 2, "aifsn": 5, "ecwmin": 5, "ecwmax": 7, "timer": 255},
+            "vo": {"aci": 3, "aifsn": 5, "ecwmin": 5, "ecwmax": 7, "timer": 255},
         }
-        for ac, exp in expected_ac.items():
+        for ac, exp in expected_upstream.items():
             for field, exp_val in exp.items():
                 key = f"he_mu_edca_ac_{ac}_{field}"
                 self.assertIn(key, props, f"Missing schema key {key}")
@@ -462,6 +464,34 @@ int main(void)
             self.assertLessEqual(ecwmin, ecwmax)
             self.assertLessEqual(ecwmax, 15)
             self.assertTrue(aifsn == 0 or (2 <= aifsn <= 15))
+
+        for field in ("aifsn", "ecwmin", "ecwmax", "timer"):
+            vals = [props[f"he_mu_edca_ac_{ac}_{field}"]["default"] for ac in ("vo", "vi", "be", "bk")]
+            self.assertEqual(vals, sorted(vals), f"Global schema WMM inversion on {field}: {vals}")
+
+        # Device-scoped G100S/G100P monotonic VO < VI < BE < BK tuning lives in 96-g100s-wifi-mesh.
+        mesh_src = WIFI_MESH_96.read_text()
+        expected_g100 = {
+            "vo": {"aifsn": 2, "ecwmin": 3, "ecwmax": 4, "timer": 4},
+            "vi": {"aifsn": 3, "ecwmin": 4, "ecwmax": 5, "timer": 4},
+            "be": {"aifsn": 6, "ecwmin": 5, "ecwmax": 7, "timer": 8},
+            "bk": {"aifsn": 15, "ecwmin": 6, "ecwmax": 9, "timer": 8},
+        }
+        for ac, exp in expected_g100.items():
+            for field, exp_val in exp.items():
+                self.assertIn(f"wireless.radio1.he_mu_edca_ac_{ac}_{field} {exp_val}", mesh_src)
+            self.assertGreaterEqual(exp["timer"], 1)
+            self.assertLessEqual(exp["timer"], 255)
+            self.assertLessEqual(exp["ecwmin"], exp["ecwmax"])
+            self.assertLessEqual(exp["ecwmax"], 15)
+            self.assertTrue(2 <= exp["aifsn"] <= 15)
+        for field in ("aifsn", "ecwmin", "ecwmax"):
+            vals = [expected_g100[ac][field] for ac in ("vo", "vi", "be", "bk")]
+            self.assertTrue(vals[0] < vals[1] < vals[2] < vals[3], f"Non-monotonic {field}: {vals}")
+        timers = [expected_g100[ac]["timer"] for ac in ("vo", "vi", "be", "bk")]
+        self.assertTrue(timers[0] <= timers[1] <= timers[2] <= timers[3])
+        self.assertIn("wireless.default_radio1.dtim_period 1", mesh_src)
+        self.assertIn("wireless.default_radio1.uapsd='0'", mesh_src)
 
     def test_p2_2_modparams_zte_mru_and_driver_default_consistency(self):
         params = extract_modparams_mt7996e(MT76_MAKEFILE.read_text())

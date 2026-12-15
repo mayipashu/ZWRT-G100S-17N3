@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Always-on host unit tests for EHT160 background_radar safety guard and P2-1 (mt76-tx CPU1 pin)."""
+"""Always-on host unit tests for EHT160 background_radar safety guard, G100S/G100P 5G lowlat migration, and P2-1 (mt76-tx CPU1 pin)."""
 import os
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -13,28 +14,76 @@ LOWLAT_INIT = ROOT / "target/linux/zte/zx279133/base-files/etc/init.d/g100s-lowl
 HOTPLUG_FW4 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/net/99-zte-wifi-fw4"
 HOTPLUG_IEEE80211 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/ieee80211/99-g100s-lowlat"
 
+EXPECTED_RADIO1_MU_EDCA = {
+    "wireless.radio1.he_mu_edca_ac_vo_aifsn": "2",
+    "wireless.radio1.he_mu_edca_ac_vo_ecwmin": "3",
+    "wireless.radio1.he_mu_edca_ac_vo_ecwmax": "4",
+    "wireless.radio1.he_mu_edca_ac_vo_timer": "4",
+    "wireless.radio1.he_mu_edca_ac_vi_aifsn": "3",
+    "wireless.radio1.he_mu_edca_ac_vi_ecwmin": "4",
+    "wireless.radio1.he_mu_edca_ac_vi_ecwmax": "5",
+    "wireless.radio1.he_mu_edca_ac_vi_timer": "4",
+    "wireless.radio1.he_mu_edca_ac_be_aifsn": "6",
+    "wireless.radio1.he_mu_edca_ac_be_ecwmin": "5",
+    "wireless.radio1.he_mu_edca_ac_be_ecwmax": "7",
+    "wireless.radio1.he_mu_edca_ac_be_timer": "8",
+    "wireless.radio1.he_mu_edca_ac_bk_aifsn": "15",
+    "wireless.radio1.he_mu_edca_ac_bk_ecwmin": "6",
+    "wireless.radio1.he_mu_edca_ac_bk_ecwmax": "9",
+    "wireless.radio1.he_mu_edca_ac_bk_timer": "8",
+}
+EXPECTED_IFACE1_LOWLAT = {
+    "wireless.default_radio1.dtim_period": "1",
+    "wireless.default_radio1.uapsd": "0",
+}
+
 
 class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
-    def run_96_mesh(self, wireless_kv: dict, modes: str = "EHT160"):
-        with tempfile.TemporaryDirectory(prefix="mesh96-") as tmp:
-            root = Path(tmp)
-            for sub in ("etc/config", "proc/device-tree", "tmp/.uci", "bin"):
-                (root / sub).mkdir(parents=True, exist_ok=True)
-            (root / "proc/device-tree/compatible").write_bytes(b"zte,g100s-17n3\0zte,zx279133\0")
-            (root / "etc/config/wireless").write_text("config wifi-device 'radio0'\n", encoding="utf-8")
-            (root / "etc/board.json").write_text("{}\n", encoding="utf-8")
-            (root / "phy").write_text("test/phy\n", encoding="utf-8")
-            (root / "modes").write_text(modes + "\n", encoding="utf-8")
+    def make_96_mesh_env(
+        self,
+        wireless_kv: dict,
+        modes: str = "EHT160",
+        board: str = "g100s-17n3",
+        staged: bool = False,
+    ):
+        tmp = tempfile.TemporaryDirectory(prefix="mesh96-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for sub in ("etc/config", "proc/device-tree", "tmp/.uci", "bin"):
+            (root / sub).mkdir(parents=True, exist_ok=True)
+        (root / "proc/device-tree/compatible").write_bytes(
+            f"zte,{board}\0zte,zx279133\0".encode("utf-8")
+        )
+        (root / "etc/config/wireless").write_text("config wifi-device 'radio0'\n", encoding="utf-8")
+        if staged:
+            (root / "tmp/.uci/wireless").write_text("pending\n", encoding="utf-8")
+        (root / "etc/board.json").write_text("{}\n", encoding="utf-8")
+        (root / "phy").write_text("test/phy\n", encoding="utf-8")
+        (root / "modes").write_text(modes + "\n", encoding="utf-8")
 
-            state = root / "uci_state.txt"
-            lines = [f"{k}={v}" for k, v in wireless_kv.items()]
-            state.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        state = root / "uci_state.txt"
+        commit_log = root / "uci_commits.log"
+        commit_log.write_text("", encoding="utf-8")
 
-            uci_bin = root / "bin/uci"
-            uci_bin.write_text(
-                f"""#!/bin/sh
+        def write_state(kv: dict):
+            state.write_text("".join(f"{k}={v}\n" for k, v in kv.items()), encoding="utf-8")
+
+        def read_state() -> dict:
+            out = {}
+            for line in state.read_text(encoding="utf-8").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    out[k] = v
+            return out
+
+        write_state(wireless_kv)
+
+        uci_bin = root / "bin/uci"
+        uci_bin.write_text(
+            f"""#!/bin/sh
 [ "$1" = "-q" ] && shift
 STATE="{state}"
+CLOG="{commit_log}"
 case "$1" in
     show)
         grep "^$2\\." "$STATE" 2>/dev/null || true
@@ -50,33 +99,36 @@ case "$1" in
         mv "$STATE.tmp" "$STATE"
         ;;
     commit)
+        printf '%s\\n' "$2" >> "$CLOG"
         exit 0
         ;;
 esac
 """,
-                encoding="utf-8",
-            )
-            uci_bin.chmod(0o755)
+            encoding="utf-8",
+        )
+        uci_bin.chmod(0o755)
 
-            jf_bin = root / "bin/jsonfilter"
-            jf_bin.write_text(
-                '#!/bin/sh\ncase "$4" in *.path) cat ./phy;; *) cat ./modes;; esac\n',
-                encoding="utf-8",
-            )
-            jf_bin.chmod(0o755)
+        jf_bin = root / "bin/jsonfilter"
+        jf_bin.write_text(
+            '#!/bin/sh\ncase "$4" in *.path) cat ./phy;; *) cat ./modes;; esac\n',
+            encoding="utf-8",
+        )
+        jf_bin.chmod(0o755)
 
-            script = WIFI_MESH_96.read_text(encoding="utf-8")
-            for prefix in ("/etc/", "/rom/", "/sys/", "/proc/", "/sbin/", "/tmp/"):
-                script = script.replace(prefix, "./" + prefix[1:])
-            env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}")
+        script = WIFI_MESH_96.read_text(encoding="utf-8")
+        for prefix in ("/etc/", "/rom/", "/sys/", "/proc/", "/sbin/", "/tmp/"):
+            script = script.replace(prefix, "./" + prefix[1:])
+        env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}")
+
+        def run_once():
             subprocess.run(["sh", "-c", script], cwd=root, env=env, check=True, timeout=8)
+            return read_state()
 
-            out = {}
-            for line in state.read_text(encoding="utf-8").splitlines():
-                if "=" in line:
-                    k, v = line.split("=", 1)
-                    out[k] = v
-            return out
+        return run_once, read_state, write_state, commit_log
+
+    def run_96_mesh(self, wireless_kv: dict, modes: str = "EHT160", board: str = "g100s-17n3"):
+        run_once, _, _, _ = self.make_96_mesh_env(wireless_kv, modes=modes, board=board)
+        return run_once()
 
     def factory_wireless(self):
         return {
@@ -120,6 +172,139 @@ esac
         out = self.run_96_mesh(self.factory_wireless(), modes="EHT80")
         self.assertEqual(out.get("wireless.radio1.htmode"), "EHT80")
         self.assertNotIn("wireless.radio1.background_radar", out)
+
+    def test_96_mesh_mode_0755_and_sh_syntax(self):
+        self.assertEqual(stat.S_IMODE(WIFI_MESH_96.stat().st_mode), 0o755)
+        subprocess.run(["sh", "-n", str(WIFI_MESH_96)], check=True)
+
+    def test_fresh_install_applies_5g_lowlat_defaults_on_both_g100_boards(self):
+        for board in ("g100s-17n3", "g100p-17n3-256m"):
+            out = self.run_96_mesh(self.factory_wireless(), board=board)
+            self.assertEqual(out.get("wireless.radio1.htmode"), "EHT160", board)
+            self.assertEqual(out.get("wireless.radio1.country"), "CN", board)
+            self.assertEqual(out.get("wireless.radio0.country"), "CN", board)
+            self.assertNotIn("wireless.radio1.background_radar", out)
+            self.assertNotIn("wireless.radio0.background_radar", out)
+            self.assertEqual(out.get("system.@system[0].g100s_wifi_mesh_init"), "1", board)
+            self.assertEqual(out.get("system.@system[0].g100s_wifi_lowlat_v212"), "1", board)
+
+            for key, expected in {**EXPECTED_RADIO1_MU_EDCA, **EXPECTED_IFACE1_LOWLAT}.items():
+                self.assertEqual(out.get(key), expected, f"{board}: {key}")
+
+            # 2.4 GHz radio0 / default_radio0 must not receive 5 GHz lowlat overrides
+            for k in out:
+                self.assertFalse(k.startswith("wireless.radio0.he_mu_edca_"), f"unexpected {k}")
+            self.assertNotIn("wireless.default_radio0.dtim_period", out)
+            self.assertNotIn("wireless.default_radio0.uapsd", out)
+
+            # Verify strict VO < VI < BE < BK monotonicity on applied values
+            for field in ("aifsn", "ecwmin", "ecwmax"):
+                vals = [int(out[f"wireless.radio1.he_mu_edca_ac_{ac}_{field}"]) for ac in ("vo", "vi", "be", "bk")]
+                self.assertTrue(vals[0] < vals[1] < vals[2] < vals[3], f"{board} {field}: {vals}")
+            timers = [int(out[f"wireless.radio1.he_mu_edca_ac_{ac}_timer"]) for ac in ("vo", "vi", "be", "bk")]
+            self.assertTrue(timers[0] <= timers[1] <= timers[2] <= timers[3], f"{board} timer: {timers}")
+
+    def test_sysupgrade_fills_missing_lowlat_defaults_preserving_user_overrides(self):
+        # Simulate config-preserving sysupgrade where g100s_wifi_mesh_init is already set
+        # and user customized SSID, key, channel, htmode, txpower, and partial lowlat options.
+        kv = self.factory_wireless()
+        kv.update(
+            {
+                "system.@system[0].g100s_wifi_mesh_init": "1",
+                "wireless.radio1.country": "US",
+                "wireless.radio1.htmode": "EHT80",
+                "wireless.radio1.txpower": "20",
+                "wireless.default_radio1.ssid": "MyHome5G",
+                "wireless.default_radio1.disabled": "0",
+                "wireless.default_radio1.dtim_period": "3",
+                "wireless.default_radio1.uapsd": "1",
+                "wireless.radio1.he_mu_edca_ac_vo_timer": "16",
+                "wireless.radio1.he_mu_edca_ac_be_aifsn": "8",
+            }
+        )
+        out = self.run_96_mesh(kv)
+
+        # User values must never be overwritten
+        self.assertEqual(out["wireless.radio1.country"], "US")
+        self.assertEqual(out["wireless.radio1.htmode"], "EHT80")
+        self.assertEqual(out["wireless.radio1.txpower"], "20")
+        self.assertEqual(out["wireless.default_radio1.ssid"], "MyHome5G")
+        self.assertEqual(out["wireless.default_radio1.disabled"], "0")
+        self.assertEqual(out["wireless.default_radio1.dtim_period"], "3")
+        self.assertEqual(out["wireless.default_radio1.uapsd"], "1")
+        self.assertEqual(out["wireless.radio1.he_mu_edca_ac_vo_timer"], "16")
+        self.assertEqual(out["wireless.radio1.he_mu_edca_ac_be_aifsn"], "8")
+        self.assertNotIn("wireless.radio1.background_radar", out)
+        self.assertEqual(out.get("system.@system[0].g100s_wifi_lowlat_v212"), "1")
+
+        # Only unset HE MU-EDCA keys were populated
+        for key, expected in EXPECTED_RADIO1_MU_EDCA.items():
+            if key in ("wireless.radio1.he_mu_edca_ac_vo_timer", "wireless.radio1.he_mu_edca_ac_be_aifsn"):
+                continue
+            self.assertEqual(out.get(key), expected, key)
+
+        # Canonical uapsd_advertisement_enabled='1' alias is also respected without injecting uapsd='0'
+        kv_alias = self.factory_wireless()
+        kv_alias.update(
+            {
+                "system.@system[0].g100s_wifi_mesh_init": "1",
+                "wireless.default_radio1.uapsd_advertisement_enabled": "1",
+            }
+        )
+        out_alias = self.run_96_mesh(kv_alias)
+        self.assertEqual(out_alias.get("wireless.default_radio1.uapsd_advertisement_enabled"), "1")
+        self.assertNotIn("wireless.default_radio1.uapsd", out_alias)
+        self.assertEqual(out_alias.get("wireless.default_radio1.dtim_period"), "1")
+
+    def test_second_run_is_strictly_idempotent_with_no_wireless_commit(self):
+        run_once, _, write_state, commit_log = self.make_96_mesh_env(self.factory_wireless())
+        first = run_once()
+        self.assertEqual(first.get("system.@system[0].g100s_wifi_lowlat_v212"), "1")
+        self.assertEqual(first.get("wireless.default_radio1.dtim_period"), "1")
+
+        # User later deletes/edits lowlat options and reverts htmode
+        mutated = dict(first)
+        mutated.pop("wireless.default_radio1.dtim_period")
+        mutated.pop("wireless.radio1.he_mu_edca_ac_be_timer")
+        mutated["wireless.default_radio1.uapsd"] = "1"
+        mutated["wireless.radio1.htmode"] = "EHT80"
+        write_state(mutated)
+        commit_log.write_text("", encoding="utf-8")
+
+        second = run_once()
+        self.assertEqual(second, mutated)
+        self.assertEqual(commit_log.read_text(encoding="utf-8").splitlines(), [])
+
+    def test_lowlat_migration_guards_board_staged_band_and_iface_mode(self):
+        # 1. Non-G100 board leaves everything untouched
+        base = self.factory_wireless()
+        out_other = self.run_96_mesh(base, board="other-board")
+        self.assertEqual(out_other, base)
+
+        # 2. Staged uncommitted /tmp/.uci/wireless skips migration and does not set sentinel
+        run_staged, _, _, clog = self.make_96_mesh_env(
+            {**base, "system.@system[0].g100s_wifi_mesh_init": "1"},
+            staged=True,
+        )
+        out_staged = run_staged()
+        self.assertNotIn("system.@system[0].g100s_wifi_lowlat_v212", out_staged)
+        self.assertNotIn("wireless.default_radio1.dtim_period", out_staged)
+        self.assertEqual(clog.read_text(encoding="utf-8").splitlines(), [])
+
+        # 3. radio1 with non-5g band is never touched
+        kv_2g = {**base, "system.@system[0].g100s_wifi_mesh_init": "1", "wireless.radio1.band": "2g"}
+        out_2g = self.run_96_mesh(kv_2g)
+        self.assertNotIn("wireless.radio1.he_mu_edca_ac_vo_aifsn", out_2g)
+        self.assertNotIn("wireless.default_radio1.dtim_period", out_2g)
+        self.assertEqual(out_2g.get("system.@system[0].g100s_wifi_lowlat_v212"), "1")
+
+        # 4. default_radio1 in sta mode skips AP-only dtim_period/uapsd, still tunes radio1 MU-EDCA
+        kv_sta = {**base, "system.@system[0].g100s_wifi_mesh_init": "1", "wireless.default_radio1.mode": "sta"}
+        out_sta = self.run_96_mesh(kv_sta)
+        self.assertEqual(out_sta.get("wireless.radio1.he_mu_edca_ac_vo_aifsn"), "2")
+        self.assertNotIn("wireless.default_radio1.dtim_period", out_sta)
+        self.assertNotIn("wireless.default_radio1.uapsd", out_sta)
+        self.assertEqual(out_sta.get("system.@system[0].g100s_wifi_lowlat_v212"), "1")
 
     def test_lowlat_pins_mt76_tx_threads_to_cpu1_and_skips_cleanly(self):
         subprocess.run(["sh", "-n", str(LOWLAT_INIT)], check=True)

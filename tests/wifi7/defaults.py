@@ -54,6 +54,27 @@ config wifi-iface 'default_radio{i}'
             (cfg / "wireless").write_text(text)
             return text
 
+        expected_lowlat = {
+            "wireless.radio1.he_mu_edca_ac_vo_aifsn": "2",
+            "wireless.radio1.he_mu_edca_ac_vo_ecwmin": "3",
+            "wireless.radio1.he_mu_edca_ac_vo_ecwmax": "4",
+            "wireless.radio1.he_mu_edca_ac_vo_timer": "4",
+            "wireless.radio1.he_mu_edca_ac_vi_aifsn": "3",
+            "wireless.radio1.he_mu_edca_ac_vi_ecwmin": "4",
+            "wireless.radio1.he_mu_edca_ac_vi_ecwmax": "5",
+            "wireless.radio1.he_mu_edca_ac_vi_timer": "4",
+            "wireless.radio1.he_mu_edca_ac_be_aifsn": "6",
+            "wireless.radio1.he_mu_edca_ac_be_ecwmin": "5",
+            "wireless.radio1.he_mu_edca_ac_be_ecwmax": "7",
+            "wireless.radio1.he_mu_edca_ac_be_timer": "8",
+            "wireless.radio1.he_mu_edca_ac_bk_aifsn": "15",
+            "wireless.radio1.he_mu_edca_ac_bk_ecwmin": "6",
+            "wireless.radio1.he_mu_edca_ac_bk_ecwmax": "9",
+            "wireless.radio1.he_mu_edca_ac_bk_timer": "8",
+            "wireless.default_radio1.dtim_period": "1",
+            "wireless.default_radio1.uapsd": "0",
+        }
+
         for board in ("g100s-17n3", "g100p-17n3-256m"):
             initial(board)
             run()
@@ -63,6 +84,9 @@ config wifi-iface 'default_radio{i}'
             for idx in (0, 1):
                 assert get(f"wireless.default_radio{idx}.disabled") == "1"
                 assert get(f"wireless.default_radio{idx}.ssid") == "OpenWrt"
+            for key, val in expected_lowlat.items():
+                assert get(key) == val, f"{board}: {key}"
+            assert get("system.@system[0].g100s_wifi_lowlat_v212") == "1"
             saved = (cfg / "wireless").read_text().replace("EHT160", "EHT80")
             (cfg / "wireless").write_text(saved)
             run()
@@ -74,7 +98,34 @@ config wifi-iface 'default_radio{i}'
             modified = initial().replace(field, value)
             (cfg / "wireless").write_text(modified)
             run()
-            assert (cfg / "wireless").read_text() == modified, field
+            # Part B fresh-flash baseline stays untouched on user-modified configs;
+            # Part C gently populates unset 5 GHz lowlat defaults once.
+            assert get("wireless.radio1.htmode") == "EHT80", field
+            for key, val in expected_lowlat.items():
+                assert get(key) == val, f"{field}: {key}"
+            assert get("system.@system[0].g100s_wifi_lowlat_v212") == "1", field
+            migrated = (cfg / "wireless").read_text()
+            run()
+            assert (cfg / "wireless").read_text() == migrated, field
+
+        # Sysupgrade with user-customized lowlat/txpower preserves every custom setting
+        custom = (
+            initial()
+            .replace("option htmode 'EHT80'", "option htmode 'EHT80'\n option txpower '20'\n option he_mu_edca_ac_be_timer '32'")
+            .replace("option disabled '1'\n", "option disabled '0'\n option dtim_period '3'\n option uapsd '1'\n")
+        )
+        (cfg / "system").write_text("config system\n option g100s_wifi_mesh_init '1'\n")
+        (cfg / "wireless").write_text(custom)
+        run()
+        assert get("wireless.radio1.txpower") == "20"
+        assert get("wireless.radio1.he_mu_edca_ac_be_timer") == "32"
+        assert get("wireless.default_radio1.dtim_period") == "3"
+        assert get("wireless.default_radio1.uapsd") == "1"
+        assert get("wireless.radio1.he_mu_edca_ac_vo_aifsn") == "2"
+        assert get("system.@system[0].g100s_wifi_lowlat_v212") == "1"
+        after_custom = (cfg / "wireless").read_text()
+        run()
+        assert (cfg / "wireless").read_text() == after_custom
         for case in ("unsupported", "multiple", "out-of-band", "legacy", "staged", "other-board"):
             text = initial("other" if case == "other-board" else "g100s-17n3",
                            "EHT80" if case == "unsupported" else "EHT160")

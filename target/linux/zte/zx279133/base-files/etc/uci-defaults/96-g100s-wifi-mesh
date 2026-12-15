@@ -1,12 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Safe first-boot Wi-Fi / roaming defaults for ZTE ZXEN G100S-17N3.
+# Safe first-boot Wi-Fi / roaming defaults for ZTE ZXEN G100S-17N3 / G100P-17N3.
 # Strictly idempotent and sysupgrade-safe:
-#   - Guarded by persistent marker system.@system[0].g100s_wifi_mesh_init
+#   - Guarded by persistent markers system.@system[0].g100s_wifi_mesh_init,
+#     system.@system[0].g100s_mt7996e_mru_init, and system.@system[0].g100s_wifi_lowlat_v212
 #   - Never overwrites user-modified /etc/config/usteer
-#   - Never modifies user-configured /etc/config/wireless (SSID/key/enc/state/country)
-#   - Never auto-enables radios, MLO, 802.11r, or aggressive client kicking
+#   - Never overwrites user-configured /etc/config/wireless (SSID/key/enc/state/country/txpower/lowlat)
+#   - Never auto-enables radios, MLO, 802.11r, background_radar, or aggressive client kicking
 
 [ -r /proc/device-tree/compatible ] || exit 0
 tr '\0' '\n' < /proc/device-tree/compatible | \
@@ -50,8 +51,6 @@ if [ "$(uci -q get system.@system[0].g100s_mt7996e_mru_init)" != "1" ] && \
 	fi
 fi
 
-[ "$(uci -q get system.@system[0].g100s_wifi_mesh_init)" = "1" ] && exit 0
-
 has_ieee80211_phy() {
 	local _phy
 	for _phy in /sys/class/ieee80211/phy*; do
@@ -74,49 +73,22 @@ wifi_detect_running() {
 	(ps w 2>/dev/null || ps 2>/dev/null) | grep -qE '[w]ifi-detect\.uc|[m]ac80211\.uc'
 }
 
-# Part A: Passive-safe usteer defaults (ONLY if /etc/config/usteer is untouched rom default).
-# Options match usteer commit 1d6524c6 shipped in OpenWrt/iStoreOS 25.12:
-#   - LAN-only inter-AP sync (network=lan -> br-lan)
-#   - Quiet syslog (debug_level=1 instead of default verbose 2)
-#   - Zero forced kicking / rejection (assoc/probe/min_snr/roam_scan/roam_trigger/load_kick = 0)
-#   - Polite non-disassociating 802.11v BTM band-steering only (disassociation_imminent=false)
-if [ -f /etc/config/usteer ] && [ -f /rom/etc/config/usteer ] && \
-   cmp -s /etc/config/usteer /rom/etc/config/usteer && \
-   [ "$(uci -q get usteer.@usteer[0])" = "usteer" ]; then
-	uci -q batch <<-EOF
-		set usteer.@usteer[0].enabled='1'
-		set usteer.@usteer[0].network='lan'
-		set usteer.@usteer[0].syslog='1'
-		set usteer.@usteer[0].debug_level='1'
-		set usteer.@usteer[0].local_mode='0'
-		set usteer.@usteer[0].ipv6='0'
-		set usteer.@usteer[0].assoc_steering='0'
-		set usteer.@usteer[0].probe_steering='0'
-		set usteer.@usteer[0].min_connect_snr='0'
-		set usteer.@usteer[0].min_snr='0'
-		set usteer.@usteer[0].roam_scan_snr='0'
-		set usteer.@usteer[0].roam_trigger_snr='0'
-		set usteer.@usteer[0].load_kick_enabled='0'
-		set usteer.@usteer[0].load_balancing_threshold='0'
-		set usteer.@usteer[0].band_steering_interval='120000'
-		set usteer.@usteer[0].band_steering_min_snr='-60'
-		commit usteer
-	EOF
-fi
-
-# Part B: Fresh-flash ONLY /etc/config/wireless RF/roaming baseline.
-# Wait briefly (bounded 5s) for async 10-wifi-detect hotplug after kmodloader loads mt7996e.
-if has_ieee80211_phy && ! has_committed_wifi_device; then
-	_wait=0
-	while [ "$_wait" -lt 5 ]; do
-		has_committed_wifi_device && break
-		sleep 1
-		_wait=$((_wait + 1))
-	done
-	if ! has_any_wifi_device && [ -x /sbin/wifi ] && [ -f /etc/board.json ]; then
-		wifi_detect_running || /sbin/wifi config >/dev/null 2>&1 || true
+_wifi_waited=0
+wait_for_wireless_if_needed() {
+	[ "$_wifi_waited" -eq 1 ] && return 0
+	_wifi_waited=1
+	if has_ieee80211_phy && ! has_committed_wifi_device; then
+		_wait=0
+		while [ "$_wait" -lt 5 ]; do
+			has_committed_wifi_device && break
+			sleep 1
+			_wait=$((_wait + 1))
+		done
+		if ! has_any_wifi_device && [ -x /sbin/wifi ] && [ -f /etc/board.json ]; then
+			wifi_detect_running || /sbin/wifi config >/dev/null 2>&1 || true
+		fi
 	fi
-fi
+}
 
 wireless_is_factory_untouched() {
 	local _dev _iface _val
@@ -195,36 +167,128 @@ factory_eht160() {
 		grep -qx EHT160
 }
 
-if has_committed_wifi_device; then
-	_dev_secs="$(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p')"
-	_iface_secs="$(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p')"
-
-	if wireless_is_factory_untouched "$_dev_secs" "$_iface_secs"; then
-		_w_changed=0
-		for _dev in $_dev_secs; do
-			if factory_eht160 "$_dev"; then
-				uci -q set "wireless.${_dev}.htmode=EHT160" && _w_changed=1
-			fi
-			if [ -z "$(uci -q get "wireless.${_dev}.country")" ]; then
-				uci -q set "wireless.${_dev}.country=CN"
-				_w_changed=1
-			fi
-		done
-		for _iface in $_iface_secs; do
-			if [ -z "$(uci -q get "wireless.${_iface}.ieee80211k")" ]; then
-				uci -q set "wireless.${_iface}.ieee80211k=1"
-				_w_changed=1
-			fi
-			if [ -z "$(uci -q get "wireless.${_iface}.bss_transition")" ]; then
-				uci -q set "wireless.${_iface}.bss_transition=1"
-				_w_changed=1
-			fi
-		done
-		[ "$_w_changed" -eq 1 ] && uci -q commit wireless
+set_wifi_default() {
+	if [ -z "$(uci -q get "$1")" ]; then
+		uci -q set "$1=$2" && _ll_changed=1
 	fi
+}
+
+if [ "$(uci -q get system.@system[0].g100s_wifi_mesh_init)" != "1" ]; then
+	# Part A: Passive-safe usteer defaults (ONLY if /etc/config/usteer is untouched rom default).
+	# Options match usteer commit 1d6524c6 shipped in OpenWrt/iStoreOS 25.12:
+	#   - LAN-only inter-AP sync (network=lan -> br-lan)
+	#   - Quiet syslog (debug_level=1 instead of default verbose 2)
+	#   - Zero forced kicking / rejection (assoc/probe/min_snr/roam_scan/roam_trigger/load_kick = 0)
+	#   - Polite non-disassociating 802.11v BTM band-steering only (disassociation_imminent=false)
+	if [ -f /etc/config/usteer ] && [ -f /rom/etc/config/usteer ] && \
+	   cmp -s /etc/config/usteer /rom/etc/config/usteer && \
+	   [ "$(uci -q get usteer.@usteer[0])" = "usteer" ]; then
+		uci -q batch <<-EOF
+			set usteer.@usteer[0].enabled='1'
+			set usteer.@usteer[0].network='lan'
+			set usteer.@usteer[0].syslog='1'
+			set usteer.@usteer[0].debug_level='1'
+			set usteer.@usteer[0].local_mode='0'
+			set usteer.@usteer[0].ipv6='0'
+			set usteer.@usteer[0].assoc_steering='0'
+			set usteer.@usteer[0].probe_steering='0'
+			set usteer.@usteer[0].min_connect_snr='0'
+			set usteer.@usteer[0].min_snr='0'
+			set usteer.@usteer[0].roam_scan_snr='0'
+			set usteer.@usteer[0].roam_trigger_snr='0'
+			set usteer.@usteer[0].load_kick_enabled='0'
+			set usteer.@usteer[0].load_balancing_threshold='0'
+			set usteer.@usteer[0].band_steering_interval='120000'
+			set usteer.@usteer[0].band_steering_min_snr='-60'
+			commit usteer
+		EOF
+	fi
+
+	# Part B: Fresh-flash ONLY /etc/config/wireless RF/roaming baseline.
+	# Wait briefly (bounded 5s) for async 10-wifi-detect hotplug after kmodloader loads mt7996e.
+	wait_for_wireless_if_needed
+
+	if has_committed_wifi_device; then
+		_dev_secs="$(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p')"
+		_iface_secs="$(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p')"
+
+		if wireless_is_factory_untouched "$_dev_secs" "$_iface_secs"; then
+			_w_changed=0
+			for _dev in $_dev_secs; do
+				if factory_eht160 "$_dev"; then
+					uci -q set "wireless.${_dev}.htmode=EHT160" && _w_changed=1
+				fi
+				if [ -z "$(uci -q get "wireless.${_dev}.country")" ]; then
+					uci -q set "wireless.${_dev}.country=CN"
+					_w_changed=1
+				fi
+			done
+			for _iface in $_iface_secs; do
+				if [ -z "$(uci -q get "wireless.${_iface}.ieee80211k")" ]; then
+					uci -q set "wireless.${_iface}.ieee80211k=1"
+					_w_changed=1
+				fi
+				if [ -z "$(uci -q get "wireless.${_iface}.bss_transition")" ]; then
+					uci -q set "wireless.${_iface}.bss_transition=1"
+					_w_changed=1
+				fi
+			done
+			[ "$_w_changed" -eq 1 ] && uci -q commit wireless
+		fi
+	fi
+
+	uci -q set system.@system[0].g100s_wifi_mesh_init='1'
+	uci -q commit system
 fi
 
-uci -q set system.@system[0].g100s_wifi_mesh_init='1'
-uci -q commit system
+# Part C: One-time gentle migration for G100S/G100P 5 GHz low-latency defaults.
+# Compatible with both fresh installs (runs after Part B) and config-preserving
+# sysupgrades (runs even when g100s_wifi_mesh_init is already set). Only populates
+# unset options on 5 GHz radio1 and AP default_radio1; never overwrites user
+# customizations (dtim_period, uapsd, he_mu_edca_*, txpower) and never enables
+# background_radar.
+if [ "$(uci -q get system.@system[0].g100s_wifi_lowlat_v212)" != "1" ]; then
+	wait_for_wireless_if_needed
+	if has_committed_wifi_device; then
+		_ll_changed=0
+		if [ "$(uci -q get wireless.radio1)" = "wifi-device" ] && \
+		   [ "$(uci -q get wireless.radio1.band)" = "5g" ]; then
+			# Monotonic VO < VI < BE < BK HE MU-EDCA (verified on 160 MHz EHT).
+			set_wifi_default wireless.radio1.he_mu_edca_ac_vo_aifsn 2
+			set_wifi_default wireless.radio1.he_mu_edca_ac_vo_ecwmin 3
+			set_wifi_default wireless.radio1.he_mu_edca_ac_vo_ecwmax 4
+			set_wifi_default wireless.radio1.he_mu_edca_ac_vo_timer 4
+			set_wifi_default wireless.radio1.he_mu_edca_ac_vi_aifsn 3
+			set_wifi_default wireless.radio1.he_mu_edca_ac_vi_ecwmin 4
+			set_wifi_default wireless.radio1.he_mu_edca_ac_vi_ecwmax 5
+			set_wifi_default wireless.radio1.he_mu_edca_ac_vi_timer 4
+			set_wifi_default wireless.radio1.he_mu_edca_ac_be_aifsn 6
+			set_wifi_default wireless.radio1.he_mu_edca_ac_be_ecwmin 5
+			set_wifi_default wireless.radio1.he_mu_edca_ac_be_ecwmax 7
+			set_wifi_default wireless.radio1.he_mu_edca_ac_be_timer 8
+			set_wifi_default wireless.radio1.he_mu_edca_ac_bk_aifsn 15
+			set_wifi_default wireless.radio1.he_mu_edca_ac_bk_ecwmin 6
+			set_wifi_default wireless.radio1.he_mu_edca_ac_bk_ecwmax 9
+			set_wifi_default wireless.radio1.he_mu_edca_ac_bk_timer 8
+
+			if [ "$(uci -q get wireless.default_radio1)" = "wifi-iface" ] && \
+			   [ "$(uci -q get wireless.default_radio1.device)" = "radio1" ]; then
+				case "$(uci -q get wireless.default_radio1.mode)" in
+				""|ap)
+					set_wifi_default wireless.default_radio1.dtim_period 1
+					if [ -z "$(uci -q get wireless.default_radio1.uapsd)" ] && \
+					   [ -z "$(uci -q get wireless.default_radio1.uapsd_advertisement_enabled)" ]; then
+						uci -q set wireless.default_radio1.uapsd='0' && _ll_changed=1
+					fi
+					;;
+				esac
+			fi
+		fi
+		if [ "$_ll_changed" -eq 0 ] || uci -q commit wireless; then
+			uci -q set system.@system[0].g100s_wifi_lowlat_v212='1'
+			uci -q commit system
+		fi
+	fi
+fi
 
 exit 0

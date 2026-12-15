@@ -1211,8 +1211,8 @@ int main(void)
             compile_run(work, PRE + aql() + '#define __mt76_tx_queue_skb queue_stub\n' +
                         funcs + cases)
 
-    def test_patch232_all_tids_prefer_awake_5g_and_patch900_rx_reorder(self):
-        """Always-on host regression test for P0-2 (patch 232) and P0-4 (patch 900)."""
+    def test_patch232_all_tids_prefer_awake_5g_and_patch900_removed(self):
+        """Always-on host regression test for P0-2 (patch 232) and removal of patch 900."""
         p232 = (PATCHES / '232-mt76-mt7996-mlo-asymmetric-ps-and-link-select.patch').read_text()
         self.assertNotIn('tid % 2) ? low_id : high_id', p232)
         added_mac = '\n'.join(
@@ -1280,29 +1280,16 @@ int main(void)
 }
 """
         p900_path = MT76 / 'patches/900-mt76-reduce-rx-reorder-timeout.patch'
-        self.assertTrue(p900_path.is_file(), f'Missing {p900_path}')
-        p900 = p900_path.read_text()
-        self.assertIn('--- a/agg-rx.c', p900)
-        self.assertIn('+++ b/agg-rx.c', p900)
-        self.assertIn('-	return HZ / (tidno >= 4 ? 25 : 10);', p900)
-        self.assertIn('+	return HZ / 25;', p900)
-        agg_body = '\n'.join(
-            ln[1:] for ln in p900.split('@@ -6,10 +6,11 @@', 1)[1].splitlines()
-            if ln.startswith((' ', '+'))
-        )
-        agg_prog = (
-            '#include <assert.h>\n#include <stdint.h>\ntypedef uint8_t u8;\n'
-            '#define HZ 250\n'
-            + agg_body.split('static void', 1)[0]
-            + '\nint main(void) {\n'
-            '    for (u8 tid = 0; tid < 8; tid++)\n'
-            '        assert(mt76_aggr_tid_to_timeo(tid) == HZ / 25);\n'
-            '    return 0;\n}\n'
-        )
+        self.assertFalse(p900_path.exists(), f'Removed patch must not exist: {p900_path}')
+        for patch in (MT76 / 'patches').glob('*.patch'):
+            self.assertNotIn(
+                'mt76_aggr_tid_to_timeo',
+                patch.read_text(),
+                f'Upstream mt76 RX BA reorder timeout must stay unaltered ({patch.name})',
+            )
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             compile_run(work, PRE + funcs + driver_test)
-            compile_run(work, agg_prog)
 
 
 if __name__ == '__main__':
