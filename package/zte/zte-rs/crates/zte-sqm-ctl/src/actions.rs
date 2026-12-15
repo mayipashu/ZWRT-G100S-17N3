@@ -577,10 +577,45 @@ pub fn cmd_apply_policy(io: &dyn CtlIo, notify_procd: bool) -> i32 {
         }
     }
 
+    // 0. Build OAF/DPI & kernel SQM command payload BEFORE mutating hardware shapers/schedulers
+    let (tz_min, lt) = io.tz_offset_minutes();
+    let pols = collect_uci_mac_policies(&doc, lt.wday, lt.hour * 60 + lt.min);
+    let (eff, has_block) = dedup_effective_mac_policies(&pols);
+
+    let en_oaf = params.is_smart && wan.get_bool("enable_oaf_sigs", true);
+    let en_cust = params.is_smart && wan.get_bool("enable_custom_oaf", true);
+    let en_dns = params.is_smart && wan.get_bool("enable_dns_sets", true);
+    let mut dns_buf = String::with_capacity(4096);
+    let mut oaf_ok = true;
+
     let mut err = 0i32;
+    let mut kcmd = {
+        let mut stderr_cb = |msg: &str| io.write_stderr(msg);
+        build_apply_kcmd_prefix(&doc, wan, &params, &wan_l3, tz_min, &pols, &mut stderr_cb)
+    };
+    {
+        let mut oaf_cmd = String::with_capacity(4096);
+        match oaf_build_sqm_cmds(io, None, en_oaf, None, en_cust, &mut oaf_cmd, Some(&mut dns_buf))
+        {
+            Ok(_) => {
+                if !oaf_cmd.is_empty() {
+                    kcmd.push_str(&oaf_cmd);
+                }
+            }
+            Err(oaf_err) => {
+                oaf_ok = false;
+                io.write_stderr(&format!(
+                    "sqm-npu-ctl: OAF rule build failed ({}), preserving active kernel DPI rules\n",
+                    errno_desc(oaf_err)
+                ));
+                err = 1;
+            }
+        }
+        unsafe { secure_zero(oaf_cmd.as_bytes_mut()) };
+    }
 
     // 1. Stage WAN upload shaper, Q0 safety cap, and Q0..Q7 scheduler BEFORE enabling SQM
-    if !wan_phys.is_empty() {
+    if err == 0 && !wan_phys.is_empty() {
         let mut op = zte_npu_qos_op_req {
             version: ZTE_NPU_CTL_VERSION,
             queue: 8,
@@ -732,50 +767,16 @@ pub fn cmd_apply_policy(io: &dyn CtlIo, notify_procd: bool) -> i32 {
     }
 
     // 3. Stage OAF rules, whitelist & MAC time-window rules into kernel BEFORE enabling nf_sqm
-    let (tz_min, lt) = io.tz_offset_minutes();
-    let pols = collect_uci_mac_policies(&doc, lt.wday, lt.hour * 60 + lt.min);
-    let (eff, has_block) = dedup_effective_mac_policies(&pols);
-
-    let en_oaf = params.is_smart && wan.get_bool("enable_oaf_sigs", true);
-    let en_cust = params.is_smart && wan.get_bool("enable_custom_oaf", true);
-    let en_dns = params.is_smart && wan.get_bool("enable_dns_sets", true);
-    let mut dns_buf = String::with_capacity(4096);
-    let mut oaf_ok = true;
-
     if err == 0 {
-        let mut stderr_cb = |msg: &str| io.write_stderr(msg);
-        let mut kcmd =
-            build_apply_kcmd_prefix(&doc, wan, &params, &wan_l3, tz_min, &pols, &mut stderr_cb);
-        let mut oaf_cmd = String::with_capacity(4096);
-        match oaf_build_sqm_cmds(io, None, en_oaf, None, en_cust, &mut oaf_cmd, Some(&mut dns_buf))
-        {
-            Ok(_) => {
-                if !oaf_cmd.is_empty() {
-                    kcmd.push_str(&oaf_cmd);
-                }
-            }
-            Err(oaf_err) => {
-                oaf_ok = false;
-                io.write_stderr(&format!(
-                    "sqm-npu-ctl: OAF rule build failed ({}), preserving active kernel DPI rules\n",
-                    errno_desc(oaf_err)
-                ));
-                err = 1;
-            }
+        if let Err(rc) = io.sqm_cmd(&kcmd) {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: kernel sqm config failed: {}\n",
+                errno_desc(rc)
+            ));
+            err = 1;
         }
-        unsafe { secure_zero(oaf_cmd.as_bytes_mut()) };
-
-        if err == 0 {
-            if let Err(rc) = io.sqm_cmd(&kcmd) {
-                io.write_stderr(&format!(
-                    "sqm-npu-ctl: kernel sqm config failed: {}\n",
-                    errno_desc(rc)
-                ));
-                err = 1;
-            }
-        }
-        unsafe { secure_zero(kcmd.as_bytes_mut()) };
     }
+    unsafe { secure_zero(kcmd.as_bytes_mut()) };
 
     // 4. Single-transaction atomic `nft -f -`
     let gf_path = io.resolve_path(MAC_GUARD_FLAG_PATH);
@@ -889,6 +890,34 @@ pub fn cmd_apply_policy(io: &dyn CtlIo, notify_procd: bool) -> i32 {
     }
 
     if err != 0 && !was_sqm_enabled {
+        // Explicit rollback of Step 1/2 staged WAN/LAN shapers & schedulers before full stop cleanup,
+        // ensuring zero half-configured weights/caps even if GET_QOS_STATUS misses a port.
+        if !wan_phys.is_empty() {
+            let mut rop = zte_npu_qos_op_req {
+                version: ZTE_NPU_CTL_VERSION,
+                op: ZTE_NPU_QOS_OP_CLEAR_SHAPER,
+                queue: 8,
+                ..Default::default()
+            };
+            copy_str_to_buf(&mut rop.ifname, &wan_phys);
+            let _ = io.ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &mut rop as *mut _ as *mut c_void, true);
+            rop.queue = 0;
+            let _ = io.ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &mut rop as *mut _ as *mut c_void, true);
+            rop.op = ZTE_NPU_QOS_OP_CLEAR_SCHED;
+            let _ = io.ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &mut rop as *mut _ as *mut c_void, true);
+        }
+        for lp in &lan_ports {
+            let mut rop = zte_npu_qos_op_req {
+                version: ZTE_NPU_CTL_VERSION,
+                op: ZTE_NPU_QOS_OP_CLEAR_SHAPER,
+                queue: 8,
+                ..Default::default()
+            };
+            copy_str_to_buf(&mut rop.ifname, lp);
+            let _ = io.ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &mut rop as *mut _ as *mut c_void, true);
+            rop.op = ZTE_NPU_QOS_OP_CLEAR_SCHED;
+            let _ = io.ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &mut rop as *mut _ as *mut c_void, true);
+        }
         let _ = cmd_stop_policy(io);
         return err;
     }

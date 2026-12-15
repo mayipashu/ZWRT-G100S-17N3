@@ -741,10 +741,18 @@ pub fn parse_ipv6_neigh_text(text: &str, cap: usize) -> Vec<ArpEntry> {
         if !ip_s.contains(':') {
             continue;
         }
-        if ip_s.len() >= 5 && ip_s[..5].eq_ignore_ascii_case("fe80:") {
+        if ip_s
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"fe80:"))
+        {
             continue;
         }
-        if ip_s.len() >= 2 && ip_s[..2].eq_ignore_ascii_case("ff") {
+        if ip_s
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"ff"))
+        {
             continue;
         }
         if Ipv6Addr::from_str(ip_s).is_err() {

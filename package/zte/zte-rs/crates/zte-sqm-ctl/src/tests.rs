@@ -1725,3 +1725,56 @@ fn test_ipv6_connections_and_remaining_cli_subcommands() {
     assert!(all_cmds.contains("flow-cap del 3\n"));
     assert!(all_cmds.contains("flow-cap clear\n"));
 }
+
+#[test]
+fn test_apply_step3_failure_rolls_back_wan_and_lan_qos_and_parses_shipped_custom_oaf() {
+    let tmp = TempRoot::new("sqm_step3_rollback");
+    tmp.write(
+        "/etc/config/sqm-npu",
+        b"config wan 'wan'\n\
+          \toption enabled '1'\n\
+          \toption wan_ifname 'pon'\n\
+          \toption upload '46080'\n\
+          \toption download '500000'\n\
+          \toption profile 'smart'\n\
+          \toption wan_weights '245760 65536 65536 16384 16384 16384 4096 1536'\n\
+          \toption enable_custom_oaf '1'\n",
+    );
+
+    // Copy real shipped custom_oaf.cfg (with Chinese '# 扩展' comment) into sysroot.
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let shipped_cfg = manifest_dir.join("../../../sqm-npu-policy/files/custom_oaf.cfg");
+    let raw_cfg = fs::read(&shipped_cfg).expect("read shipped custom_oaf.cfg");
+    tmp.write(ZTE_CUSTOM_OAF_DEFAULT_PATH, &raw_cfg);
+
+    let io = MockCtlIo::new(&tmp.dir);
+    // Simulate Step 3 kernel sqm_cmd failing while SQM was previously disabled (and GET_QOS_STATUS returns ENOENT).
+    io.state.lock().unwrap().fail_sqm_cmd = true;
+
+    let rc = run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "reload"]));
+    assert_ne!(rc, 0, "Step 3 failure must return non-zero");
+
+    let ops = io.state.lock().unwrap().qos_ops.clone();
+    let has_clear_port_shaper = ops.iter().any(|op| {
+        op.op == zte_sys::uapi_npu::ZTE_NPU_QOS_OP_CLEAR_SHAPER
+            && op.queue == 8
+            && cstr_from_buf(&op.ifname) == "pon"
+    });
+    let has_clear_q0_shaper = ops.iter().any(|op| {
+        op.op == zte_sys::uapi_npu::ZTE_NPU_QOS_OP_CLEAR_SHAPER
+            && op.queue == 0
+            && cstr_from_buf(&op.ifname) == "pon"
+    });
+    let has_clear_sched = ops.iter().any(|op| {
+        op.op == zte_sys::uapi_npu::ZTE_NPU_QOS_OP_CLEAR_SCHED && cstr_from_buf(&op.ifname) == "pon"
+    });
+    let has_disable_flags = ops.iter().any(|op| {
+        op.op == ZTE_NPU_QOS_OP_SET_FLAGS
+            && (op.flags_mask & ZTE_NPU_QOS_F_SQM_ENABLED) != 0
+            && (op.flags_val & ZTE_NPU_QOS_F_SQM_ENABLED) == 0
+    });
+    assert!(has_clear_port_shaper, "must roll back WAN port shaper");
+    assert!(has_clear_q0_shaper, "must roll back WAN Q0 cap");
+    assert!(has_clear_sched, "must roll back WAN scheduler weights");
+    assert!(has_disable_flags, "must ensure SQM hardware flag stays disabled");
+}

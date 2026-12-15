@@ -440,7 +440,10 @@ fn subspec_head_matches(s: &str) -> bool {
     }
     const KWS: [&str; 7] = ["tcp_udp", "tcp/udp", "tcp", "udp", "any", "0", "*"];
     for kw in KWS {
-        if t.len() >= kw.len() && t[..kw.len()].eq_ignore_ascii_case(kw) {
+        if t.as_bytes()
+            .get(..kw.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(kw.as_bytes()))
+        {
             let after = t[kw.len()..].trim_start();
             if after.starts_with(';') {
                 return after.bytes().filter(|&b| b == b';').count() >= 5;
@@ -666,14 +669,15 @@ fn parse_custom_oaf_text(
             continue;
         }
         if line.starts_with('#') {
-            let rest_opt = if line.len() > 6
-                && line[..6].eq_ignore_ascii_case("#class")
-                && line.as_bytes()[6].is_ascii_whitespace()
+            let lb = line.as_bytes();
+            let rest_opt = if lb.len() > 6
+                && lb[..6].eq_ignore_ascii_case(b"#class")
+                && lb[6].is_ascii_whitespace()
             {
                 Some(line[6..].trim())
-            } else if line.len() > 9
-                && line[..9].eq_ignore_ascii_case("#category")
-                && line.as_bytes()[9].is_ascii_whitespace()
+            } else if lb.len() > 9
+                && lb[..9].eq_ignore_ascii_case(b"#category")
+                && lb[9].is_ascii_whitespace()
             {
                 Some(line[9..].trim())
             } else {

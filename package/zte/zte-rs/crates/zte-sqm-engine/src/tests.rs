@@ -1426,3 +1426,57 @@ fn test_pon_calibrate_gn28l95_ascii_ux3360_bob_cfg_and_cli() {
         0
     );
 }
+
+#[test]
+fn test_real_shipped_custom_oaf_cfg_utf8_no_panic() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let shipped_cfg = manifest_dir.join("../../../sqm-npu-policy/files/custom_oaf.cfg");
+    let raw_shipped =
+        fs::read_to_string(&shipped_cfg).expect("shipped sqm-npu-policy/files/custom_oaf.cfg must exist");
+    assert!(
+        raw_shipped.contains("# 扩展"),
+        "shipped custom_oaf.cfg should contain the Chinese '# 扩展' comment that triggered byte-index-6 panic"
+    );
+
+    let tmp = TempDirGuard::new("oaf_real_cfg");
+    let cfg_dst = tmp.path().join("etc/sqm-npu/custom_oaf.cfg");
+    fs::create_dir_all(cfg_dst.parent().unwrap()).unwrap();
+    fs::write(&cfg_dst, &raw_shipped).unwrap();
+
+    // 1. Default shipped custom_oaf.cfg must parse cleanly with zero panic.
+    let built_default = build_sqm_cmds_with_root(
+        Some(tmp.path()),
+        Some("/usr/share/sqm-npu/oaf.db"),
+        true,
+        Some("/etc/sqm-npu/custom_oaf.cfg"),
+        true,
+        false,
+    )
+    .expect("shipped custom_oaf.cfg must build without error or panic");
+    assert!(built_default.cmd_text.contains("domain clear\nsig clear\n"));
+
+    // 2. Uncommented Chinese #class / #category / app names / Chinese subspec text must all parse safely.
+    let active_cfg = format!(
+        "{raw_shipped}\n\
+         # 扩展中文边界测试\n\
+         # 分类中文边界测试\n\
+         #class 游戏对战 @game\n\
+         5001 自建帕鲁服务器:[udp;;8211;;;] @game\n\
+         #category 影音流媒 @q3\n\
+         5002 家庭NAS影院:[tcp;;8096,8920;emby.lan;;] @q3\n\
+         5003 中文子段测试:[tcp;;1234;;;],[中文协议;1;2;3;4;5;6] @q2\n"
+    );
+    fs::write(&cfg_dst, &active_cfg).unwrap();
+    let built_active = build_sqm_cmds_with_root(
+        Some(tmp.path()),
+        Some("/usr/share/sqm-npu/oaf.db"),
+        true,
+        Some("/etc/sqm-npu/custom_oaf.cfg"),
+        true,
+        false,
+    )
+    .expect("active Chinese custom_oaf.cfg must build cleanly");
+    assert!(built_active.stats.custom_sigs >= 2);
+    assert!(built_active.cmd_text.contains("8211"));
+    assert!(built_active.cmd_text.contains("emby.lan"));
+}

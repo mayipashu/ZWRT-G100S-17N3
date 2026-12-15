@@ -204,11 +204,21 @@ pub fn resolve_mode_and_crypto(ctx: &PondCtx, esc: &OmciMe) -> (EnhRowMode, EscC
     }
 
     if (cap & 0x02) != 0
-        && ((cap & 0x01) == 0 || ctx.olt_vendor_id.len() >= 4 && ctx.olt_vendor_id[..4].eq_ignore_ascii_case("HWTC"))
+        && ((cap & 0x01) == 0
+            || ctx
+                .olt_vendor_id
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"HWTC")))
     {
         return (EnhRowMode::ItuHmacSha256, EscCrypto::HmacSha256);
     }
-    if ctx.olt_vendor_id.len() >= 4 && ctx.olt_vendor_id[..4].eq_ignore_ascii_case("ZTEG") {
+    if ctx
+        .olt_vendor_id
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"ZTEG"))
+    {
         return (EnhRowMode::Zte17, EscCrypto::AesCmac128);
     }
     (EnhRowMode::Itu16, EscCrypto::AesCmac128)

@@ -383,7 +383,11 @@ pub struct RtspUrl {
 }
 
 pub fn parse_rtsp_url(raw: &str) -> Option<RtspUrl> {
-    let p = if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("rtsp://") {
+    let p = if raw
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"rtsp://"))
+    {
         &raw[7..]
     } else {
         raw.strip_prefix('/').unwrap_or(raw)
@@ -482,14 +486,26 @@ pub fn extract_sdp_control_uri(sdp: &str, base_uri: &str) -> Option<String> {
     if ctrl.is_empty() || ctrl.len() >= 256 || ctrl.starts_with('*') {
         return None;
     }
-    if ctrl.len() >= 7 && ctrl[..7].eq_ignore_ascii_case("rtsp://") {
+    if ctrl
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"rtsp://"))
+    {
         let mut s = ctrl.to_string();
-        s.truncate(511);
+        let mut n = s.len().min(511);
+        while n > 0 && !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        s.truncate(n);
         Some(s)
     } else {
         let base = base_uri.split('?').next().unwrap_or(base_uri);
         let mut s = format!("{base}/{ctrl}");
-        s.truncate(511);
+        let mut n = s.len().min(511);
+        while n > 0 && !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        s.truncate(n);
         Some(s)
     }
 }

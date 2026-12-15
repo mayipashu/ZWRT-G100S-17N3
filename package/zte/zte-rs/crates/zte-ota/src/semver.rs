@@ -179,7 +179,7 @@ pub fn extract_zwrt_version(text: &str) -> Option<SemVer> {
             continue;
         }
         // Check ZWRT-X.Y.Z (case-insensitive prefix)
-        if tok.len() > 5 && tok[..5].eq_ignore_ascii_case("zwrt-") {
+        if tok.as_bytes().len() > 5 && tok.as_bytes()[..5].eq_ignore_ascii_case(b"zwrt-") {
             if let Ok(v) = SemVer::parse(&tok[5..]) {
                 return Some(v);
             }

@@ -30,7 +30,11 @@ where
         format_status_json(ctx)
     } else if cmd.eq_ignore_ascii_case("DATAPATH") {
         format_datapath_json(ctx)
-    } else if cmd.len() >= 6 && cmd[..6].eq_ignore_ascii_case("EVENTS") {
+    } else if cmd
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"EVENTS"))
+    {
         let after = if cmd.len() > 6 && cmd.as_bytes()[6] == b' ' {
             cmd[7..].trim().parse::<u32>().unwrap_or(0)
         } else {
