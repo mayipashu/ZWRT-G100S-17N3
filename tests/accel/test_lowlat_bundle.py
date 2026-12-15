@@ -17,7 +17,9 @@ ZTE_CORE_SRC = ROOT / "package/zte/zte-core/src"
 ZTE_CORE_MK = ROOT / "package/zte/zte-core/Makefile"
 LOWLAT_INIT = ROOT / "target/linux/zte/zx279133/base-files/etc/init.d/g100s-lowlat"
 HOTPLUG_FW4 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/net/99-zte-wifi-fw4"
+HOTPLUG_IEEE80211 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/ieee80211/99-g100s-lowlat"
 DEFAULTS_95 = ROOT / "target/linux/zte/zx279133/base-files/etc/uci-defaults/95-g100s-17n3-defaults"
+CPUPIN_RS = ROOT / "package/zte/zte-rs/crates/zte-npu-ctl/src/cpupin.rs"
 PATCH_428 = ROOT / "target/linux/zte/patches-7.3/428-net-zx279133-wifi-woe-offload.patch"
 
 
@@ -146,7 +148,7 @@ class LowlatBundleTest(unittest.TestCase):
                 self.assertEqual(bad.returncode, 2, f"Expected rc=2 for {bad_args}, got {bad.returncode}")
 
     def test_scripts_syntax_and_permissions(self):
-        for script in (LOWLAT_INIT, HOTPLUG_FW4, DEFAULTS_95):
+        for script in (LOWLAT_INIT, HOTPLUG_FW4, HOTPLUG_IEEE80211, DEFAULTS_95):
             self.assertTrue(script.is_file(), f"Missing script: {script}")
             mode = stat.S_IMODE(script.stat().st_mode)
             self.assertEqual(mode, 0o755, f"Expected 0755 on {script}, got {oct(mode)}")
@@ -198,9 +200,27 @@ class LowlatBundleTest(unittest.TestCase):
     def test_hotplug_defaults_and_hardware_wmm_invariants(self):
         hotplug = HOTPLUG_FW4.read_text(encoding="utf-8")
         self.assertIn("*zx279133-pon*)", hotplug)
+        self.assertIn("*mt7996e*)", hotplug)
         self.assertIn("zte_wifi_set_irq_mask \"$irq\" 1", hotplug)
         self.assertIn("/etc/init.d/g100s-lowlat enabled", hotplug)
         self.assertIn("/etc/init.d/g100s-lowlat reload", hotplug)
+        # Ensure g100s-lowlat reload runs AFTER fw4 reload and has delayed re-apply
+        # to defeat procd packet_steering resetting mt76-tx affinity.
+        fw4_pos = hotplug.index("fw4 reload")
+        post_reload_pos = hotplug.index("zte_wifi_reload_lowlat", fw4_pos)
+        self.assertGreater(post_reload_pos, fw4_pos)
+        self.assertIn("sleep 6", hotplug[post_reload_pos:])
+
+        ieee_hotplug = HOTPLUG_IEEE80211.read_text(encoding="utf-8")
+        self.assertIn("add|change)", ieee_hotplug)
+        self.assertIn("/etc/init.d/g100s-lowlat enabled", ieee_hotplug)
+        self.assertIn("/etc/init.d/g100s-lowlat reload", ieee_hotplug)
+
+        cpupin_rs = CPUPIN_RS.read_text(encoding="utf-8")
+        self.assertIn("--kthread-only", cpupin_rs)
+        self.assertIn("is_proc_kthread", cpupin_rs)
+        self.assertIn("strip_suffix('*')", cpupin_rs)
+        self.assertIn("test_prefix_wildcard_and_kthread_only_mt76_tx", cpupin_rs)
 
         defaults = DEFAULTS_95.read_text(encoding="utf-8")
         self.assertIn("/etc/init.d/g100s-lowlat enable", defaults)
@@ -220,6 +240,72 @@ class LowlatBundleTest(unittest.TestCase):
         p428 = PATCH_428.read_text(encoding="utf-8")
         self.assertIn("wifi_wmm_qos = true;", p428)
         self.assertIn("movi r25[5:0], 0x20 (q2 -> AC_VI CS4)", p428)
+
+    def test_lowlat_wifi_threads_prefers_zte_core_and_falls_back_to_taskset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = root / "proc"
+            bin_dir = root / "bin"
+            proc.mkdir()
+            bin_dir.mkdir()
+            (proc / "cpuinfo").write_text("processor\t: 0\nprocessor\t: 1\n", encoding="utf-8")
+            _mk_proc(proc, 3794, "mt76-tx phy0", b"", [3794])
+            _mk_proc(proc, 3795, "mt76-tx-user", b"/usr/bin/mt76-tx-user\0", [3795])
+
+            zc_log = root / "zte-core.log"
+            ts_log = root / "taskset.log"
+            zc = bin_dir / "zte-core"
+            zc.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{zc_log}"\nexit 0\n', encoding="utf-8")
+            zc.chmod(0o755)
+            ts = bin_dir / "taskset"
+            ts.write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{ts_log}"\n'
+                'case "$2" in 0x*) exit 0;; esac\n'
+                '[ "${REQUIRE_HEX:-0}" = "1" ] && exit 1\nexit 0\n',
+                encoding="utf-8",
+            )
+            ts.chmod(0o755)
+            env = dict(os.environ, PATH=f"{bin_dir}:/usr/bin:/bin")
+
+            # 1) Primary zte-core cpupin path pins CPU1 and restores all without invoking taskset
+            subprocess.run(
+                [
+                    "sh",
+                    "-c",
+                    f'LOWLAT_PROC_ROOT="{proc}"\nLOWLAT_ZTE_CORE="{zc}"\n'
+                    f'. "{LOWLAT_INIT}"\nlowlat_pin_wifi_threads 2\nlowlat_pin_wifi_threads all\n',
+                ],
+                env=env,
+                check=True,
+            )
+            self.assertEqual(
+                zc_log.read_text(encoding="utf-8").splitlines(),
+                [
+                    f"cpupin --proc-root {proc} --cpu 1 --kthread-only --comm mt76-tx*",
+                    f"cpupin --proc-root {proc} --cpu all --kthread-only --comm mt76-tx*",
+                ],
+            )
+            self.assertFalse(ts_log.exists())
+
+            # 2) Older zte-core returning non-zero falls back cleanly to taskset (including 0x retry)
+            zc_fail = bin_dir / "zte-core-old"
+            zc_fail.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+            zc_fail.chmod(0o755)
+            env_hex = dict(env, REQUIRE_HEX="1")
+            subprocess.run(
+                [
+                    "sh",
+                    "-c",
+                    f'LOWLAT_PROC_ROOT="{proc}"\nLOWLAT_ZTE_CORE="{zc_fail}"\n'
+                    f'. "{LOWLAT_INIT}"\nlowlat_pin_wifi_threads 2\n',
+                ],
+                env=env_hex,
+                check=True,
+            )
+            self.assertEqual(
+                ts_log.read_text(encoding="utf-8").splitlines(),
+                ["-p 2 3794", "-p 0x2 3794"],
+            )
 
 
 if __name__ == "__main__":

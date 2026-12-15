@@ -18,7 +18,7 @@ use zte_sys::libc_ffi::{cpu_set_t, pid_t, ESRCH, PRIO_PROCESS};
 pub const CPUPIN_MAX_NAMES: usize = 64;
 pub const CPUPIN_NAME_LEN: usize = 64;
 
-const CPUPIN_USAGE: &str = "Usage: zte-core cpupin --comm <name1,name2,...> [--cpu <N|all>] [--nice <-20..19>] [--proc-root <dir>] [--dry-run] [--verbose]\n";
+const CPUPIN_USAGE: &str = "Usage: zte-core cpupin --comm <name1,name2,...> [--cpu <N|all>] [--nice <-20..19>] [--kthread-only] [--proc-root <dir>] [--dry-run] [--verbose]\n";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CpupinCfg {
@@ -26,6 +26,7 @@ pub struct CpupinCfg {
     pub target_cpu: i32,
     pub set_nice: bool,
     pub nice_val: i32,
+    pub kthread_only: bool,
     pub dry_run: bool,
     pub verbose: bool,
     pub proc_root: String,
@@ -40,6 +41,7 @@ impl Default for CpupinCfg {
             target_cpu: 0,
             set_nice: false,
             nice_val: 0,
+            kthread_only: false,
             dry_run: false,
             verbose: false,
             proc_root: "/proc".to_string(),
@@ -68,7 +70,9 @@ pub fn is_numeric_name(s: &str) -> bool {
 }
 
 /// Parses a comma-separated list of process names into `cfg.names`.
-/// Rejects empty tokens (including trailing commas), names >= 64 bytes, or > 64 total names.
+/// Supports an optional trailing `*` prefix wildcard (e.g. `mt76-tx*`), while
+/// rejecting bare `*`, non-trailing `*`, empty tokens (including trailing commas),
+/// names >= 64 bytes, or > 64 total names.
 pub fn add_comm_list(cfg: &mut CpupinCfg, list: &str) -> bool {
     if list.is_empty() {
         return false;
@@ -77,13 +81,28 @@ pub fn add_comm_list(cfg: &mut CpupinCfg, list: &str) -> bool {
         if part.is_empty() || part.len() >= CPUPIN_NAME_LEN || cfg.names.len() >= CPUPIN_MAX_NAMES {
             return false;
         }
+        if let Some(prefix) = part.strip_suffix('*') {
+            if prefix.is_empty() || prefix.contains('*') {
+                return false;
+            }
+        } else if part.contains('*') {
+            return false;
+        }
         cfg.names.push(part.to_string());
     }
     !cfg.names.is_empty()
 }
 
+fn name_matches_pattern(pattern: &str, name: &str) -> bool {
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        !prefix.is_empty() && name.starts_with(prefix)
+    } else {
+        pattern == name
+    }
+}
+
 fn name_in_list(cfg: &CpupinCfg, name: &str) -> bool {
-    !name.is_empty() && cfg.names.iter().any(|n| n == name)
+    !name.is_empty() && cfg.names.iter().any(|n| name_matches_pattern(n, name))
 }
 
 /// Result of parsing `cpupin` CLI arguments.
@@ -131,6 +150,8 @@ pub fn parse_args(args: &[String], stderr: &mut dyn Write) -> ParseOutcome {
                 let _ = writeln!(stderr, "cpupin: invalid --nice value");
                 return ParseOutcome::Error(2);
             }
+        } else if arg == "--kthread-only" {
+            cfg.kthread_only = true;
         } else if arg == "--proc-root" && i + 1 < args.len() {
             i += 1;
             cfg.proc_root = args[i].clone();
@@ -179,6 +200,18 @@ pub fn read_proc_comm(proc_root: &Path, pid_str: &str) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(trimmed).into_owned())
+}
+
+/// Returns true iff `<proc_root>/<pid>/cmdline` opens cleanly and yields 0 bytes
+/// (Linux kernel threads expose an empty `/proc/<pid>/cmdline`).
+pub fn is_proc_kthread(proc_root: &Path, pid_str: &str) -> bool {
+    let path = proc_root.join(pid_str).join("cmdline");
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut buf = [0u8; 1];
+    matches!(file.read(&mut buf), Ok(0))
 }
 
 /// Reads `<proc_root>/<pid>/cmdline` and returns `argv[0]` basename (up to 127 bytes).
@@ -433,14 +466,22 @@ pub fn run_cpupin(
             continue;
         }
 
+        if cfg.kthread_only && !is_proc_kthread(proc_root, pid_str) {
+            continue;
+        }
+
         let matched = if let Some(comm) = read_proc_comm(proc_root, pid_str) {
             if name_in_list(&cfg, &comm) {
                 Some(comm)
-            } else {
+            } else if !cfg.kthread_only {
                 read_proc_argv0_base(proc_root, pid_str).filter(|a| name_in_list(&cfg, a))
+            } else {
+                None
             }
-        } else {
+        } else if !cfg.kthread_only {
             read_proc_argv0_base(proc_root, pid_str).filter(|a| name_in_list(&cfg, a))
+        } else {
+            None
         };
 
         let Some(matched_name) = matched else {
@@ -857,5 +898,67 @@ mod tests {
             0
         );
         assert!(ops.affinity_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_prefix_wildcard_and_kthread_only_mt76_tx() {
+        let tmp = TempDir::new("mt76tx");
+        let proc = tmp.path();
+        mk_proc(proc, 412, "mt76-tx phy0", b"", &[412]);
+        mk_proc(proc, 413, "mt76-tx phy1", b"", &[413]);
+        mk_proc(proc, 500, "mt76-tx-user", b"/usr/bin/mt76-tx-user\0", &[500]);
+        mk_proc(proc, 600, "ksoftirqd/1", b"", &[600]);
+
+        let ops = MockOps {
+            ncpu: 2,
+            self_pid: 9999,
+            ..Default::default()
+        };
+
+        // Prefix match + --kthread-only pins only mt76-tx kernel threads to CPU1 without touching nice
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let rc = run_cpupin(
+            &svec(&[
+                "cpupin",
+                "--proc-root",
+                proc.to_str().unwrap(),
+                "--cpu",
+                "1",
+                "--kthread-only",
+                "--comm",
+                "mt76-tx*",
+                "--verbose",
+            ]),
+            &ops,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "cpupin: procs=2 tids=2 cpu=1\n"
+        );
+        let aff = ops.affinity_calls.borrow();
+        assert_eq!(aff.len(), 2);
+        let mut tids: Vec<pid_t> = aff.iter().map(|(tid, _)| *tid).collect();
+        tids.sort_unstable();
+        assert_eq!(tids, vec![412, 413]);
+        for (_, mask) in aff.iter() {
+            assert!(!mask.is_set(0));
+            assert!(mask.is_set(1));
+        }
+        assert!(ops.priority_calls.borrow().is_empty());
+
+        // Reject bare or mid-string wildcards cleanly
+        for bad in [
+            &["cpupin", "--comm", "*"][..],
+            &["cpupin", "--comm", "mt76*tx"][..],
+            &["cpupin", "--comm", "mt76-tx**"][..],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            assert_eq!(run_cpupin(&svec(bad), &ops, &mut out, &mut err), 2);
+        }
     }
 }

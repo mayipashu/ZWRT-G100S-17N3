@@ -10,6 +10,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 WIFI_MESH_96 = ROOT / "target/linux/zte/zx279133/base-files/etc/uci-defaults/96-g100s-wifi-mesh"
 LOWLAT_INIT = ROOT / "target/linux/zte/zx279133/base-files/etc/init.d/g100s-lowlat"
+HOTPLUG_FW4 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/net/99-zte-wifi-fw4"
+HOTPLUG_IEEE80211 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/ieee80211/99-g100s-lowlat"
 
 
 class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
@@ -204,6 +206,88 @@ esac
             )
             self.assertEqual(res2.returncode, 0, res2.stderr)
             self.assertEqual(log.read_text(encoding="utf-8"), "")
+
+            # 5) Primary zte-core cpupin path pins without touching taskset
+            zc_log = root / "zte-core.log"
+            zc = bin_dir / "zte-core"
+            zc.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{zc_log}"\n', encoding="utf-8")
+            zc.chmod(0o755)
+            log.write_text("", encoding="utf-8")
+            subprocess.run(
+                [
+                    "sh",
+                    "-c",
+                    f'LOWLAT_PROC_ROOT="{proc}"\nLOWLAT_ZTE_CORE="{zc}"\n'
+                    f'. "{LOWLAT_INIT}"\nlowlat_pin_wifi_threads 2\nlowlat_pin_wifi_threads all\n',
+                ],
+                env=env,
+                check=True,
+            )
+            self.assertEqual(
+                zc_log.read_text(encoding="utf-8").splitlines(),
+                [
+                    f"cpupin --proc-root {proc} --cpu 1 --kthread-only --comm mt76-tx*",
+                    f"cpupin --proc-root {proc} --cpu all --kthread-only --comm mt76-tx*",
+                ],
+            )
+            self.assertEqual(log.read_text(encoding="utf-8"), "")
+
+    def test_ieee80211_and_net_hotplug_trigger_lowlat_reload(self):
+        for script in (HOTPLUG_IEEE80211, HOTPLUG_FW4):
+            subprocess.run(["sh", "-n", str(script)], check=True)
+
+        with tempfile.TemporaryDirectory(prefix="lowlat-hp-") as tmp:
+            root = Path(tmp)
+            init_dir = root / "etc/init.d"
+            tmp_dir = root / "tmp"
+            init_dir.mkdir(parents=True)
+            tmp_dir.mkdir(parents=True)
+            call_log = root / "lowlat.log"
+            mock_init = init_dir / "g100s-lowlat"
+            mock_init.write_text(
+                f'#!/bin/sh\n[ "$1" = "enabled" ] && exit "${{LOWLAT_ENABLED:-0}}"\n'
+                f'printf "%s\\n" "$*" >> "{call_log}"\n',
+                encoding="utf-8",
+            )
+            mock_init.chmod(0o755)
+
+            # Run background retry block synchronously with 0s sleeps for deterministic testing
+            src = HOTPLUG_IEEE80211.read_text(encoding="utf-8")
+            src = src.replace("/etc/init.d/g100s-lowlat", str(mock_init))
+            src = src.replace("/tmp/", str(tmp_dir) + "/")
+            src = src.replace("sleep 3", "sleep 0").replace("sleep 10", "sleep 0").replace("sleep 4", "sleep 0")
+            src = src.replace(") >/dev/null 2>&1 &", ") >/dev/null 2>&1")
+            hp = root / "99-g100s-lowlat"
+            hp.write_text(src, encoding="utf-8")
+            hp.chmod(0o755)
+
+            # Enabled + add -> runs immediate reload + 2 delayed retry passes
+            subprocess.run(
+                ["sh", str(hp)],
+                env=dict(os.environ, ACTION="add", LOWLAT_ENABLED="0"),
+                check=True,
+                timeout=5,
+            )
+            self.assertEqual(call_log.read_text(encoding="utf-8").splitlines(), ["reload", "reload", "reload"])
+
+            # Disabled -> does not reload
+            call_log.write_text("", encoding="utf-8")
+            subprocess.run(
+                ["sh", str(hp)],
+                env=dict(os.environ, ACTION="add", LOWLAT_ENABLED="1"),
+                check=True,
+                timeout=5,
+            )
+            self.assertEqual(call_log.read_text(encoding="utf-8"), "")
+
+            # Action=remove -> ignored
+            subprocess.run(
+                ["sh", str(hp)],
+                env=dict(os.environ, ACTION="remove", LOWLAT_ENABLED="0"),
+                check=True,
+                timeout=5,
+            )
+            self.assertEqual(call_log.read_text(encoding="utf-8"), "")
 
 
 if __name__ == "__main__":

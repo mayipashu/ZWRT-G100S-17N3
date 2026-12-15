@@ -89,28 +89,70 @@ lowlat_pin_control_plane() {
 lowlat_pin_wifi_threads() {
 	local mask="${1:-2}"
 	local proc_root="${LOWLAT_PROC_ROOT:-/proc}"
-	local ncpu pid_dir pid comm
+	local zte_core="${LOWLAT_ZTE_CORE:-/usr/sbin/zte-core}"
+	local ncpu cpu_arg pid_dir pid comm
 
-	command -v taskset >/dev/null 2>&1 || return 0
 	[ -r "$proc_root/cpuinfo" ] || return 0
 	ncpu=$(grep -c '^processor[[:space:]]*:' "$proc_root/cpuinfo" 2>/dev/null || echo 1)
 	[ "$ncpu" -ge 2 ] 2>/dev/null || return 0
 
-	if [ "$mask" = "all" ]; then
+	cpu_arg=""
+	case "$mask" in
+	all)
+		cpu_arg="all"
 		[ "$ncpu" -ge 4 ] && mask=f || mask=3
+		;;
+	1|0x1|0X1)
+		cpu_arg="0"
+		mask=1
+		;;
+	2|0x2|0X2)
+		cpu_arg="1"
+		mask=2
+		;;
+	4|0x4|0X4)
+		cpu_arg="2"
+		mask=4
+		;;
+	8|0x8|0X8)
+		cpu_arg="3"
+		mask=8
+		;;
+	*)
+		mask="${mask#0x}"
+		mask="${mask#0X}"
+		;;
+	esac
+
+	if [ -n "$cpu_arg" ] && [ -x "$zte_core" ]; then
+		if [ "$proc_root" != "/proc" ]; then
+			"$zte_core" cpupin --proc-root "$proc_root" --cpu "$cpu_arg" \
+				--kthread-only --comm "mt76-tx*" >/dev/null 2>&1 && return 0
+		else
+			"$zte_core" cpupin --cpu "$cpu_arg" \
+				--kthread-only --comm "mt76-tx*" >/dev/null 2>&1 && return 0
+		fi
 	fi
 
+	command -v taskset >/dev/null 2>&1 || return 0
 	for pid_dir in "$proc_root"/[0-9]*; do
 		[ -r "$pid_dir/comm" ] || continue
-		[ ! -s "$pid_dir/cmdline" ] || continue
 		IFS= read -r comm < "$pid_dir/comm" 2>/dev/null || continue
 		case "$comm" in
 		mt76-tx*)
+			# Kernel threads read 0 bytes from /proc/<pid>/cmdline; do not
+			# rely solely on `[ ! -s ]` because Linux procfs reports
+			# st_size=0 even for userspace cmdline files.
+			if [ -r "$pid_dir/cmdline" ] && \
+			   [ -n "$(dd if="$pid_dir/cmdline" bs=1 count=1 2>/dev/null | tr '\0\n' 'xx')" ]; then
+				continue
+			fi
 			pid="${pid_dir##*/}"
 			case "$pid" in
 			''|*[!0-9]*) continue ;;
 			esac
-			taskset -p "$mask" "$pid" >/dev/null 2>&1 || true
+			taskset -p "$mask" "$pid" >/dev/null 2>&1 || \
+				taskset -p "0x$mask" "$pid" >/dev/null 2>&1 || true
 			;;
 		esac
 	done
@@ -153,27 +195,47 @@ lowlat_apply_all() {
 	lowlat_apply_aql lowlat
 }
 
-start() {
-	is_ram_rescue && return 0
-	lowlat_apply_all
-
-	# One-shot delayed pass catches late-starting daemons (usteerd,
-	# sqm-npu-autorate) and Wi-Fi phy0 debugfs creation without leaving a daemon.
+lowlat_schedule_delayed() {
+	# Rearm marker prevents a later start() (e.g. S99g100s-lowlat after
+	# 95-g100s-17n3-defaults) from being dropped while an earlier pass holds
+	# the lock. Two bounded passes (+12s and +30s) catch late-probing
+	# mt76-tx threads and procd packet_steering reloads without leaving a daemon.
+	: > /tmp/g100s-lowlat.rearm 2>/dev/null || true
 	(
 		mkdir /tmp/g100s-lowlat.lock 2>/dev/null || exit 0
-		trap 'rmdir /tmp/g100s-lowlat.lock 2>/dev/null' EXIT INT TERM
+		trap 'rm -f /tmp/g100s-lowlat.rearm 2>/dev/null; rmdir /tmp/g100s-lowlat.lock 2>/dev/null' EXIT INT TERM
+		rm -f /tmp/g100s-lowlat.rearm 2>/dev/null || true
 		sleep 12
+		[ -e /tmp/g100s-lowlat.stopped ] && exit 0
 		lowlat_apply_all
+		sleep 18
+		[ -e /tmp/g100s-lowlat.stopped ] && exit 0
+		lowlat_apply_all
+		if [ -e /tmp/g100s-lowlat.rearm ]; then
+			rm -f /tmp/g100s-lowlat.rearm 2>/dev/null || true
+			sleep 6
+			[ -e /tmp/g100s-lowlat.stopped ] && exit 0
+			lowlat_apply_all
+		fi
 	) >/dev/null 2>&1 &
+}
+
+start() {
+	is_ram_rescue && return 0
+	rm -f /tmp/g100s-lowlat.stopped 2>/dev/null || true
+	lowlat_apply_all
+	lowlat_schedule_delayed
 }
 
 reload() {
 	is_ram_rescue && return 0
+	rm -f /tmp/g100s-lowlat.stopped 2>/dev/null || true
 	lowlat_apply_all
 }
 
 stop() {
 	is_ram_rescue && return 0
+	: > /tmp/g100s-lowlat.stopped 2>/dev/null || true
 	lowlat_apply_aql default
 	lowlat_pin_wifi_threads all
 	lowlat_pin_control_plane all 0

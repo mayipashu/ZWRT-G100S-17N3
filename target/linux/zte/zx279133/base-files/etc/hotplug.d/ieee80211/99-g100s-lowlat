@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Re-apply low-latency Wi-Fi IRQ / mt76-tx* CPU1 pinning and AQL limits when
+# an ieee80211 phy registers (late async firmware/caldata probe or driver reset).
+
+case "$ACTION" in
+add|change) ;;
+*) exit 0 ;;
+esac
+
+[ -x /etc/init.d/g100s-lowlat ] || exit 0
+/etc/init.d/g100s-lowlat enabled 2>/dev/null || exit 0
+
+/etc/init.d/g100s-lowlat reload >/dev/null 2>&1 || true
+
+: > /tmp/g100s-lowlat-phy.rearm 2>/dev/null || true
+(
+	mkdir /tmp/g100s-lowlat-phy.lock 2>/dev/null || exit 0
+	trap 'rm -f /tmp/g100s-lowlat-phy.rearm 2>/dev/null; rmdir /tmp/g100s-lowlat-phy.lock 2>/dev/null' EXIT INT TERM
+	rm -f /tmp/g100s-lowlat-phy.rearm 2>/dev/null || true
+	sleep 3
+	/etc/init.d/g100s-lowlat enabled 2>/dev/null && \
+		/etc/init.d/g100s-lowlat reload >/dev/null 2>&1 || true
+	sleep 10
+	/etc/init.d/g100s-lowlat enabled 2>/dev/null && \
+		/etc/init.d/g100s-lowlat reload >/dev/null 2>&1 || true
+	if [ -e /tmp/g100s-lowlat-phy.rearm ]; then
+		rm -f /tmp/g100s-lowlat-phy.rearm 2>/dev/null || true
+		sleep 4
+		/etc/init.d/g100s-lowlat enabled 2>/dev/null && \
+			/etc/init.d/g100s-lowlat reload >/dev/null 2>&1 || true
+	fi
+) >/dev/null 2>&1 &
+
+exit 0

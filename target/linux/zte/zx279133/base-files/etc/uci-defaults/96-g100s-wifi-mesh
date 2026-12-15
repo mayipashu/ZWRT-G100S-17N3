@@ -12,6 +12,44 @@
 tr '\0' '\n' < /proc/device-tree/compatible | \
 	grep -qE '^zte,((zxen-)?g100s-17n3|g100p-17n3-256m)$' || exit 0
 
+# One-time sysupgrade migration: append zte_mru=1 to preserved /etc/modules.d/mt7996e
+# only when zte_mru= is completely absent. Runs before g100s_wifi_mesh_init early exit
+# so config-preserving upgrades from v2.0.0/v1.4.x pick it up, while never overwriting
+# an explicit zte_mru=0/1 or any post-migration user edit.
+if [ "$(uci -q get system.@system[0].g100s_mt7996e_mru_init)" != "1" ] && \
+   [ -f /etc/modules.d/mt7996e ] && [ ! -L /etc/modules.d/mt7996e ]; then
+	if ! grep -q 'zte_mru=' /etc/modules.d/mt7996e 2>/dev/null; then
+		_mru_tmp="/etc/modules.d/.mt7996e.mru.$$"
+		if awk '
+			$1 == "mt7996e" {
+				lines++
+				hash = index($0, "#")
+				if (hash > 0) {
+					head = substr($0, 1, hash - 1)
+					tail = substr($0, hash)
+					sub(/[ \t\r]+$/, "", head)
+					$0 = head " zte_mru=1 " tail
+				} else {
+					sub(/[ \t\r]+$/, "")
+					$0 = $0 " zte_mru=1"
+				}
+			}
+			{ print }
+			END { exit(lines == 1 ? 0 : 1) }
+		' /etc/modules.d/mt7996e > "$_mru_tmp" 2>/dev/null && \
+		   chmod 0644 "$_mru_tmp" && \
+		   mv -f "$_mru_tmp" /etc/modules.d/mt7996e; then
+			uci -q set system.@system[0].g100s_mt7996e_mru_init='1'
+			uci -q commit system
+		else
+			rm -f "$_mru_tmp"
+		fi
+	else
+		uci -q set system.@system[0].g100s_mt7996e_mru_init='1'
+		uci -q commit system
+	fi
+fi
+
 [ "$(uci -q get system.@system[0].g100s_wifi_mesh_init)" = "1" ] && exit 0
 
 has_ieee80211_phy() {

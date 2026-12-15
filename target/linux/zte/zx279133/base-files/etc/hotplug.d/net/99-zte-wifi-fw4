@@ -69,27 +69,46 @@ zte_wifi_tune_irqs() {
 			[ "$ncpu" -ge 4 ] && mask=4 || mask=1
 			zte_wifi_set_irq_mask "$irq" "$mask"
 			;;
-		*zx-woe0*|*zx-woe-rx*|*ath12k*|*mt7915e*)
+		*zx-woe0*|*zx-woe-rx*|*ath12k*|*mt7915e*|*mt7996e*)
 			zte_wifi_set_irq_mask "$irq" 2
 			;;
 		esac
 	done < /proc/interrupts
 }
 
-zte_wifi_tune_irqs
-
-(
-	mkdir /tmp/zte-wifi-fw4.lock 2>/dev/null || exit 0
-	trap 'rmdir /tmp/zte-wifi-fw4.lock 2>/dev/null' EXIT INT TERM
-	sleep 4
-	zte_wifi_tune_irqs
+zte_wifi_reload_lowlat() {
 	if [ -x /etc/init.d/g100s-lowlat ]; then
 		/etc/init.d/g100s-lowlat enabled 2>/dev/null && \
 			/etc/init.d/g100s-lowlat reload >/dev/null 2>&1 || true
 	fi
+}
+
+zte_wifi_tune_irqs
+zte_wifi_reload_lowlat
+
+: > /tmp/zte-wifi-fw4.rearm 2>/dev/null || true
+(
+	mkdir /tmp/zte-wifi-fw4.lock 2>/dev/null || exit 0
+	trap 'rm -f /tmp/zte-wifi-fw4.rearm 2>/dev/null; rmdir /tmp/zte-wifi-fw4.lock 2>/dev/null' EXIT INT TERM
+	rm -f /tmp/zte-wifi-fw4.rearm 2>/dev/null || true
+	sleep 4
 	if [ -x /sbin/fw4 ] && \
 	   [ "$(uci -q get firewall.@defaults[0].flow_offloading || echo 0)" = "1" ]; then
 		/etc/init.d/firewall enabled 2>/dev/null && fw4 reload >/dev/null 2>&1
+	fi
+	zte_wifi_tune_irqs
+	zte_wifi_reload_lowlat
+	# Re-apply after procd's 1000ms firewall/interface.* packet_steering
+	# trigger finishes (packet-steering.uc resets mt76-tx affinity mask to
+	# all CPUs when disabled or reassigns it when enabled).
+	sleep 6
+	zte_wifi_tune_irqs
+	zte_wifi_reload_lowlat
+	if [ -e /tmp/zte-wifi-fw4.rearm ]; then
+		rm -f /tmp/zte-wifi-fw4.rearm 2>/dev/null || true
+		sleep 4
+		zte_wifi_tune_irqs
+		zte_wifi_reload_lowlat
 	fi
 ) >/dev/null 2>&1 &
 
