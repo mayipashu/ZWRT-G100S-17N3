@@ -23,7 +23,7 @@ RPCD_SCRIPT = REPO_ROOT / "package/zte/zte-core/files/usr/libexec/rpcd/luci.zte-
 ACL_JSON = REPO_ROOT / "package/zte/zte-core/files/usr/share/rpcd/acl.d/luci-zte-ota.json"
 UCI_CONFIG = REPO_ROOT / "package/zte/zte-core/files/etc/config/zte_ota"
 HOTPLUG_SCRIPT = REPO_ROOT / "package/zte/zte-core/files/etc/hotplug.d/iface/99-zte-ota-check"
-REAL_RELEASE_DIR = Path("/Users/heroicus/Desktop/ZWRT-2.0-iStoreOS")
+REAL_RELEASE_DIR = Path(os.environ["ZWRT_OTA_TEST_RELEASE"]) if os.environ.get("ZWRT_OTA_TEST_RELEASE") else None
 
 FWTOOL_MAGIC = 0x46577830
 FWTOOL_TYPE_SIGNATURE = 0x00000000
@@ -385,7 +385,7 @@ class TestGenOtaManifest(unittest.TestCase):
                 lambda m, f=missing_field: m["channels"]["stable"]["boards"]["zte,g100s-17n3"].pop(f),
             )
 
-    @unittest.skipUnless(REAL_RELEASE_DIR.is_dir(), "Staged desktop release directory not present")
+    @unittest.skipUnless(REAL_RELEASE_DIR and REAL_RELEASE_DIR.is_dir(), "Set ZWRT_OTA_TEST_RELEASE to test a staged v2.0.0 release")
     def test_real_staged_release_dry_run(self):
         out_path = self.tmp / "real-latest.json"
         res = run_gen(
@@ -565,13 +565,13 @@ class TestRpcdAndAcl(unittest.TestCase):
 
         read_ubus = entry["read"]["ubus"]["luci.zte-ota"]
         write_ubus = entry["write"]["ubus"]["luci.zte-ota"]
-        self.assertEqual(set(read_ubus), {"status", "check", "config_get"})
-        self.assertEqual(set(write_ubus), {"download", "verify", "apply", "cancel", "config_set"})
+        self.assertEqual(set(read_ubus), {"status", "config_get"})
+        self.assertEqual(set(write_ubus), {"check", "download", "verify", "apply", "cancel", "config_set"})
         self.assertTrue(set(read_ubus).isdisjoint(set(write_ubus)))
         self.assertEqual(set(read_ubus) | set(write_ubus), set(EXPECTED_UBUS_METHODS))
 
-        self.assertIn("zte_ota", entry["read"]["uci"])
-        self.assertIn("zte_ota", entry["write"]["uci"])
+        self.assertNotIn("uci", entry["read"])
+        self.assertNotIn("uci", entry["write"])
 
     def test_uci_and_hotplug_runtime_files_valid(self):
         self.assertTrue(UCI_CONFIG.is_file(), f"Missing UCI config: {UCI_CONFIG}")

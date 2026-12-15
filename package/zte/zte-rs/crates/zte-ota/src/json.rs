@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Strict zero-dependency RFC 8259 JSON parser, `zwrt-ota-manifest/v1` schema parser,
+//! Strict zero-dependency RFC 8259 JSON parser, `zwrt-ota-manifest/v2` schema parser,
 //! and RPC stdin JSON helper.
 
 use std::collections::BTreeMap;
@@ -9,7 +9,7 @@ use crate::config::validate_url;
 use crate::semver::SemVer;
 use crate::sha256::is_valid_sha256_hex;
 
-pub const MANIFEST_SCHEMA_V1: &str = "zwrt-ota-manifest/v1";
+pub const MANIFEST_SCHEMA_V2: &str = "zwrt-ota-manifest/v2";
 const MAX_JSON_DEPTH: usize = 64;
 
 /// Strict RFC 8259 JSON value tree.
@@ -17,6 +17,7 @@ const MAX_JSON_DEPTH: usize = 64;
 pub enum JsonValue {
     Null,
     Bool(bool),
+    Integer(u64),
     Number(f64),
     Str(String),
     Array(Vec<JsonValue>),
@@ -39,8 +40,8 @@ impl JsonValue {
     pub fn as_bool_lenient(&self) -> Option<bool> {
         match self {
             JsonValue::Bool(b) => Some(*b),
-            JsonValue::Number(n) if *n == 0.0 => Some(false),
-            JsonValue::Number(n) if *n == 1.0 => Some(true),
+            JsonValue::Integer(0) => Some(false),
+            JsonValue::Integer(1) => Some(true),
             JsonValue::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" | "on" => Some(true),
                 "0" | "false" | "no" | "off" => Some(false),
@@ -52,6 +53,7 @@ impl JsonValue {
 
     pub fn as_f64(&self) -> Option<f64> {
         match self {
+            JsonValue::Integer(n) => Some(*n as f64),
             JsonValue::Number(n) => Some(*n),
             _ => None,
         }
@@ -59,18 +61,14 @@ impl JsonValue {
 
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            JsonValue::Number(n)
-                if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= (u64::MAX as f64) =>
-            {
-                Some(*n as u64)
-            }
+            JsonValue::Integer(n) => Some(*n),
             _ => None,
         }
     }
 
     pub fn as_u64_lenient(&self) -> Option<u64> {
         match self {
-            JsonValue::Number(_) => self.as_u64(),
+            JsonValue::Integer(_) => self.as_u64(),
             JsonValue::Str(s) => s.trim().parse::<u64>().ok(),
             _ => None,
         }
@@ -345,6 +343,10 @@ impl<'a> Parser<'a> {
 
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "invalid UTF-8 in JSON number".to_string())?;
+        if s.bytes().all(|b| b.is_ascii_digit()) {
+            return s.parse::<u64>().map(JsonValue::Integer)
+                .map_err(|_| "整数超出范围".to_string());
+        }
         let n = s
             .parse::<f64>()
             .map_err(|_| format!("failed to parse JSON number '{s}'"))?;
@@ -405,7 +407,9 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value(depth)?;
-            map.insert(key, val);
+            if map.insert(key, val).is_some() {
+                return Err("对象键重复".into());
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
@@ -441,6 +445,9 @@ pub struct BoardArtifact {
 /// Release channel entry (`stable` or `beta`) inside `ota/latest.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelRelease {
+    pub release_sequence: u64,
+    pub build_id: String,
+    pub expires_at: u64,
     pub version: String,
     pub published_at: String,
     pub notes: String,
@@ -448,7 +455,7 @@ pub struct ChannelRelease {
     pub boards: BTreeMap<String, BoardArtifact>,
 }
 
-/// Parsed `zwrt-ota-manifest/v1` release manifest.
+/// Parsed `zwrt-ota-manifest/v2` release manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OtaManifest {
     pub schema: String,
@@ -469,9 +476,9 @@ impl OtaManifest {
             .get("schema")
             .and_then(JsonValue::as_str)
             .ok_or_else(|| "OTA manifest missing 'schema' string".to_string())?;
-        if schema != MANIFEST_SCHEMA_V1 {
+        if schema != MANIFEST_SCHEMA_V2 {
             return Err(format!(
-                "unsupported OTA manifest schema '{schema}' (expected '{MANIFEST_SCHEMA_V1}')"
+                "unsupported OTA manifest schema '{schema}' (expected '{MANIFEST_SCHEMA_V2}')"
             ));
         }
 
@@ -535,6 +542,14 @@ fn parse_optional_channel(
         .as_object()
         .ok_or_else(|| format!("channel '{ch_name}' must be an object or null"))?;
 
+    let positive = |key: &str| obj.get(key).and_then(JsonValue::as_u64)
+        .filter(|&v| v > 0 && v <= i64::MAX as u64)
+        .ok_or_else(|| format!("缺少或无效的版本字段：{key}"));
+    let release_sequence = positive("release_sequence")?;
+    let expires_at = positive("expires_at")?;
+    let build_id = obj.get("build_id").and_then(JsonValue::as_str)
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        .ok_or_else(|| "构建标识无效".to_string())?.to_string();
     let raw_ver = obj
         .get("version")
         .and_then(JsonValue::as_str)
@@ -580,7 +595,7 @@ fn parse_optional_channel(
         let size = bobj
             .get("size")
             .and_then(JsonValue::as_u64)
-            .filter(|&s| s > 0)
+            .filter(|&s| s > 0 && s <= crate::transport::MAX_IMAGE_BYTES)
             .ok_or_else(|| format!("board '{board_key}' missing positive integer 'size'"))?;
 
         let sha256_raw = bobj
@@ -604,6 +619,9 @@ fn parse_optional_channel(
         validate_url(url, allow_http)
             .map_err(|e| format!("board '{board_key}' invalid url: {e}"))?;
 
+        if boards.contains_key(&norm_board) {
+            return Err("设备型号重复".into());
+        }
         boards.insert(
             norm_board.clone(),
             BoardArtifact {
@@ -618,6 +636,7 @@ fn parse_optional_channel(
     }
 
     Ok(Some(ChannelRelease {
+        release_sequence, expires_at, build_id,
         version: parsed_ver.to_string(),
         published_at,
         notes,
@@ -650,6 +669,7 @@ mod tests {
 
         // Strict rejections
         for bad in [
+            "{\"x\":1,\"x\":2}",
             "{",
             "[1,]",
             "{\"a\":1,}",
@@ -663,12 +683,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_valid_zwrt_ota_manifest_v1_and_normalizes_board() {
+    fn parses_valid_zwrt_ota_manifest_v2_and_normalizes_board() {
         let manifest_json = r#"{
-          "schema": "zwrt-ota-manifest/v1",
+          "schema": "zwrt-ota-manifest/v2",
           "generated_at": "2026-12-15T12:00:00Z",
           "channels": {
             "stable": {
+              "release_sequence": 202, "expires_at": 2000000000,
+              "build_id": "123456789abcdef0123456789abcdef012345678",
               "version": "v2.0.1",
               "published_at": "2026-12-15T12:00:00Z",
               "notes": "Stability improvements and wireless performance tuning.",
@@ -688,7 +710,7 @@ mod tests {
         }"#;
 
         let m = OtaManifest::parse(manifest_json, false).expect("manifest valid");
-        assert_eq!(m.schema, MANIFEST_SCHEMA_V1);
+        assert_eq!(m.schema, MANIFEST_SCHEMA_V2);
         assert!(m.beta.is_none());
         let st = m.channel("stable").expect("stable channel");
         assert_eq!(st.version, "2.0.1");
@@ -707,9 +729,11 @@ mod tests {
         assert!(OtaManifest::parse(bad_schema, false).is_err());
 
         let bad_url = r#"{
-          "schema": "zwrt-ota-manifest/v1",
+          "schema": "zwrt-ota-manifest/v2",
           "channels": {
             "stable": {
+              "release_sequence": 202, "expires_at": 2000000000,
+              "build_id": "123456789abcdef0123456789abcdef012345678",
               "version": "2.0.1",
               "boards": {
                 "zte,g100s-17n3": {

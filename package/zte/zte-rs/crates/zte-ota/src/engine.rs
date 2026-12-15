@@ -4,11 +4,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use zte_sys::json::JsonWriter;
 
@@ -20,12 +18,11 @@ use crate::json::{JsonValue, OtaManifest};
 use crate::semver::SemVer;
 use crate::sha256::{is_valid_sha256_hex, sha256_file, sha256_hex_eq};
 use crate::state::{
-    cancel as cancel_state, cleanup_staged_files, is_pid_alive, terminate_pid, CheckCache,
+    cancel as cancel_state, cleanup_staged_files, is_pid_alive, CheckCache,
     OtaState, Phase, FIRMWARE_PART_PATH, FIRMWARE_READY_PATH,
 };
 
-const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
-const DOWNLOAD_POLL_INTERVAL_MS: u64 = 250;
+use crate::{transaction, transport};
 
 /// Live download progress context passed into `OtaOps::download_file`.
 pub struct DownloadProgressContext<'a> {
@@ -57,30 +54,12 @@ pub trait OtaOps {
 
     fn spawn_background_worker(&self, worker_args: &[String]) -> Result<u32, String>;
 
-    fn kill_pid(&self, pid: u32);
+    fn authenticate(&self, body: &Path, signature: &Path) -> Result<(), String>;
 }
 
 /// Production Linux/OpenWrt implementation invoking `curl` and `/sbin/sysupgrade` directly via `execve`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LinuxOtaOps;
-
-impl LinuxOtaOps {
-    fn resolve_curl_bin() -> &'static str {
-        if Path::new("/usr/bin/curl").is_file() {
-            "/usr/bin/curl"
-        } else {
-            "curl"
-        }
-    }
-
-    fn resolve_sysupgrade_bin() -> &'static str {
-        if Path::new("/sbin/sysupgrade").is_file() {
-            "/sbin/sysupgrade"
-        } else {
-            "sysupgrade"
-        }
-    }
-}
 
 impl OtaOps for LinuxOtaOps {
     fn now_sec(&self) -> u64 {
@@ -91,156 +70,20 @@ impl OtaOps for LinuxOtaOps {
     }
 
     fn fetch_text(&self, url: &str) -> Result<String, String> {
-        validate_url(url, self.allow_http())?;
-        let out = Command::new(Self::resolve_curl_bin())
-            .args([
-                "--fail",
-                "--location",
-                "--silent",
-                "--show-error",
-                "--connect-timeout",
-                "15",
-                "--max-time",
-                "600",
-                "--",
-                url,
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("failed to launch curl: {e}"))?;
-
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let detail = if stderr.is_empty() {
-                format!("HTTP fetch exited with status {}", out.status)
-            } else {
-                stderr
-            };
-            return Err(detail);
-        }
-
-        if out.stdout.len() > MAX_MANIFEST_BYTES {
-            return Err("release manifest exceeds maximum allowed size (1 MiB)".to_string());
-        }
-
-        String::from_utf8(out.stdout)
-            .map_err(|_| "release manifest is not valid UTF-8".to_string())
+        transport::fetch_text(url)
     }
 
-    fn download_file(
-        &self,
-        url: &str,
-        dest_path: &Path,
-        ctx: &mut DownloadProgressContext<'_>,
-    ) -> Result<(), String> {
-        validate_url(url, self.allow_http())?;
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create staging directory: {e}"))?;
-        }
-        let _ = fs::remove_file(dest_path);
+    fn authenticate(&self, body: &Path, signature: &Path) -> Result<(), String> {
+        transaction::usign(body, signature)
+    }
 
-        let dest_str = dest_path
-            .to_str()
-            .ok_or_else(|| "invalid UTF-8 staging path".to_string())?;
-
-        let mut child = Command::new(Self::resolve_curl_bin())
-            .args([
-                "--fail",
-                "--location",
-                "--silent",
-                "--show-error",
-                "--connect-timeout",
-                "15",
-                "--max-time",
-                "600",
-                "--output",
-                dest_str,
-                "--",
-                url,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("failed to start curl download: {e}"))?;
-
-        let pid = child.id();
-        ctx.state.curl_pid = Some(pid);
-        ctx.state.updated_at = self.now_sec();
-        let _ = ctx.state.save(ctx.sysroot);
-
-        let started = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let mut err_buf = String::new();
-                    if let Some(mut stderr) = child.stderr.take() {
-                        let _ = stderr.read_to_string(&mut err_buf);
-                    }
-                    ctx.state.curl_pid = None;
-                    if status.success() {
-                        let final_bytes = fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
-                        let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
-                        ctx.state.bytes_done = final_bytes;
-                        ctx.state.speed_bps = final_bytes.saturating_mul(1000) / elapsed_ms;
-                        ctx.state.percent = if ctx.expected_bytes > 0 {
-                            ((final_bytes.min(ctx.expected_bytes).saturating_mul(100))
-                                / ctx.expected_bytes) as u8
-                        } else {
-                            100
-                        };
-                        ctx.state.eta_sec = Some(0);
-                        ctx.state.updated_at = self.now_sec();
-                        let _ = ctx.state.save(ctx.sysroot);
-                        return Ok(());
-                    } else {
-                        let _ = fs::remove_file(dest_path);
-                        let trimmed = err_buf.trim();
-                        let detail = if trimmed.is_empty() {
-                            format!("download failed with exit status {status}")
-                        } else {
-                            trimmed.to_string()
-                        };
-                        return Err(detail);
-                    }
-                }
-                Ok(None) => {
-                    let bytes_done = fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
-                    let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
-                    let speed_bps = bytes_done.saturating_mul(1000) / elapsed_ms;
-                    let percent = if ctx.expected_bytes > 0 {
-                        ((bytes_done.min(ctx.expected_bytes).saturating_mul(100))
-                            / ctx.expected_bytes) as u8
-                    } else {
-                        0
-                    };
-                    let eta_sec = if speed_bps > 0 && ctx.expected_bytes > bytes_done {
-                        Some((ctx.expected_bytes - bytes_done) / speed_bps)
-                    } else {
-                        None
-                    };
-                    ctx.state.bytes_done = bytes_done;
-                    ctx.state.percent = percent;
-                    ctx.state.speed_bps = speed_bps;
-                    ctx.state.eta_sec = eta_sec;
-                    ctx.state.updated_at = self.now_sec();
-                    let _ = ctx.state.save(ctx.sysroot);
-                    thread::sleep(Duration::from_millis(DOWNLOAD_POLL_INTERVAL_MS));
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    ctx.state.curl_pid = None;
-                    let _ = fs::remove_file(dest_path);
-                    return Err(format!("failed while waiting for curl download: {e}"));
-                }
-            }
-        }
+    fn download_file(&self, url: &str, dest: &Path, ctx: &mut DownloadProgressContext<'_>) -> Result<(), String> {
+        transport::download(url, dest, ctx)
     }
 
     fn run_sysupgrade_test(&self, image_path: &Path, keep_config: bool) -> Result<(), String> {
-        let mut cmd = Command::new(Self::resolve_sysupgrade_bin());
+        transaction::regular_image(image_path)?;
+        let mut cmd = Command::new("/sbin/sysupgrade");
         cmd.arg("-T");
         if !keep_config {
             cmd.arg("-n");
@@ -267,21 +110,9 @@ impl OtaOps for LinuxOtaOps {
         Err(detail)
     }
 
-    fn spawn_sysupgrade_flash(&self, _image_path: &Path, keep_config: bool) -> Result<(), String> {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg("sleep 2; exec /sbin/sysupgrade \"$@\" /tmp/zte-ota/firmware.bin")
-            .arg("_");
-        if !keep_config {
-            cmd.arg("-n");
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        cmd.spawn()
-            .map_err(|e| format!("failed to spawn detached sysupgrade process: {e}"))?;
-        Ok(())
+    fn spawn_sysupgrade_flash(&self, _image_path: &Path, _keep_config: bool) -> Result<(), String> {
+        let id = OtaState::load(None).transaction_id.ok_or("缺少升级凭据")?;
+        self.spawn_background_worker(&["_apply-worker".into(), id]).map(|_| ())
     }
 
     fn spawn_background_worker(&self, worker_args: &[String]) -> Result<u32, String> {
@@ -306,9 +137,6 @@ impl OtaOps for LinuxOtaOps {
         Ok(child.id())
     }
 
-    fn kill_pid(&self, pid: u32) {
-        terminate_pid(pid);
-    }
 }
 
 /// Request options for `check`.
@@ -385,7 +213,7 @@ fn write_device_json(jw: &mut JsonWriter, dev: &DeviceInfo) {
     jw.end_obj();
 }
 
-/// Instant `<2ms` status read: zero network I/O, zero idle daemon.
+/// Read-only status, without network I/O or a resident daemon.
 pub fn status(sysroot: Option<&Path>, ops: &dyn OtaOps) -> Result<String, String> {
     let now = ops.now_sec();
     let device = detect_device(sysroot);
@@ -393,9 +221,8 @@ pub fn status(sysroot: Option<&Path>, ops: &dyn OtaOps) -> Result<String, String
     let check = CheckCache::load(sysroot);
     let mut state = OtaState::load(sysroot);
 
-    if state.reconcile_liveness(sysroot, now) {
-        let _ = state.save(sysroot);
-    }
+    // Status is a reader; never let a stale poll overwrite a live writer.
+    state.reconcile_liveness(sysroot, now);
 
     let latest_version = check.as_ref().and_then(|c| c.latest_version.as_deref());
     let update_available = check.as_ref().map(|c| c.update_available).unwrap_or(false);
@@ -444,7 +271,7 @@ fn is_cache_fresh(
         return false;
     }
     let ttl_sec = (interval_hours as u64).saturating_mul(3600);
-    now.saturating_sub(cache.checked_at) < ttl_sec
+    now >= cache.checked_at && now - cache.checked_at < ttl_sec
 }
 
 fn format_check_response(device: &DeviceInfo, cache: &CheckCache, cached: bool) -> String {
@@ -463,8 +290,9 @@ fn format_check_response(device: &DeviceInfo, cache: &CheckCache, cached: bool) 
     jw.into_string()
 }
 
-/// Passive update check against `ota/latest.json` (NEVER downloads or flashes).
+/// Passive update check against `ota/v2/latest.json` (NEVER downloads or flashes).
 pub fn check(sysroot: Option<&Path>, ops: &dyn OtaOps, req: CheckRequest) -> Result<String, String> {
+    let _guard = transaction::writable(sysroot)?;
     let config = OtaConfig::load(sysroot);
     let eff_channel = match req.channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(ch) => {
@@ -484,7 +312,7 @@ pub fn check(sysroot: Option<&Path>, ops: &dyn OtaOps, req: CheckRequest) -> Res
                 &eff_channel,
                 config.check_interval_hours,
                 now,
-            ) {
+            ) && transaction::release(sysroot, ops, &existing).is_ok() {
                 return Ok(format_check_response(&device, &existing, true));
             }
         }
@@ -529,28 +357,29 @@ fn run_check_sync(
         return Err("No valid manifest URL configured.".to_string());
     }
 
-    let mut fetched: Option<(String, String, String)> = None;
+    transaction::invalidate(sysroot)?;
+    let mut fetched: Option<(String, String, OtaManifest)> = None;
     let mut errors: Vec<String> = Vec::new();
     for cand in &candidates {
         if let Err(e) = validate_url(&cand.url, ops.allow_http()) {
             errors.push(format!("{}: {e}", cand.source));
             continue;
         }
-        match ops.fetch_text(&cand.url) {
+        match transaction::fetch(sysroot, ops, &cand.url) {
             Ok(body) => {
                 fetched = Some((cand.source.clone(), cand.url.clone(), body));
                 break;
             }
             Err(e) => {
-                errors.push(format!("{} ({}): {e}", cand.source, cand.url));
+                errors.push(e);
             }
         }
     }
 
     let now = ops.now_sec();
-    let Some((source, manifest_url, body)) = fetched else {
+    let Some((source, manifest_url, manifest)) = fetched else {
         let err_msg = format!(
-            "Failed to download release manifest from all sources: {}",
+            "未能取得可信的更新信息：{}",
             errors.join("; ")
         );
         let err_cache = CheckCache {
@@ -568,9 +397,6 @@ fn run_check_sync(
         return Err(err_msg);
     };
 
-    let manifest = OtaManifest::parse(&body, ops.allow_http())
-        .map_err(|e| format!("Invalid release manifest format: {e}"))?;
-
     let mut cache = CheckCache {
         checked_at: now,
         channel: channel.to_string(),
@@ -585,13 +411,18 @@ fn run_check_sync(
     };
 
     let Some(release) = manifest.channel(channel) else {
-        cache.ram_message = "No firmware published in this channel yet.".to_string();
+        cache.ram_message = "此频道尚未发布固件。".to_string();
         cache
             .save(sysroot)
             .map_err(|e| format!("failed to persist check cache: {e}"))?;
         return Ok(cache);
     };
 
+    if let Err(reason) = transaction::check_release(sysroot, release, now) {
+        cache.error = Some(reason.clone());
+        cache.save(sysroot).map_err(|e| e.to_string())?;
+        return Err(reason);
+    }
     cache.latest_version = Some(release.version.clone());
     cache.published_at = Some(release.published_at.clone());
     cache.notes = Some(release.notes.clone());
@@ -656,10 +487,8 @@ fn run_check_sync(
     }
 
     // SemVer comparison & min_version check
-    let cur_ver = SemVer::parse(&device.current_version)
-        .unwrap_or_else(|_| SemVer::parse("2.0.0").unwrap());
-    let min_ver = SemVer::parse(&release.min_version)
-        .unwrap_or_else(|_| SemVer::parse("1.0.0").unwrap());
+    let cur_ver = SemVer::parse(&device.current_version)?;
+    let min_ver = SemVer::parse(&release.min_version)?;
     let latest_ver = SemVer::parse(&release.version)
         .map_err(|e| format!("invalid release version in manifest: {e}"))?;
 
@@ -686,6 +515,7 @@ pub fn download(
     ops: &dyn OtaOps,
     req: DownloadRequest,
 ) -> Result<String, String> {
+    let _guard = transaction::writable(sysroot)?;
     let config = OtaConfig::load(sysroot);
     let source_override = match req.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(src) => {
@@ -697,6 +527,10 @@ pub fn download(
 
     let now = ops.now_sec();
     let mut cur_state = OtaState::load(sysroot);
+    if req.is_worker && (cur_state.phase != Phase::Downloading ||
+        cur_state.worker_pid != Some(std::process::id())) {
+        return Err("下载请求已取消或被替换".into());
+    }
     let _ = cur_state.reconcile_liveness(sysroot, now);
     if matches!(
         cur_state.phase,
@@ -718,20 +552,24 @@ pub fn download(
 
     let device = detect_device(sysroot);
 
+    if !req.is_worker {
+        transaction::reset_cancel(sysroot)?;
+    }
     // Ensure we have a check cache matching the live device.
     let cache = match CheckCache::load(sysroot) {
-        Some(c) if c.board == device.board && c.latest_version.is_some() => c,
+        Some(c) if is_cache_fresh(&c, &device, &config.channel, config.check_interval_hours, now)
+            && transaction::release(sysroot, ops, &c).is_ok() => c,
         _ => {
             if req.background {
                 // Save initial handoff state BEFORE spawning so worker never races parent's save.
                 let mut st = OtaState::idle(
                     now,
-                    Some("Checking release metadata and starting download...".to_string()),
+                    Some("正在检查更新并准备下载…".to_string()),
                 );
                 st.phase = Phase::Downloading;
                 st.keep_config = req.keep_config;
                 st.worker_pid = None;
-                let _ = st.save(sysroot);
+                st.save(sysroot).map_err(|e| e.to_string())?;
 
                 let pid = match spawn_download_worker(
                     ops,
@@ -747,7 +585,7 @@ pub fn download(
                 let mut cur = OtaState::load(sysroot);
                 if cur.phase == Phase::Downloading && cur.worker_pid.is_none() {
                     cur.worker_pid = Some(pid);
-                    let _ = cur.save(sysroot);
+                    cur.save(sysroot).map_err(|e| e.to_string())?;
                 }
                 return Ok(format_bg_download_response(pid, &st));
             }
@@ -763,6 +601,18 @@ pub fn download(
         }
     };
 
+    // Never download an older/equal release, including when check.json was edited.
+    if cache.error.is_none() {
+        let signed = transaction::release(sysroot, ops, &cache)?;
+        let current = SemVer::parse(&device.current_version)?;
+        if current < SemVer::parse(&signed.min_version)? || current >= SemVer::parse(&signed.version)? {
+            let msg = "此版本不能用于在线升级";
+            if req.is_worker {
+                record_worker_preflight_error(sysroot, ops.now_sec(), msg);
+            }
+            return Err(msg.into());
+        }
+    }
     // Enforce Layers 1-3 before touching `/tmp` or spawning a background download.
     let validated = match validate_cache_for_download(&cache, &device, ops.allow_http()) {
         Ok(v) => v,
@@ -775,7 +625,7 @@ pub fn download(
     };
 
     if req.background {
-        let mut st = OtaState::idle(now, Some("Starting firmware download...".to_string()));
+        let mut st = OtaState::idle(now, Some("准备下载固件…".to_string()));
         st.phase = Phase::Downloading;
         st.version = validated.version.clone();
         st.filename = Some(validated.filename.clone());
@@ -796,11 +646,15 @@ pub fn download(
         let mut cur = OtaState::load(sysroot);
         if cur.phase == Phase::Downloading && cur.worker_pid.is_none() {
             cur.worker_pid = Some(pid);
-            let _ = cur.save(sysroot);
+            cur.save(sysroot).map_err(|e| e.to_string())?;
         }
         return Ok(format_bg_download_response(pid, &st));
     }
 
+    if transaction::cancelled(sysroot) {
+        cancel_state(sysroot, ops.now_sec())?;
+        return Err("下载已取消".into());
+    }
     let final_state = execute_download_and_verify(
         sysroot,
         ops,
@@ -972,6 +826,7 @@ fn execute_download_and_verify(
 
     let mut state = OtaState {
         phase: Phase::Downloading,
+        transaction_id: None,
         updated_at: ops.now_sec(),
         version: target.version.clone(),
         filename: Some(target.filename.clone()),
@@ -990,7 +845,7 @@ fn execute_download_and_verify(
         worker_pid: Some(std::process::id()),
         curl_pid: None,
         error: None,
-        message: Some("Downloading firmware package...".to_string()),
+        message: Some("正在下载固件…".to_string()),
     };
     state
         .save(sysroot)
@@ -1024,7 +879,8 @@ fn execute_download_and_verify(
             }
             Err(e) => {
                 // If user cancelled mid-download, respect Idle state and stop trying mirrors.
-                if OtaState::load(sysroot).phase == Phase::Idle {
+                if transaction::cancelled(sysroot) {
+                    cancel_state(sysroot, ops.now_sec())?;
                     let _ = fs::remove_file(&part_path);
                     return Err("Download cancelled.".to_string());
                 }
@@ -1048,6 +904,10 @@ fn execute_download_and_verify(
         ));
     }
 
+    if transaction::cancelled(sysroot) {
+        cancel_state(sysroot, ops.now_sec())?;
+        return Err("下载已取消".into());
+    }
     // Layer 4: Streaming exact size + SHA-256 + `sysupgrade -T`
     state.phase = Phase::Verifying;
     state.curl_pid = None;
@@ -1055,7 +915,7 @@ fn execute_download_and_verify(
     state.speed_bps = 0;
     state.eta_sec = Some(0);
     state.updated_at = ops.now_sec();
-    state.message = Some("Verifying firmware checksum and image integrity...".to_string());
+    state.message = Some("正在检查固件完整性…".to_string());
     let _ = state.save(sysroot);
 
     let (actual_sha256, actual_size) = match sha256_file(&part_path) {
@@ -1111,6 +971,10 @@ fn execute_download_and_verify(
         ));
     }
 
+    if let Err(reason) = transaction::target(sysroot, ops, &state) {
+        return Err(fail_download_state(sysroot, &part_path, &mut state, ops.now_sec(), reason));
+    }
+
     // Atomic rename `.part` -> `firmware.bin` ONLY after all checks pass!
     if let Err(e) = fs::rename(&part_path, &ready_path) {
         let msg = format!("Failed to finalize verified firmware image: {e}");
@@ -1151,29 +1015,22 @@ pub fn verify(
     ops: &dyn OtaOps,
     req: VerifyRequest,
 ) -> Result<String, String> {
+    let _guard = transaction::writable(sysroot)?;
     let ready_path = resolve_sysroot(sysroot, FIRMWARE_READY_PATH);
-    if !ready_path.is_file() {
+    if !fs::symlink_metadata(&ready_path).is_ok_and(|m| m.is_file()) {
         return Err("No downloaded firmware file found to verify.".to_string());
     }
 
     let mut state = OtaState::load(sysroot);
-    let check = CheckCache::load(sysroot);
-    let expected_sha256 = state
-        .expected_sha256
-        .clone()
-        .or_else(|| check.as_ref().and_then(|c| c.sha256.clone()))
-        .ok_or_else(|| "Missing expected SHA-256 checksum for staged firmware.".to_string())?;
-    let expected_size = if state.bytes_total > 0 {
-        state.bytes_total
-    } else {
-        check.as_ref().map(|c| c.size).unwrap_or(0)
-    };
+    transaction::target(sysroot, ops, &state)?;
+    let expected_sha256 = state.expected_sha256.clone().ok_or("缺少固件校验记录")?;
+    let expected_size = state.bytes_total;
 
     state.phase = Phase::Verifying;
     state.updated_at = ops.now_sec();
     state.ready_to_flash = false;
     state.error = None;
-    state.message = Some("Re-verifying staged firmware image...".to_string());
+    state.message = Some("正在重新校验固件…".to_string());
     let _ = state.save(sysroot);
 
     let (actual_sha256, actual_size) = sha256_file(&ready_path).map_err(|e| {
@@ -1237,7 +1094,7 @@ pub fn verify(
     state.ready_to_flash = true;
     state.sysupgrade_tested = true;
     state.error = None;
-    state.message = Some("Firmware verification succeeded.".to_string());
+    state.message = Some("固件校验通过。".to_string());
     state
         .save(sysroot)
         .map_err(|e| format!("failed to persist verified state: {e}"))?;
@@ -1258,6 +1115,7 @@ pub fn verify(
 
 /// Layer 5: Final SHA-256 re-verification + detached `/sbin/sysupgrade` flash trigger.
 pub fn apply(sysroot: Option<&Path>, ops: &dyn OtaOps, req: ApplyRequest) -> Result<String, String> {
+    let _guard = transaction::writable(sysroot)?;
     let mut state = OtaState::load(sysroot);
     if state.phase != Phase::Ready || !state.ready_to_flash {
         return Err(format!(
@@ -1267,7 +1125,7 @@ pub fn apply(sysroot: Option<&Path>, ops: &dyn OtaOps, req: ApplyRequest) -> Res
     }
 
     let ready_path = resolve_sysroot(sysroot, FIRMWARE_READY_PATH);
-    if !ready_path.is_file() {
+    if !fs::symlink_metadata(&ready_path).is_ok_and(|m| m.is_file()) {
         state.phase = Phase::Error;
         state.ready_to_flash = false;
         state.updated_at = ops.now_sec();
@@ -1284,6 +1142,7 @@ pub fn apply(sysroot: Option<&Path>, ops: &dyn OtaOps, req: ApplyRequest) -> Res
         return Err("Missing expected SHA-256 checksum; refusing to flash.".to_string());
     };
 
+    let signed = transaction::target(sysroot, ops, &state)?;
     // Mandatory immediate pre-flash SHA-256 & size re-verification
     let (actual_sha256, actual_size) = sha256_file(&ready_path)
         .map_err(|e| format!("Failed to read firmware prior to flashing: {e}"))?;
@@ -1306,17 +1165,23 @@ pub fn apply(sysroot: Option<&Path>, ops: &dyn OtaOps, req: ApplyRequest) -> Res
 
     // Confirm stage2 ramroot headroom (firmware is already stored in /tmp tmpfs)
     let device = detect_device(sysroot);
-    if device.mem_total_bytes > 0 && device.mem_available_bytes < RAM_GUARD_HEADROOM_BYTES {
+    // The archive is resident, but the RAM writer still extracts both members.
+    let required = actual_size.saturating_add(RAM_GUARD_HEADROOM_BYTES);
+    if device.mem_total_bytes == 0 || device.mem_available_bytes < required {
         let avail_mib = device.mem_available_bytes / (1024 * 1024);
         return Err(format!(
-            "Insufficient free memory to start flashing ({avail_mib} MiB available, 48 MiB required)."
+            "可用内存仅 {avail_mib} MiB，无法同时容纳固件解包和 48 MiB 系统预留。"
         ));
     }
 
+    ops.run_sysupgrade_test(&ready_path, req.keep_config)?;
+    transaction::check_release(sysroot, &signed, ops.now_sec())?;
+    let (id, boot) = transaction::handoff(sysroot, &signed, &actual_sha256, req.keep_config)?;
+    state.transaction_id = Some(id.clone());
     let message = if req.keep_config {
-        "Firmware flashing started (preserving current settings). The device will reboot automatically."
+        "正在启动升级，将保留当前设置。请勿断电。"
     } else {
-        "Firmware flashing started (resetting settings to defaults). The device will reboot automatically."
+        "正在启动升级，将恢复默认设置。请勿断电。"
     };
 
     state.phase = Phase::Flashing;
@@ -1325,11 +1190,13 @@ pub fn apply(sysroot: Option<&Path>, ops: &dyn OtaOps, req: ApplyRequest) -> Res
     state.ready_to_flash = false;
     state.error = None;
     state.message = Some(message.to_string());
-    state
-        .save(sysroot)
-        .map_err(|e| format!("failed to persist flashing state: {e}"))?;
+    if let Err(e) = state.save(sysroot) {
+        transaction::remove(sysroot, transaction::HANDOFF)?;
+        return Err(e.to_string());
+    }
 
     if let Err(e) = ops.spawn_sysupgrade_flash(&ready_path, req.keep_config) {
+        transaction::remove(sysroot, transaction::HANDOFF)?;
         state.phase = Phase::Error;
         state.updated_at = ops.now_sec();
         state.ready_to_flash = false;
@@ -1342,20 +1209,37 @@ pub fn apply(sysroot: Option<&Path>, ops: &dyn OtaOps, req: ApplyRequest) -> Res
     jw.begin_obj();
     jw.kv_bool("ok", true);
     jw.kv_str("phase", "flashing");
+    jw.kv_str("transaction_id", &id);
+    jw.kv_str("boot_id_before", &boot);
+    jw.kv_str("target_version", &signed.version);
+    jw.kv_str("target_build_id", &signed.build_id);
+    jw.kv_u64("release_sequence", signed.release_sequence);
     jw.kv_bool("keep_config", req.keep_config);
     jw.kv_str("message", message);
     jw.end_obj();
     Ok(jw.into_string())
 }
 
-/// Kill active downloader/curl PID, delete `/tmp/zte-ota/firmware.bin*`, and reset `state.json` to `idle`.
+/// Ask the lock owner to cancel its child, or delete `/tmp/zte-ota/firmware.bin*`, and reset `state.json` to `idle`.
 pub fn cancel(sysroot: Option<&Path>, ops: &dyn OtaOps) -> Result<String, String> {
-    let idle = cancel_state(sysroot, &|pid| ops.kill_pid(pid), ops.now_sec())?;
+    let _guard = match transaction::lock(sysroot) {
+        Ok(g) => g,
+        Err(e) if OtaState::load(sysroot).phase == Phase::Downloading => {
+            transaction::request_cancel(sysroot).map_err(|_| e)?;
+            return Ok(r#"{"ok":true,"phase":"downloading","cancel_requested":true}"#.into());
+        }
+        Err(e) => return Err(e),
+    };
+    if resolve_sysroot(sysroot, transaction::HANDOFF).exists() {
+        return Err("固件正在写入，无法取消".into());
+    }
+    let idle = cancel_state(sysroot, ops.now_sec())?;
+    transaction::reset_cancel(sysroot)?;
     let mut jw = JsonWriter::with_capacity(512);
     jw.begin_obj();
     jw.kv_bool("ok", true);
     jw.kv_str("phase", idle.phase.as_str());
-    jw.kv_str("message", "Upgrade cancelled.");
+    jw.kv_str("message", "已取消升级。");
     jw.key("state");
     idle.write_json(&mut jw);
     jw.end_obj();
@@ -1380,8 +1264,12 @@ pub fn config_set(
     ops: &dyn OtaOps,
     patch: &BTreeMap<String, JsonValue>,
 ) -> Result<String, String> {
+    let _guard = transaction::writable(sysroot)?;
     let mut cfg = OtaConfig::load(sysroot);
     cfg.apply_json_patch(patch, ops.allow_http())?;
+    transaction::invalidate(sysroot)?;
+    cleanup_staged_files(sysroot).map_err(|e| e.to_string())?;
+    OtaState::idle(ops.now_sec(), None).save(sysroot).map_err(|e| e.to_string())?;
     cfg.save(sysroot)
         .map_err(|e| format!("failed to write OTA configuration: {e}"))?;
 
@@ -1431,6 +1319,12 @@ mod tests {
             )
             .unwrap();
             fs::write(root.join("etc/zwrt_version"), format!("{cur_ver}\n")).unwrap();
+            fs::create_dir_all(root.join("rom/etc")).unwrap();
+            fs::create_dir_all(root.join("proc/sys/kernel/random")).unwrap();
+            fs::copy(root.join("etc/zwrt_version"), root.join("rom/etc/zwrt_version")).unwrap();
+            fs::write(root.join("rom/etc/zwrt_sequence"), "200").unwrap();
+            fs::write(root.join("proc/sys/kernel/random/boot_id"), "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap();
+            fs::write(root.join("proc/sys/kernel/random/uuid"), "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap();
             Self { root }
         }
     }
@@ -1456,7 +1350,6 @@ mod tests {
         sysupgrade_test_ok: RefCell<Result<(), String>>,
         flash_calls: RefCell<Vec<(PathBuf, bool)>>,
         bg_calls: RefCell<Vec<Vec<String>>>,
-        killed_pids: RefCell<Vec<u32>>,
         fetch_calls: RefCell<Vec<String>>,
     }
 
@@ -1469,7 +1362,6 @@ mod tests {
                 sysupgrade_test_ok: RefCell::new(Ok(())),
                 flash_calls: RefCell::new(Vec::new()),
                 bg_calls: RefCell::new(Vec::new()),
-                killed_pids: RefCell::new(Vec::new()),
                 fetch_calls: RefCell::new(Vec::new()),
             }
         }
@@ -1482,6 +1374,7 @@ mod tests {
 
         fn fetch_text(&self, url: &str) -> Result<String, String> {
             self.fetch_calls.borrow_mut().push(url.to_string());
+            if url.ends_with(".sig") { return Ok("test-signature".into()); }
             match self.manifests.borrow().get(url) {
                 Some(Ok(s)) => Ok(s.clone()),
                 Some(Err(e)) => Err(e.clone()),
@@ -1533,8 +1426,8 @@ mod tests {
             Ok(7777)
         }
 
-        fn kill_pid(&self, pid: u32) {
-            self.killed_pids.borrow_mut().push(pid);
+        fn authenticate(&self, _body: &Path, sig: &Path) -> Result<(), String> {
+            if fs::read(sig).unwrap() == b"test-signature" { Ok(()) } else { Err("bad signature".into()) }
         }
     }
 
@@ -1548,10 +1441,12 @@ mod tests {
     ) -> String {
         format!(
             r#"{{
-              "schema": "zwrt-ota-manifest/v1",
+              "schema": "zwrt-ota-manifest/v2",
               "generated_at": "2026-12-15T12:00:00Z",
               "channels": {{
                 "stable": {{
+                  "release_sequence": 202, "expires_at": 2000000000,
+                  "build_id": "123456789abcdef0123456789abcdef012345678",
                   "version": "{version}",
                   "published_at": "2026-12-15T12:00:00Z",
                   "notes": "General stability improvements.",
@@ -1854,7 +1749,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_kills_active_pids_wipes_staging_and_resets_idle() {
+    fn cancel_does_not_signal_recycled_pids_and_wipes_staging() {
         let fx = TestFixture::new("cancel", "zte,g100s-17n3", MTD_G100S_464M, 260_000, "2.0.0");
         let ops = MockOtaOps::new(6000);
         fs::write(fx.root.join("tmp/zte-ota/firmware.bin.part"), b"abc").unwrap();
@@ -1868,7 +1763,6 @@ mod tests {
         let out = parse_json(&cancel(Some(&fx.root), &ops).unwrap()).unwrap();
         assert_eq!(out.get_bool("ok"), Some(true));
         assert_eq!(out.get_str("phase"), Some("idle"));
-        assert_eq!(*ops.killed_pids.borrow(), vec![1235, 1234]);
         assert!(!fx.root.join("tmp/zte-ota/firmware.bin.part").exists());
     }
 
@@ -2004,10 +1898,12 @@ mod tests {
         let fw_url = "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.0.0/fw.bin";
         let manifest = format!(
             r#"{{
-              "schema": "zwrt-ota-manifest/v1",
+              "schema": "zwrt-ota-manifest/v2",
               "generated_at": "2026-12-15T12:00:00Z",
               "channels": {{
                 "stable": {{
+                  "release_sequence": 300, "expires_at": 2000000000,
+                  "build_id": "123456789abcdef0123456789abcdef012345678",
                   "version": "3.0.0",
                   "published_at": "2026-12-15T12:00:00Z",
                   "notes": "Major release.",
@@ -2057,11 +1953,13 @@ mod tests {
 
         let manifest = format!(
             r#"{{
-              "schema": "zwrt-ota-manifest/v1",
+              "schema": "zwrt-ota-manifest/v2",
               "generated_at": "2026-12-15T12:00:00Z",
               "channels": {{
                 "stable": null,
                 "beta": {{
+                  "release_sequence": 202, "expires_at": 2000000000,
+                  "build_id": "123456789abcdef0123456789abcdef012345678",
                   "version": "2.1.0-rc1",
                   "published_at": "2026-12-15T12:00:00Z",
                   "notes": "Beta preview.",
@@ -2100,4 +1998,91 @@ mod tests {
             Some("direct")
         );
     }
+
+    #[test]
+    fn invalid_signatures_expired_manifests_and_rollback_never_authorize_apply() {
+        let fx = TestFixture::new("signed", "zte,g100s-17n3", MTD_G100S_464M, 260_000, "2.0.0");
+        let root = Some(fx.root.as_path());
+        let ops = MockOtaOps::new(100);
+        let url = "https://example.org/fw.bin";
+        let fw = vec![5u8; 512];
+        let body = sample_manifest("2.0.2", "zte,g100s-17n3", "2.0", 512, &sha256_hex(&fw), url);
+        ops.manifests.borrow_mut().insert(crate::config::DEFAULT_MANIFEST_URL.into(), Ok(body.clone()));
+        ops.downloads.borrow_mut().insert(url.into(), Ok(fw));
+        download(root, &ops, DownloadRequest::default()).unwrap();
+        let sig = fx.root.join("tmp/zte-ota/latest.json.sig");
+        fs::write(&sig, b"tampered").unwrap();
+        assert!(apply(root, &ops, ApplyRequest::default()).is_err());
+        fs::write(&sig, b"test-signature").unwrap();
+        *ops.now.borrow_mut() = 2_000_000_000;
+        assert!(apply(root, &ops, ApplyRequest::default()).is_err());
+        *ops.now.borrow_mut() = 101;
+        fs::write(fx.root.join("rom/etc/zwrt_sequence"), b"203").unwrap();
+        assert!(apply(root, &ops, ApplyRequest::default()).is_err());
+        assert!(ops.flash_calls.borrow().is_empty());
+        assert!(!fx.root.join("tmp/zte-ota/handoff.json").exists());
+        assert!(OtaManifest::parse(&body.replace("/v2", "/v1"), false).is_err());
+        assert!(OtaManifest::parse(&body.replace("\"size\": 512", "\"size\": 67108865"), false).is_err());
+    }
+
+    #[test]
+    fn exclusive_writer_and_config_update_invalidate_staged_authority() {
+        let fx = TestFixture::new("config-lock", "zte,g100s-17n3", MTD_G100S_464M, 260_000, "2.0.0");
+        let root = Some(fx.root.as_path());
+        let ops = MockOtaOps::new(600);
+        let patch = crate::json::parse_rpc_input(r#"{"channel":"beta"}"#).unwrap();
+        let guard = transaction::lock(root).unwrap();
+        assert!(config_set(root, &ops, &patch).is_err());
+        drop(guard);
+        CheckCache::default().save(root).unwrap();
+        for name in ["latest.json", "latest.json.sig", "firmware.bin"] {
+            fs::write(fx.root.join("tmp/zte-ota").join(name), b"stale").unwrap();
+        }
+        config_set(root, &ops, &patch).unwrap();
+        assert_eq!(OtaConfig::load(root).channel, "beta");
+        assert!(CheckCache::load(root).is_none());
+        for name in ["latest.json", "latest.json.sig", "firmware.bin"] {
+            assert!(!fx.root.join("tmp/zte-ota").join(name).exists());
+        }
+        assert!(fx.root.join("tmp/zte-ota/transaction.lock").exists());
+    }
+
+    #[test]
+    fn boot_requires_new_id_rom_identity_rw_mounts_and_config_restore() {
+        let fx = TestFixture::new("boot", "zte,g100s-17n3", MTD_G100S_464M, 260_000, "2.0.1");
+        let root = Some(fx.root.as_path());
+        let ops = MockOtaOps::new(601);
+        let plan = sample_manifest("2.0.1", "zte,g100s-17n3", "2.0", 512, &"a".repeat(64),
+                                   "https://example.org/fw.bin");
+        let signed = OtaManifest::parse(&plan, false).unwrap().stable.unwrap();
+        let (id, _) = transaction::handoff(root, &signed, &"a".repeat(64), true).unwrap();
+        let handoff = fx.root.join("tmp/zte-ota/handoff.json");
+        let raw = fs::read_to_string(&handoff).unwrap();
+        fs::remove_file(handoff).unwrap();
+        fs::create_dir_all(fx.root.join("overlay/.zwrt")).unwrap();
+        let receipt = fx.root.join("overlay/.zwrt/upgrade-receipt.json");
+        fs::write(&receipt, format!("{},\"backup_verified\":true}}", raw.trim_end_matches('}'))).unwrap();
+        for etc in ["rom/etc", "etc"] {
+            fs::write(fx.root.join(etc).join("zwrt_build"), &signed.build_id).unwrap();
+            fs::write(fx.root.join(etc).join("zwrt_sequence"), "202").unwrap();
+        }
+        fs::write(fx.root.join("proc/mounts"), "overlay / overlay rw 0 0\nubi0:rootfs_data /overlay ubifs rw 0 0\n").unwrap();
+        fs::write(fx.root.join("tmp/zwrt-config-restored"), "ok").unwrap();
+        assert!(transaction::confirm_attempt(root, &ops, false).is_err());
+        assert_eq!(OtaState::load(root).phase, Phase::Idle); // early probe cannot publish terminal failure
+        assert!(transaction::boot_confirm(root, &ops).is_err()); // same boot
+        fs::write(fx.root.join("proc/sys/kernel/random/boot_id"), "cccccccc-cccc-cccc-cccc-cccccccccccc").unwrap();
+        fs::write(fx.root.join("tmp/zwrt-config-restored"), "failed").unwrap();
+        assert!(transaction::boot_confirm(root, &ops).is_err());
+        fs::write(fx.root.join("tmp/zwrt-config-restored"), "ok").unwrap();
+        fs::write(fx.root.join("rom/etc/zwrt_version"), "2.0.0").unwrap();
+        assert!(transaction::boot_confirm(root, &ops).is_err());
+        fs::write(fx.root.join("rom/etc/zwrt_version"), "2.0.1").unwrap();
+        transaction::boot_confirm(root, &ops).unwrap();
+        let state = OtaState::load(root);
+        assert_eq!(state.phase, Phase::Confirmed);
+        assert_eq!(state.transaction_id, Some(id));
+        assert!(!receipt.exists());
+    }
+
 }

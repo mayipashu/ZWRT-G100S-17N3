@@ -1,31 +1,25 @@
 {
 	"luci-zte-ota": {
-		"description": "Grant least-privilege access to ZWRT OTA firmware update checks, configuration, and verified upgrades",
+		"description": "读取更新信息，按授权检查、下载和安装固件",
 		"read": {
 			"ubus": {
 				"luci.zte-ota": [
 					"status",
-					"check",
 					"config_get"
 				]
-			},
-			"uci": [
-				"zte_ota"
-			]
+			}
 		},
 		"write": {
 			"ubus": {
 				"luci.zte-ota": [
+					"check",
 					"download",
 					"verify",
 					"apply",
 					"cancel",
 					"config_set"
 				]
-			},
-			"uci": [
-				"zte_ota"
-			]
+			}
 		}
 	}
 }

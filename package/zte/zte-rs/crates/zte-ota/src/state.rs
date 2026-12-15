@@ -7,11 +7,9 @@ use std::io::{self, Write};
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::Duration;
 
 use zte_sys::json::JsonWriter;
-use zte_sys::libc_ffi::{kill, pid_t, SIGTERM};
+use zte_sys::libc_ffi::{kill, pid_t};
 
 use crate::board::{resolve_sysroot, RAM_GUARD_HEADROOM_BYTES};
 use crate::json::{parse_json, JsonValue};
@@ -23,7 +21,6 @@ pub const STAGING_DIR: &str = "/tmp/zte-ota";
 pub const FIRMWARE_PART_PATH: &str = "/tmp/zte-ota/firmware.bin.part";
 pub const FIRMWARE_READY_PATH: &str = "/tmp/zte-ota/firmware.bin";
 
-const SIGKILL: c_int = 9;
 const EPERM: c_int = 1;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -44,7 +41,7 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> io::Result<()> {
     };
 
     let write_res = (|| -> io::Result<()> {
-        let mut f = File::create(&tmp_path)?;
+        let mut f = File::options().write(true).create_new(true).open(&tmp_path)?;
         f.write_all(content)?;
         f.flush()?;
         Ok(())
@@ -94,23 +91,6 @@ pub fn is_pid_alive(sysroot: Option<&Path>, pid: u32) -> bool {
     err.raw_os_error() == Some(EPERM)
 }
 
-/// Gracefully terminate an active download/worker PID (`SIGTERM` -> wait -> `SIGKILL`).
-pub fn terminate_pid(pid: u32) {
-    if pid == 0 || pid == std::process::id() {
-        return;
-    }
-    let _ = unsafe { kill(pid as pid_t, SIGTERM) };
-    for _ in 0..6 {
-        if !is_pid_alive(None, pid) {
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    if is_pid_alive(None, pid) {
-        let _ = unsafe { kill(pid as pid_t, SIGKILL) };
-    }
-}
-
 /// Delete `/tmp/zte-ota/firmware.bin*` staging artifacts.
 pub fn cleanup_staged_files(sysroot: Option<&Path>) -> io::Result<()> {
     let dir = resolve_sysroot(sysroot, STAGING_DIR);
@@ -118,11 +98,12 @@ pub fn cleanup_staged_files(sysroot: Option<&Path>) -> io::Result<()> {
         return Ok(());
     }
     let entries = fs::read_dir(&dir)?;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry?;
         let name = entry.file_name();
         if let Some(s) = name.to_str() {
             if s.starts_with("firmware.bin") {
-                let _ = fs::remove_file(entry.path());
+                fs::remove_file(entry.path())?;
             }
         }
     }
@@ -137,6 +118,7 @@ pub enum Phase {
     Verifying,
     Ready,
     Flashing,
+    Confirmed,
     Error,
 }
 
@@ -153,6 +135,7 @@ impl Phase {
             Phase::Downloading => "downloading",
             Phase::Verifying => "verifying",
             Phase::Ready => "ready",
+            Phase::Confirmed => "confirmed",
             Phase::Flashing => "flashing",
             Phase::Error => "error",
         }
@@ -163,6 +146,7 @@ impl Phase {
             "downloading" => Phase::Downloading,
             "verifying" => Phase::Verifying,
             "ready" => Phase::Ready,
+            "confirmed" => Phase::Confirmed,
             "flashing" => Phase::Flashing,
             "error" => Phase::Error,
             _ => Phase::Idle,
@@ -324,6 +308,7 @@ impl CheckCache {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OtaState {
     pub phase: Phase,
+    pub transaction_id: Option<String>,
     pub updated_at: u64,
     pub version: Option<String>,
     pub filename: Option<String>,
@@ -355,6 +340,7 @@ impl OtaState {
     pub fn idle(now: u64, message: Option<String>) -> Self {
         Self {
             phase: Phase::Idle,
+            transaction_id: None,
             updated_at: now,
             version: None,
             filename: None,
@@ -380,6 +366,7 @@ impl OtaState {
     pub fn write_json(&self, jw: &mut JsonWriter) {
         jw.begin_obj();
         jw.kv_str("phase", self.phase.as_str());
+        jw.kv_opt_str("transaction_id", self.transaction_id.as_deref());
         jw.kv_u64("updated_at", self.updated_at);
         jw.kv_opt_str("version", self.version.as_deref());
         jw.kv_opt_str("filename", self.filename.as_deref());
@@ -423,6 +410,7 @@ impl OtaState {
             .as_object()
             .ok_or_else(|| "state.json root must be an object".to_string())?;
         Ok(Self {
+            transaction_id: opt_str(obj.get("transaction_id")),
             phase: opt_str(obj.get("phase"))
                 .map(|s| Phase::parse(&s))
                 .unwrap_or(Phase::Idle),
@@ -497,7 +485,7 @@ impl OtaState {
                     self.speed_bps = 0;
                     self.eta_sec = None;
                     self.error = Some(
-                        "Previous background download stopped unexpectedly. Please retry."
+                        "上一次下载意外停止，请重试。"
                             .to_string(),
                     );
                     changed = true;
@@ -515,25 +503,18 @@ impl OtaState {
     }
 }
 
-/// Kill active download/worker PIDs, remove `/tmp/zte-ota/firmware.bin*`, and reset `state.json` to `idle`.
+/// Called only under the writer lock. Remove `/tmp/zte-ota/firmware.bin*`, and reset `state.json` to `idle`.
 pub fn cancel(
     sysroot: Option<&Path>,
-    kill_fn: &dyn Fn(u32),
     now: u64,
 ) -> Result<OtaState, String> {
     let cur = OtaState::load(sysroot);
     if cur.phase == Phase::Flashing {
         return Err("Cannot cancel while firmware flashing is already underway.".to_string());
     }
-    if let Some(curl_pid) = cur.curl_pid {
-        kill_fn(curl_pid);
-    }
-    if let Some(worker_pid) = cur.worker_pid {
-        kill_fn(worker_pid);
-    }
     cleanup_staged_files(sysroot)
         .map_err(|e| format!("failed to remove staged firmware files: {e}"))?;
-    let idle = OtaState::idle(now, Some("Upgrade cancelled.".to_string()));
+    let idle = OtaState::idle(now, Some("已取消升级。".to_string()));
     idle.save(sysroot)
         .map_err(|e| format!("failed to persist idle state: {e}"))?;
     Ok(idle)
@@ -546,7 +527,6 @@ fn opt_str(v: Option<&JsonValue>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -634,11 +614,9 @@ mod tests {
         st.curl_pid = Some(5555);
         st.save(Some(&root)).unwrap();
 
-        let killed = RefCell::new(Vec::new());
-        let after = cancel(Some(&root), &|pid| killed.borrow_mut().push(pid), 205).unwrap();
+        let after = cancel(Some(&root), 205).unwrap();
         assert_eq!(after.phase, Phase::Idle);
         assert!(!after.ready_to_flash);
-        assert_eq!(*killed.borrow(), vec![5555, 4321]);
         assert!(!staged_dir.join("firmware.bin.part").exists());
         assert!(!staged_dir.join("firmware.bin").exists());
 

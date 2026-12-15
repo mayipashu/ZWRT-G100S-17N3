@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Generate and validate ZWRT OTA manifests (schema: zwrt-ota-manifest/v1)."""
+"""Generate ZWRT v2 manifests or a pinned v1 bootstrap for previously installed clients."""
 
 import argparse
 from datetime import datetime, timezone
@@ -16,6 +16,14 @@ from urllib.parse import urlsplit
 import zlib
 
 SCHEMA_VERSION = "zwrt-ota-manifest/v1"
+SCHEMA_V2 = "zwrt-ota-manifest/v2"
+
+
+def signing():
+    # Also works for callers loading this script via importlib or runpy.
+    import runpy
+    return runpy.run_path(str(Path(__file__).with_name("ota_signing.py")))
+
 DEFAULT_BASE_URL_TEMPLATE = (
     "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/{tag}"
 )
@@ -312,7 +320,7 @@ def validate_channel(channel_name: str, channel: object) -> None:
 def validate_manifest(data: object) -> None:
     require(isinstance(data, dict), "Manifest root must be a JSON object")
     require(
-        data.get("schema") == SCHEMA_VERSION,
+        data.get("schema") in (SCHEMA_VERSION, SCHEMA_V2),
         f"Unsupported or missing schema: {data.get('schema')!r} (expected {SCHEMA_VERSION!r})",
     )
     require("generated_at" in data, "Manifest missing required field 'generated_at'")
@@ -325,6 +333,15 @@ def validate_manifest(data: object) -> None:
     for ch in VALID_CHANNELS:
         require(ch in channels, f"Manifest channels missing key {ch!r}")
         validate_channel(ch, channels[ch])
+        entry = channels[ch]
+        if data["schema"] == SCHEMA_V2 and entry is not None:
+            require(isinstance(entry.get("build_id"), str) and re.fullmatch(r"[0-9a-f]{40}", entry["build_id"])
+                    and entry["build_id"] != "0" * 40, "Invalid build_id")
+            for k in ("release_sequence", "expires_at"):
+                require(type(entry.get(k)) is int and 0 < entry[k] < 2**63, f"Invalid {k}")
+            require(entry["expires_at"] > datetime.fromisoformat(
+                entry["published_at"].replace("Z", "+00:00")).timestamp(), "Release expiry predates publication")
+            require(all(b["size"] <= 64 * 1024 * 1024 for b in entry["boards"].values()), "Image over 64 MiB")
 
     require(
         any(channels[ch] is not None for ch in VALID_CHANNELS),
@@ -335,7 +352,8 @@ def validate_manifest(data: object) -> None:
 def load_manifest(path: Path) -> dict:
     require(path.is_file(), f"Manifest file not found: {path}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        require(path.stat().st_size <= 256 * 1024, "Manifest exceeds 256 KiB")
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=signing()["unique"])
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ManifestError(f"Invalid JSON in {path}: {exc}") from exc
     validate_manifest(data)
@@ -351,6 +369,12 @@ def build_manifest(
     min_version: str = "1.0.0",
     merge_existing: Path | None = None,
     now_iso: str | None = None,
+    v2: bool = False,
+    bootstrap: bool = False,
+    public: Path | None = None,
+    build_id: str | None = None,
+    sequence: int | None = None,
+    expires_at: int | None = None,
 ) -> dict:
     require(release_dir.is_dir(), f"Release directory not found: {release_dir}")
     require(channel in VALID_CHANNELS, f"Unsupported channel: {channel!r}")
@@ -358,6 +382,16 @@ def build_manifest(
     clean_tag = tag.strip()
     require(bool(clean_tag), "Empty --tag")
     version = normalize_version(clean_tag, label="--tag")
+    if v2 or bootstrap:
+        require(not (v2 and bootstrap), "Choose --v2 or --legacy-bootstrap")
+        require(public is not None and public.is_file(), "Missing --public")
+        require(sequence is not None and build_id is not None, "Missing --sequence or --build-id")
+        if bootstrap:
+            require(channel == "stable" and version == "2.0.1" and sequence == 201 and merge_existing is None,
+                    "The legacy bridge must remain pinned to stable 2.0.1 (201)")
+        else:
+            require(expires_at is not None and expires_at > datetime.now(timezone.utc).timestamp(),
+                    "Missing or expired --expires-at")
     norm_min_version = normalize_version(min_version, label="--min-version")
 
     resolved_base_url = (
@@ -385,6 +419,11 @@ def build_manifest(
             f"Unsupported image filename: {image_path.name!r}",
         )
         info = inspect_sysupgrade_image(image_path)
+        if v2 or bootstrap:
+            desc = signing()["verify_image"](image_path, public.read_bytes())
+            require((desc["board"], desc["compat_version"], desc["version"], desc["build_id"],
+                     desc["release_sequence"]) == (info["board"], info["compat_version"], version,
+                     build_id, sequence), "Signed image does not match publication metadata")
         if expected_sums is not None:
             require(
                 image_path.name in expected_sums,
@@ -419,20 +458,31 @@ def build_manifest(
         "boards": boards_sorted,
     }
 
+    if v2 or bootstrap:
+        require(set(inspected) == set(signing()["LAYOUTS"]), "Both production boards are required")
+    if v2:
+        channel_payload.update(build_id=build_id, release_sequence=sequence, expires_at=expires_at)
+
     channels_map: dict[str, dict | None] = {"stable": None, "beta": None}
     if merge_existing is not None:
         prev = load_manifest(merge_existing)
+        if v2:
+            require(prev["schema"] == SCHEMA_V2, "Cannot inherit v1 into v2")
+            signing()["verify_bytes"](merge_existing.read_bytes(), Path(str(merge_existing) + ".sig").read_bytes(),
+                                       public.read_bytes())
         other_channel = "beta" if channel == "stable" else "stable"
         channels_map[other_channel] = prev["channels"][other_channel]
 
     channels_map[channel] = channel_payload
 
     manifest = {
-        "schema": SCHEMA_VERSION,
+        "schema": SCHEMA_V2 if v2 else SCHEMA_VERSION,
         "generated_at": now_iso,
         "channels": channels_map,
     }
     validate_manifest(manifest)
+    require(len((json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode()) <= 256 * 1024,
+            "Manifest exceeds 256 KiB")
     return manifest
 
 
@@ -518,6 +568,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="PREV_LATEST_JSON",
         help="Preserve the other channel from an existing latest.json when publishing.",
     )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--v2", action="store_true", help="Require signed images and produce v2 metadata")
+    mode.add_argument("--legacy-bootstrap", action="store_true", help="Pin v1 stable to the dual-board 2.0.1 bridge")
+    parser.add_argument("--public", type=Path, help="Trusted usign public key")
+    parser.add_argument("--build-id", help="Full lowercase source commit")
+    parser.add_argument("--sequence", type=int)
+    parser.add_argument("--expires-at", type=int, help="UTC expiry, Unix seconds")
     return parser
 
 
@@ -526,7 +583,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.verify is not None:
+        if args.v2 or args.public:
+            require(args.public, "--verify --v2 requires --public")
+            require(args.verify.stat().st_size <= 256 * 1024, "Manifest exceeds 256 KiB")
+            signing()["verify_bytes"](args.verify.read_bytes(), Path(str(args.verify) + ".sig").read_bytes(),
+                                       args.public.read_bytes())
         manifest = load_manifest(args.verify)
+        require((manifest["schema"] == SCHEMA_V2) == args.v2, "Use --v2 --public for signed manifests")
+        if args.v2:
+            require(all(r is None or r["expires_at"] > datetime.now(timezone.utc).timestamp()
+                        for r in manifest["channels"].values()), "Expired signed manifest")
         print(f"OK: {args.verify} ({format_summary(manifest)})")
         return 0
 
@@ -549,6 +615,8 @@ def main(argv: list[str] | None = None) -> int:
         notes=notes,
         min_version=args.min_version,
         merge_existing=args.merge_existing,
+        v2=args.v2, bootstrap=args.legacy_bootstrap, public=args.public,
+        build_id=args.build_id, sequence=args.sequence, expires_at=args.expires_at,
     )
 
     if args.output is None or args.output == "-":
@@ -563,6 +631,6 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (ManifestError, OSError, struct.error, json.JSONDecodeError) as exc:
+    except (ValueError, OSError, struct.error) as exc:
         sys.stderr.write(f"ERROR: {exc}\n")
         raise SystemExit(1)

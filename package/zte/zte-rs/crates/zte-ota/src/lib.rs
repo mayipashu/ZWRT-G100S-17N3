@@ -8,6 +8,8 @@ pub mod json;
 pub mod semver;
 pub mod sha256;
 pub mod state;
+mod transaction;
+mod transport;
 
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -42,9 +44,10 @@ Usage:\n\
 
 fn read_all_stdin() -> Result<String, String> {
     let mut buf = String::new();
-    io::stdin()
+    io::stdin().take(16385)
         .read_to_string(&mut buf)
         .map_err(|e| format!("failed to read stdin: {e}"))?;
+    if buf.len() > 16384 { return Err("请求内容过大".into()); }
     Ok(buf)
 }
 
@@ -254,6 +257,9 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 
     let result: Result<String, (i32, String)> = match subcmd {
+        "_apply-worker" if rest.len() == 1 => transaction::launch_flash(&rest[0], &ops).map_err(|e| (1, e)),
+        "_boot-probe" if rest.is_empty() => transaction::confirm_attempt(None, &ops, false).map_err(|e| (1, e)),
+        "boot-confirm" if rest.is_empty() => transaction::boot_confirm(None, &ops).map_err(|e| (1, e)),
         "status" => {
             if !rest.is_empty() {
                 Err((2, format!("unexpected argument '{}'", rest[0])))
@@ -396,7 +402,7 @@ mod tests {
             Ok(8888)
         }
 
-        fn kill_pid(&self, _pid: u32) {}
+        fn authenticate(&self, _: &Path, _: &Path) -> Result<(), String> { Ok(()) }
     }
 
     fn make_rpc_sysroot(tag: &str) -> PathBuf {
@@ -426,6 +432,12 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join("etc/zwrt_version"), "2.0.0\n").unwrap();
+        fs::create_dir_all(root.join("rom/etc")).unwrap();
+        fs::create_dir_all(root.join("proc/sys/kernel/random")).unwrap();
+        fs::copy(root.join("etc/zwrt_version"), root.join("rom/etc/zwrt_version")).unwrap();
+        fs::write(root.join("rom/etc/zwrt_sequence"), "200").unwrap();
+        fs::write(root.join("proc/sys/kernel/random/boot_id"), "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap();
+        fs::write(root.join("proc/sys/kernel/random/uuid"), "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap();
         root
     }
 
@@ -436,10 +448,12 @@ mod tests {
         let sha = sha256_hex(&fw);
         let manifest = format!(
             r#"{{
-              "schema": "zwrt-ota-manifest/v1",
+              "schema": "zwrt-ota-manifest/v2",
               "generated_at": "2026-12-15T12:00:00Z",
               "channels": {{
                 "stable": {{
+                  "release_sequence": 202, "expires_at": 2000000000,
+                  "build_id": "123456789abcdef0123456789abcdef012345678",
                   "version": "2.0.2",
                   "published_at": "2026-12-15T12:00:00Z",
                   "notes": "Security and stability updates.",
@@ -517,7 +531,7 @@ mod tests {
         // 7. cancel during flashing returns structured ok=false error
         let cn = parse_json(&run_rpc_dispatch("cancel", "{}", Some(&root), &ops)).unwrap();
         assert_eq!(cn.get_bool("ok"), Some(false));
-        assert!(cn.get_str("error").unwrap().contains("flashing"));
+        assert!(cn.get_str("error").unwrap().contains("无法取消"));
 
         // 8. unknown method & malformed JSON return structured ok=false errors
         let unk = parse_json(&run_rpc_dispatch("drop_table", "{}", Some(&root), &ops)).unwrap();

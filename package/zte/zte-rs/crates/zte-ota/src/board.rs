@@ -43,12 +43,12 @@ pub struct DeviceInfo {
     pub mem_available_bytes: u64,
 }
 
-/// Resolve an absolute Linux path against an optional test `sysroot` (or `ZTE_SYSROOT` env var).
+/// Resolve an absolute Linux path against an optional test `sysroot`.
 pub fn resolve_sysroot(sysroot: Option<&Path>, abs_path: &str) -> PathBuf {
     match sysroot {
         Some(root) if root != Path::new("/") => root.join(abs_path.trim_start_matches('/')),
         Some(_) => PathBuf::from(abs_path),
-        None => zte_sys::sysfs::resolve_path(abs_path),
+        None => PathBuf::from(abs_path),
     }
 }
 
@@ -251,22 +251,22 @@ pub fn parse_proc_meminfo(text: &str) -> (u64, u64) {
     (total_bytes, avail_bytes)
 }
 
-/// Evaluate RAM guard: requires `mem_available_bytes >= image_size_bytes + 48 MiB`.
+/// Evaluate RAM guard: reserve the staged archive, extracted parts and the recovery ramroot.
 pub fn evaluate_ram_guard(
     mem_total_bytes: u64,
     mem_available_bytes: u64,
     image_size_bytes: u64,
 ) -> RamGuard {
-    let required_bytes = image_size_bytes.saturating_add(RAM_GUARD_HEADROOM_BYTES);
+    let required_bytes = image_size_bytes.saturating_mul(2).saturating_add(RAM_GUARD_HEADROOM_BYTES);
     let enough_ram = mem_available_bytes >= required_bytes;
     let avail_mib = mem_available_bytes / (1024 * 1024);
     let mib = 1024 * 1024;
     let req_mib = required_bytes.saturating_add(mib - 1) / mib;
     let message = if enough_ram {
-        format!("Sufficient free memory available ({avail_mib} MiB free, {req_mib} MiB required).")
+        format!("可用内存 {avail_mib} MiB，需要 {req_mib} MiB。")
     } else {
         format!(
-            "Insufficient free memory for safe upgrade ({avail_mib} MiB available, {req_mib} MiB required including 48 MiB system headroom). Close unused services or reboot before retrying."
+            "可用 {avail_mib} MiB，升级需要 {req_mib} MiB（含 48 MiB 系统预留）。请释放内存后重试。"
         )
     };
     RamGuard {
@@ -426,9 +426,9 @@ mod tests {
     }
 
     #[test]
-    fn ram_guard_enforces_image_plus_48_mib_headroom() {
+    fn ram_guard_reserves_archive_and_extraction_plus_headroom() {
         let image_size = 35 * 1024 * 1024; // 35 MiB
-        let required = image_size + RAM_GUARD_HEADROOM_BYTES; // 83 MiB
+        let required = 2 * image_size + RAM_GUARD_HEADROOM_BYTES; // 118 MiB
 
         let pass = evaluate_ram_guard(256 * 1024 * 1024, required, image_size);
         assert!(pass.enough_ram);
