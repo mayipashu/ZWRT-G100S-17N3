@@ -368,7 +368,7 @@ class TestGenOtaManifest(unittest.TestCase):
         assert_rejected("shell-metachar-url", lambda m: m["channels"]["stable"]["boards"]["zte,g100s-17n3"].__setitem__("url", "https://example.com/fw.bin;id"))
         assert_rejected("zero-size", lambda m: m["channels"]["stable"]["boards"]["zte,g100s-17n3"].__setitem__("size", 0))
         assert_rejected("bool-size", lambda m: m["channels"]["stable"]["boards"]["zte,g100s-17n3"].__setitem__("size", True))
-        assert_rejected("wrong-schema", lambda m: m.__setitem__("schema", "zwrt-ota-manifest/v2"))
+        assert_rejected("wrong-schema", lambda m: m.__setitem__("schema", "zwrt-ota-manifest/v0"))
         assert_rejected("all-channels-null", lambda m: m["channels"].__setitem__("stable", None))
         assert_rejected("unknown-channel", lambda m: m["channels"].__setitem__("nightly", None))
         assert_rejected("v-prefix-version", lambda m: m["channels"]["stable"].__setitem__("version", "v2.0.0"))
@@ -578,6 +578,7 @@ class TestRpcdAndAcl(unittest.TestCase):
         uci_text = UCI_CONFIG.read_text(encoding="utf-8")
         self.assertIn("config ota 'main'", uci_text)
         self.assertIn("option channel 'stable'", uci_text)
+        self.assertIn("option manifest_url 'https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json'", uci_text)
         self.assertIn("option mirror_mode 'auto'", uci_text)
 
         self.assertTrue(HOTPLUG_SCRIPT.is_file(), f"Missing hotplug script: {HOTPLUG_SCRIPT}")

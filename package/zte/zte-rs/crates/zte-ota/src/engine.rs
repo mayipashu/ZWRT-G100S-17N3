@@ -290,7 +290,7 @@ fn format_check_response(device: &DeviceInfo, cache: &CheckCache, cached: bool) 
     jw.into_string()
 }
 
-/// Passive update check against `ota/v2/latest.json` (NEVER downloads or flashes).
+/// Passive update check against `ota/latest.json` (NEVER downloads or flashes).
 pub fn check(sysroot: Option<&Path>, ops: &dyn OtaOps, req: CheckRequest) -> Result<String, String> {
     let _guard = transaction::writable(sysroot)?;
     let config = OtaConfig::load(sysroot);
@@ -1441,7 +1441,7 @@ mod tests {
     ) -> String {
         format!(
             r#"{{
-              "schema": "zwrt-ota-manifest/v2",
+              "schema": "zwrt-ota-manifest/v1",
               "generated_at": "2026-12-15T12:00:00Z",
               "channels": {{
                 "stable": {{
@@ -1898,7 +1898,7 @@ mod tests {
         let fw_url = "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.0.0/fw.bin";
         let manifest = format!(
             r#"{{
-              "schema": "zwrt-ota-manifest/v2",
+              "schema": "zwrt-ota-manifest/v1",
               "generated_at": "2026-12-15T12:00:00Z",
               "channels": {{
                 "stable": {{
@@ -1953,7 +1953,7 @@ mod tests {
 
         let manifest = format!(
             r#"{{
-              "schema": "zwrt-ota-manifest/v2",
+              "schema": "zwrt-ota-manifest/v1",
               "generated_at": "2026-12-15T12:00:00Z",
               "channels": {{
                 "stable": null,
@@ -2021,7 +2021,8 @@ mod tests {
         assert!(apply(root, &ops, ApplyRequest::default()).is_err());
         assert!(ops.flash_calls.borrow().is_empty());
         assert!(!fx.root.join("tmp/zte-ota/handoff.json").exists());
-        assert!(OtaManifest::parse(&body.replace("/v2", "/v1"), false).is_err());
+        assert!(OtaManifest::parse(&body.replace("/v1", "/v0"), false).is_err());
+        assert!(OtaManifest::parse(&body.replace("\"release_sequence\": 202,", ""), false).is_err());
         assert!(OtaManifest::parse(&body.replace("\"size\": 512", "\"size\": 67108865"), false).is_err());
     }
 

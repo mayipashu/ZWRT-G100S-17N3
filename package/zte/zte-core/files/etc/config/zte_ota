@@ -1,7 +1,7 @@
 config ota 'main'
 	option enabled '1'
 	option channel 'stable'
-	option manifest_url 'https://heroicus.github.io/ZWRT-G100S-17N3/ota/v2/latest.json'
+	option manifest_url 'https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json'
 	option mirror_mode 'auto'
 	option mirror_prefix 'https://ghfast.top/'
 	option custom_manifest_url ''

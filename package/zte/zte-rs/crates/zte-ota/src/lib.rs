@@ -448,7 +448,7 @@ mod tests {
         let sha = sha256_hex(&fw);
         let manifest = format!(
             r#"{{
-              "schema": "zwrt-ota-manifest/v2",
+              "schema": "zwrt-ota-manifest/v1",
               "generated_at": "2026-12-15T12:00:00Z",
               "channels": {{
                 "stable": {{

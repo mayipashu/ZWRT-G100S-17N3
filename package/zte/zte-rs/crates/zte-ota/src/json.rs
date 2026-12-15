@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Strict zero-dependency RFC 8259 JSON parser, `zwrt-ota-manifest/v2` schema parser,
+//! Strict zero-dependency RFC 8259 JSON parser, `zwrt-ota-manifest/v1` schema parser,
 //! and RPC stdin JSON helper.
 
 use std::collections::BTreeMap;
@@ -9,7 +9,7 @@ use crate::config::validate_url;
 use crate::semver::SemVer;
 use crate::sha256::is_valid_sha256_hex;
 
-pub const MANIFEST_SCHEMA_V2: &str = "zwrt-ota-manifest/v2";
+pub const MANIFEST_SCHEMA_V1: &str = "zwrt-ota-manifest/v1";
 const MAX_JSON_DEPTH: usize = 64;
 
 /// Strict RFC 8259 JSON value tree.
@@ -455,7 +455,7 @@ pub struct ChannelRelease {
     pub boards: BTreeMap<String, BoardArtifact>,
 }
 
-/// Parsed `zwrt-ota-manifest/v2` release manifest.
+/// Parsed `zwrt-ota-manifest/v1` release manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OtaManifest {
     pub schema: String,
@@ -476,9 +476,9 @@ impl OtaManifest {
             .get("schema")
             .and_then(JsonValue::as_str)
             .ok_or_else(|| "OTA manifest missing 'schema' string".to_string())?;
-        if schema != MANIFEST_SCHEMA_V2 {
+        if schema != MANIFEST_SCHEMA_V1 {
             return Err(format!(
-                "unsupported OTA manifest schema '{schema}' (expected '{MANIFEST_SCHEMA_V2}')"
+                "unsupported OTA manifest schema '{schema}' (expected '{MANIFEST_SCHEMA_V1}')"
             ));
         }
 
@@ -683,9 +683,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_valid_zwrt_ota_manifest_v2_and_normalizes_board() {
+    fn parses_valid_zwrt_ota_manifest_v1_and_normalizes_board() {
         let manifest_json = r#"{
-          "schema": "zwrt-ota-manifest/v2",
+          "schema": "zwrt-ota-manifest/v1",
           "generated_at": "2026-12-15T12:00:00Z",
           "channels": {
             "stable": {
@@ -710,7 +710,7 @@ mod tests {
         }"#;
 
         let m = OtaManifest::parse(manifest_json, false).expect("manifest valid");
-        assert_eq!(m.schema, MANIFEST_SCHEMA_V2);
+        assert_eq!(m.schema, MANIFEST_SCHEMA_V1);
         assert!(m.beta.is_none());
         let st = m.channel("stable").expect("stable channel");
         assert_eq!(st.version, "2.0.1");
@@ -729,7 +729,7 @@ mod tests {
         assert!(OtaManifest::parse(bad_schema, false).is_err());
 
         let bad_url = r#"{
-          "schema": "zwrt-ota-manifest/v2",
+          "schema": "zwrt-ota-manifest/v1",
           "channels": {
             "stable": {
               "release_sequence": 202, "expires_at": 2000000000,
@@ -754,5 +754,10 @@ mod tests {
             .replace("http://", "https://")
             .replace("fw.bin", "../etc/passwd");
         assert!(OtaManifest::parse(&bad_filename, false).is_err());
+
+        let missing_seq = bad_url
+            .replace("http://", "https://")
+            .replace("\"release_sequence\": 202,", "");
+        assert!(OtaManifest::parse(&missing_seq, false).is_err());
     }
 }

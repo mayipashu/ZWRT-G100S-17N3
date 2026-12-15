@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Generate ZWRT v2 manifests or a pinned v1 bootstrap for previously installed clients."""
+"""Generate and validate ZWRT OTA manifests (zwrt-ota-manifest/v1)."""
 
 import argparse
 from datetime import datetime, timezone
@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 import zlib
 
 SCHEMA_VERSION = "zwrt-ota-manifest/v1"
-SCHEMA_V2 = "zwrt-ota-manifest/v2"
+SIGNED_CHANNEL_FIELDS = ("build_id", "release_sequence", "expires_at")
 
 
 def signing():
@@ -317,10 +317,38 @@ def validate_channel(channel_name: str, channel: object) -> None:
         validate_https_url(info["url"], label=f"boards.{board_name}.url")
 
 
-def validate_manifest(data: object) -> None:
+def has_signed_metadata(entry: dict) -> bool:
+    return any(k in entry for k in SIGNED_CHANNEL_FIELDS)
+
+
+def validate_signed_channel_fields(channel_name: str, entry: dict) -> None:
+    require(
+        isinstance(entry.get("build_id"), str)
+        and bool(re.fullmatch(r"[0-9a-f]{40}", entry["build_id"]))
+        and entry["build_id"] != "0" * 40,
+        f"Channel {channel_name!r} has invalid build_id",
+    )
+    for k in ("release_sequence", "expires_at"):
+        require(
+            type(entry.get(k)) is int and 0 < entry[k] < 2**63,
+            f"Channel {channel_name!r} has invalid {k}",
+        )
+    require(
+        entry["expires_at"] > datetime.fromisoformat(
+            entry["published_at"].replace("Z", "+00:00")
+        ).timestamp(),
+        "Release expiry predates publication",
+    )
+    require(
+        all(b["size"] <= 64 * 1024 * 1024 for b in entry["boards"].values()),
+        "Image over 64 MiB",
+    )
+
+
+def validate_manifest(data: object, *, signed: bool = False) -> None:
     require(isinstance(data, dict), "Manifest root must be a JSON object")
     require(
-        data.get("schema") in (SCHEMA_VERSION, SCHEMA_V2),
+        data.get("schema") == SCHEMA_VERSION,
         f"Unsupported or missing schema: {data.get('schema')!r} (expected {SCHEMA_VERSION!r})",
     )
     require("generated_at" in data, "Manifest missing required field 'generated_at'")
@@ -334,14 +362,8 @@ def validate_manifest(data: object) -> None:
         require(ch in channels, f"Manifest channels missing key {ch!r}")
         validate_channel(ch, channels[ch])
         entry = channels[ch]
-        if data["schema"] == SCHEMA_V2 and entry is not None:
-            require(isinstance(entry.get("build_id"), str) and re.fullmatch(r"[0-9a-f]{40}", entry["build_id"])
-                    and entry["build_id"] != "0" * 40, "Invalid build_id")
-            for k in ("release_sequence", "expires_at"):
-                require(type(entry.get(k)) is int and 0 < entry[k] < 2**63, f"Invalid {k}")
-            require(entry["expires_at"] > datetime.fromisoformat(
-                entry["published_at"].replace("Z", "+00:00")).timestamp(), "Release expiry predates publication")
-            require(all(b["size"] <= 64 * 1024 * 1024 for b in entry["boards"].values()), "Image over 64 MiB")
+        if entry is not None and (signed or has_signed_metadata(entry)):
+            validate_signed_channel_fields(ch, entry)
 
     require(
         any(channels[ch] is not None for ch in VALID_CHANNELS),
@@ -349,14 +371,14 @@ def validate_manifest(data: object) -> None:
     )
 
 
-def load_manifest(path: Path) -> dict:
+def load_manifest(path: Path, *, signed: bool = False) -> dict:
     require(path.is_file(), f"Manifest file not found: {path}")
     try:
         require(path.stat().st_size <= 256 * 1024, "Manifest exceeds 256 KiB")
         data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=signing()["unique"])
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ManifestError(f"Invalid JSON in {path}: {exc}") from exc
-    validate_manifest(data)
+    validate_manifest(data, signed=signed)
     return data
 
 
@@ -369,8 +391,7 @@ def build_manifest(
     min_version: str = "1.0.0",
     merge_existing: Path | None = None,
     now_iso: str | None = None,
-    v2: bool = False,
-    bootstrap: bool = False,
+    signed: bool = False,
     public: Path | None = None,
     build_id: str | None = None,
     sequence: int | None = None,
@@ -382,16 +403,13 @@ def build_manifest(
     clean_tag = tag.strip()
     require(bool(clean_tag), "Empty --tag")
     version = normalize_version(clean_tag, label="--tag")
-    if v2 or bootstrap:
-        require(not (v2 and bootstrap), "Choose --v2 or --legacy-bootstrap")
+    if signed:
         require(public is not None and public.is_file(), "Missing --public")
         require(sequence is not None and build_id is not None, "Missing --sequence or --build-id")
-        if bootstrap:
-            require(channel == "stable" and version == "2.0.1" and sequence == 201 and merge_existing is None,
-                    "The legacy bridge must remain pinned to stable 2.0.1 (201)")
-        else:
-            require(expires_at is not None and expires_at > datetime.now(timezone.utc).timestamp(),
-                    "Missing or expired --expires-at")
+        require(
+            expires_at is not None and expires_at > datetime.now(timezone.utc).timestamp(),
+            "Missing or expired --expires-at",
+        )
     norm_min_version = normalize_version(min_version, label="--min-version")
 
     resolved_base_url = (
@@ -419,7 +437,7 @@ def build_manifest(
             f"Unsupported image filename: {image_path.name!r}",
         )
         info = inspect_sysupgrade_image(image_path)
-        if v2 or bootstrap:
+        if signed:
             desc = signing()["verify_image"](image_path, public.read_bytes())
             require((desc["board"], desc["compat_version"], desc["version"], desc["build_id"],
                      desc["release_sequence"]) == (info["board"], info["compat_version"], version,
@@ -458,41 +476,52 @@ def build_manifest(
         "boards": boards_sorted,
     }
 
-    if v2 or bootstrap:
+    if signed:
         require(set(inspected) == set(signing()["LAYOUTS"]), "Both production boards are required")
-    if v2:
         channel_payload.update(build_id=build_id, release_sequence=sequence, expires_at=expires_at)
 
     channels_map: dict[str, dict | None] = {"stable": None, "beta": None}
     if merge_existing is not None:
-        prev = load_manifest(merge_existing)
-        if v2:
-            require(prev["schema"] == SCHEMA_V2, "Cannot inherit v1 into v2")
-            signing()["verify_bytes"](merge_existing.read_bytes(), Path(str(merge_existing) + ".sig").read_bytes(),
-                                       public.read_bytes())
+        if signed:
+            require(merge_existing.is_file(), f"Manifest file not found: {merge_existing}")
+            require(merge_existing.stat().st_size <= 256 * 1024, "Manifest exceeds 256 KiB")
+            signing()["verify_bytes"](
+                merge_existing.read_bytes(),
+                Path(str(merge_existing) + ".sig").read_bytes(),
+                public.read_bytes(),
+            )
+            prev = load_manifest(merge_existing, signed=True)
+        else:
+            prev = load_manifest(merge_existing)
+            require(
+                not any(
+                    r is not None and has_signed_metadata(r)
+                    for r in prev["channels"].values()
+                ),
+                "Use --signed --public when merging a signed manifest",
+            )
         other_channel = "beta" if channel == "stable" else "stable"
         channels_map[other_channel] = prev["channels"][other_channel]
 
     channels_map[channel] = channel_payload
 
     manifest = {
-        "schema": SCHEMA_V2 if v2 else SCHEMA_VERSION,
+        "schema": SCHEMA_VERSION,
         "generated_at": now_iso,
         "channels": channels_map,
     }
-    validate_manifest(manifest)
+    validate_manifest(manifest, signed=signed)
     require(len((json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode()) <= 256 * 1024,
             "Manifest exceeds 256 KiB")
     return manifest
 
 
-def write_manifest_atomic(path: Path, manifest: dict) -> None:
-    payload = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
+def write_bytes_atomic(path: Path, payload: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".ota-manifest-", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "wb") as fh:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
@@ -500,6 +529,12 @@ def write_manifest_atomic(path: Path, manifest: dict) -> None:
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def write_manifest_atomic(path: Path, manifest: dict) -> bytes:
+    payload = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    write_bytes_atomic(path, payload)
+    return payload
 
 
 def format_summary(manifest: dict) -> str:
@@ -568,10 +603,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="PREV_LATEST_JSON",
         help="Preserve the other channel from an existing latest.json when publishing.",
     )
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--v2", action="store_true", help="Require signed images and produce v2 metadata")
-    mode.add_argument("--legacy-bootstrap", action="store_true", help="Pin v1 stable to the dual-board 2.0.1 bridge")
+    parser.add_argument(
+        "--signed",
+        action="store_true",
+        help="Require signed images/keys and emit signed release metadata (release_sequence, build_id, expires_at).",
+    )
     parser.add_argument("--public", type=Path, help="Trusted usign public key")
+    parser.add_argument(
+        "--secret",
+        type=Path,
+        help="Optional offline usign secret key to also emit <output>.sig in --signed mode.",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("usign", "pynacl"),
+        default="usign",
+        help="Signing backend used when --secret is provided (default: usign).",
+    )
     parser.add_argument("--build-id", help="Full lowercase source commit")
     parser.add_argument("--sequence", type=int)
     parser.add_argument("--expires-at", type=int, help="UTC expiry, Unix seconds")
@@ -583,21 +631,41 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.verify is not None:
-        if args.v2 or args.public:
-            require(args.public, "--verify --v2 requires --public")
+        require(args.secret is None, "--secret cannot be used with --verify")
+        if args.signed or args.public:
+            require(args.signed, "--verify --public requires --signed")
+            require(args.public is not None, "--verify --signed requires --public")
             require(args.verify.stat().st_size <= 256 * 1024, "Manifest exceeds 256 KiB")
-            signing()["verify_bytes"](args.verify.read_bytes(), Path(str(args.verify) + ".sig").read_bytes(),
-                                       args.public.read_bytes())
-        manifest = load_manifest(args.verify)
-        require((manifest["schema"] == SCHEMA_V2) == args.v2, "Use --v2 --public for signed manifests")
-        if args.v2:
-            require(all(r is None or r["expires_at"] > datetime.now(timezone.utc).timestamp()
-                        for r in manifest["channels"].values()), "Expired signed manifest")
+            signing()["verify_bytes"](
+                args.verify.read_bytes(),
+                Path(str(args.verify) + ".sig").read_bytes(),
+                args.public.read_bytes(),
+            )
+        manifest = load_manifest(args.verify, signed=args.signed)
+        is_signed = any(
+            r is not None and has_signed_metadata(r)
+            for r in manifest["channels"].values()
+        )
+        require(is_signed == args.signed, "Use --signed --public for signed manifests")
+        if args.signed:
+            require(
+                all(
+                    r is None or r["expires_at"] > datetime.now(timezone.utc).timestamp()
+                    for r in manifest["channels"].values()
+                ),
+                "Expired signed manifest",
+            )
         print(f"OK: {args.verify} ({format_summary(manifest)})")
         return 0
 
     if args.release_dir is None or args.tag is None:
         parser.error("--release-dir and --tag are required unless --verify is specified")
+    if args.secret is not None:
+        require(args.signed, "--secret requires --signed")
+        require(
+            args.output is not None and args.output != "-",
+            "--secret requires a file path in --output",
+        )
 
     if args.notes_file is not None:
         require(args.notes_file.is_file(), f"Notes file not found: {args.notes_file}")
@@ -615,16 +683,29 @@ def main(argv: list[str] | None = None) -> int:
         notes=notes,
         min_version=args.min_version,
         merge_existing=args.merge_existing,
-        v2=args.v2, bootstrap=args.legacy_bootstrap, public=args.public,
-        build_id=args.build_id, sequence=args.sequence, expires_at=args.expires_at,
+        signed=args.signed,
+        public=args.public,
+        build_id=args.build_id,
+        sequence=args.sequence,
+        expires_at=args.expires_at,
     )
 
     if args.output is None or args.output == "-":
         sys.stdout.write(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
     else:
         out_path = Path(args.output)
-        write_manifest_atomic(out_path, manifest)
-        print(f"Wrote {out_path} ({format_summary(manifest)})")
+        payload = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        if args.secret is not None:
+            sig_path = Path(str(out_path) + ".sig")
+            sig_bytes = signing()["sign_bytes"](
+                payload, args.secret, args.public.read_bytes(), args.backend
+            )
+            write_bytes_atomic(out_path, payload)
+            write_bytes_atomic(sig_path, sig_bytes)
+            print(f"Wrote {out_path} and {sig_path} ({format_summary(manifest)})")
+        else:
+            write_bytes_atomic(out_path, payload)
+            print(f"Wrote {out_path} ({format_summary(manifest)})")
     return 0
 
 

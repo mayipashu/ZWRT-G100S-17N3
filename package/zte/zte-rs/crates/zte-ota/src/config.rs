@@ -16,7 +16,7 @@ use crate::state::atomic_write;
 
 pub const UCI_CONFIG_PATH: &str = "/etc/config/zte_ota";
 pub const DEFAULT_MANIFEST_URL: &str =
-    "https://heroicus.github.io/ZWRT-G100S-17N3/ota/v2/latest.json";
+    "https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json";
 pub const DEFAULT_MIRROR_PREFIX: &str = "https://ghfast.top/";
 pub const DEFAULT_CHECK_INTERVAL_HOURS: u32 = 12;
 pub const MIN_CHECK_INTERVAL_HOURS: u32 = 1;
@@ -260,10 +260,7 @@ impl OtaConfig {
         if let Some(v) = sec.get("manifest_url") {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
-                // Migrate only the official v2.0.0 setting restored by sysupgrade.
-                if trimmed != "https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json" {
-                    cfg.manifest_url = trimmed.to_string();
-                }
+                cfg.manifest_url = trimmed.to_string();
             }
         }
         if let Some(v) = sec.get("mirror_mode") {

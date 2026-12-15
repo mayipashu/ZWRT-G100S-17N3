@@ -639,8 +639,23 @@ tools/g100s-17n3/gen-ota-manifest.py \
   --merge-existing ota/latest.json \
   --output ota/latest.json
 
-# 3. 发布前独立校验 schema、SHA-256 格式与 HTTPS 下载地址
-tools/g100s-17n3/gen-ota-manifest.py --verify ota/latest.json
+# 3. 正式签名发布：校验签名镜像、生成带防回退字段的清单与分离签名（推荐）
+tools/g100s-17n3/gen-ota-manifest.py \
+  --signed \
+  --release-dir /path/to/signed-release \
+  --tag v2.0.1 \
+  --channel stable \
+  --public /path/to/release-current.pub \
+  --secret /path/to/offline-release.sec \
+  --build-id <40-hex-commit> \
+  --sequence 201 \
+  --expires-at <unix-timestamp> \
+  --output ota/latest.json
+
+# 4. 发布前独立校验（正式签名发布需附带 --signed --public）
+tools/g100s-17n3/gen-ota-manifest.py --verify ota/latest.json --signed --public /path/to/release-current.pub
 ```
 
+> **签名与防回退契约**：完整签名校验、`ota/latest.json.sig`、防回退序号与重启后确认契约见 [`08-upgrade-and-telemetry-contracts.md`](08-upgrade-and-telemetry-contracts.md)。
+>
 > **更新说明编写规范**：`--notes` / `--notes-file` 将直接展示给终端用户，请使用简洁明了的功能与体验描述，避免写入内部补丁编号或底层构建标识。
