@@ -15,11 +15,14 @@ if (( $# == 2 )); then
     echo "LOCAL TEST BUILD: do not publish this feed or firmware." >&2
 fi
 
-extra_checks=()
 out=$(realpath -m -- "$1")
 tools=$(cd "$(dirname "$0")" && pwd)
 cd "$tools/../.."
 top=$PWD
+extra_checks=()
+if (( $# == 1 )); then
+    extra_checks+=(--require-ota-pubkey --expected-build-id "$(git rev-parse --verify HEAD)")
+fi
 target=$top/bin/targets/zte/zx279133
 packages=$target/packages
 arch='target-aarch64_cortex-a53_musl'
@@ -33,7 +36,10 @@ fingerprint=$(openssl pkey -pubin -in public-key.pem -outform DER | sha256sum | 
 [[ -x $apk && -s $ldir/.vermagic ]] || die "Complete the 7.3.8 build first"
 vermagic=$(tr -d '[:space:]' < "$ldir/.vermagic")
 [[ $vermagic =~ ^[0-9a-f]{32}$ ]] || die "Invalid kernel ABI hash"
-grep -qx 'CONFIG_RD_XZ=y' "$ldir/.config"
+for opt in CPU_THERMAL CPU_FREQ_THERMAL THERMAL_GOV_STEP_WISE; do
+    grep -qx "CONFIG_$opt=y" "$ldir/.config" || die "Missing thermal support: $opt"
+done
+grep -qx "CONFIG_RD_XZ=y" "$ldir/.config"
 grep -qx 'CONFIG_BLK_DEV_INITRD=y' "$ldir/.config"
 grep -qx 'CONFIG_INITRAMFS_SOURCE=""' "$ldir/.config"
 for option in SIGNED_PACKAGES USE_APK SIGNATURE_CHECK TARGET_MULTI_PROFILE \
@@ -104,7 +110,7 @@ for name, compat in zip(sys.argv[4:], ("2.0", "1.0")):
                row.endswith(" squashfs-root/usr/libexec/rpcd/luci.zte-ota")
                for row in listing.splitlines()):
         sys.exit(f"Missing or non-executable usr/libexec/rpcd/luci.zte-ota in {board}")
-    if read("etc/zwrt_version").strip() != "2.0.0":
+    if read("etc/zwrt_version").strip() != "2.0.1":
         sys.exit(f"Missing or invalid etc/zwrt_version in {board}")
     home_menu = json.loads(read("usr/share/luci/menu.d/luci-app-zte-home.json"))
     if "admin/zwrt-home" not in home_menu:
@@ -118,8 +124,8 @@ for name, compat in zip(sys.argv[4:], ("2.0", "1.0")):
         sys.exit(f"No build manifest matches {board}")
     (dest / (name + ".manifest")).write_text("\n".join(sorted(lines)) + "\n")
     defaults = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.0.0/packages.adb" not in defaults:
-        sys.exit(f"Missing v2.0.0 feed in {board}")
+    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.0.1/packages.adb" not in defaults:
+        sys.exit(f"Missing v2.0.1 feed in {board}")
 PY
 G100_VARIANT=464m "$tools/build-rescue-itb.sh" "$release/$s-transit-464m-initramfs.itb"
 G100_VARIANT=256m "$tools/build-rescue-itb.sh" "$release/$p-transit-initramfs.itb"

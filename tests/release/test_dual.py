@@ -204,15 +204,15 @@ class ReleaseTests(unittest.TestCase):
         files[VERIFY["CORE"]] = (
             elf_hdr + b"ld-musl-aarch64.so.1 ZTE_RS_ENGINE alarm_loss --if-active "
             b"/var/run/sqm-npu-time-synced oam_churning_cnt cpupin "
-            b"zte-wifi7-v2 original_aps_ready host_sync zcam_used"
+            b"zte-wifi7-v2 original_aps_ready offload_summary zcam_used zte-home-stats.v1.json"
         )
         files["etc/init.d/cpufreq"] += b"scaling_max_freq scaling_min_freq 1200000"
         files["etc/init.d/g100s-lowlat"] += b"cpupin aql_txq_limit zx279133-pon"
         files["etc/hotplug.d/ntp/30-sqm-npu-time-synced"] = b"date +%s > /var/run/sqm-npu-time-synced\n"
         files["etc/config/sqm-npu"] = b"option autorate_reflectors '223.5.5.5 119.29.29.29 114.114.114.114'\n"
         files["etc/hotplug.d/net/99-zte-wifi-fw4"] = b"case \"$INTERFACE\" in phy*-ap*|zte-mld[0-9]*) ;; esac\nzx279133-pon g100s-lowlat\n"
-        files["etc/uci-defaults/95-g100s-17n3-defaults"] = b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.0.0/packages.adb\n/etc/init.d/g100s-lowlat enable\n"
-        files["etc/zwrt_version"] = b"2.0.0\n"
+        files["etc/uci-defaults/95-g100s-17n3-defaults"] = b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.0.1/packages.adb\n/etc/init.d/g100s-lowlat enable\n"
+        files["etc/zwrt_version"] = b"2.0.1\n"
         files["usr/share/luci/menu.d/luci-app-zte-home.json"] = b'{"admin/zwrt-home":{"action":{"type":"view","path":"zte-home/index"}}}\n'
         files["www/luci-static/resources/view/network/zte-sqm.js"] = b"range(1,500) range(1,1000)"
         files["etc/modules.d/mt7996e"] = b"mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1\n"
@@ -224,9 +224,8 @@ class ReleaseTests(unittest.TestCase):
         files["www/luci-static/resources/view/network/wireless.js"] = (
             b"Edit radio settings filterHTModesForBand has_active_mlo_on_radio"
         )
-        files["usr/share/quickstart/cards.d/zte-apps.json"] = b'"plugin.zte-apps" "quickstart-card-v1"'
-        files["www/luci-static/zte-apps/card.c1779186c099.js"] = b"apiVersion card-runtime-v1.js"
-        files["usr/lib/lua/luci/controller/zte_apps_card.lua"] = b"action_card"
+        files["usr/lib/lua/luci/controller/store.lua"] = b'entry({"admin", "store"})'
+        files["www/luci-static/resources/view/zte-home/index.js"] = b"update_summary hw_flow_pct"
         files["www/luci-static/resources/view/status/apps.js"] = b"zte-app-icons"
         files["www/luci-static/resources/zte-app-icons/sprite.webp"] = b"RIFF0000WEBP"
         files["www/luci-static/resources/zte-app-icons/apps.json"] = b'{"by_name":{}}'
@@ -234,6 +233,10 @@ class ReleaseTests(unittest.TestCase):
         files["usr/share/sqm-npu/oaf.db"] = b"ZOAF" + b"\x00" * 8192
         check = VERIFY["check_ui_helpers"]
         check(listing, files.__getitem__)
+        for bad in ("usr/share/quickstart/cards.d/zte-apps.json", "etc/modules.d/40-ksmbd",
+                    "usr/lib/lua/luci/controller/zte_apps_card.lua"):
+            with self.subTest(obsolete=bad), self.assertRaises(ValueError):
+                check(listing + "\n-rw-r--r-- 0/0 squashfs-root/" + bad, files.__getitem__)
         for old, new in (("-rwxr-xr-x", "-rw-r--r--"), ("0/0", "1/0"),
                          ("zte-npu-status", "wrong"), ("-rwxr-xr-x", "-rwxrwxrwx"),
                          (" -> zte-core", " -> wrong"),
@@ -320,31 +323,33 @@ class ReleaseTests(unittest.TestCase):
 
     def test_lan1_manifest(self):
         _, packages = self.companion_fixture()
-        packages["kernel"] = "7.3.8~" + "a" * 32 + "-r11"
-        packages["kmod-zte-zx279201"] = "7.3.8-r11"
+        packages["kernel"] = "7.3.8~" + "a" * 32 + "-r12"
+        packages["kmod-zte-zx279201"] = "7.3.8-r12"
         for name, ver in (
             ("kmod-mt7996e", "7.3.8.2026.03.19~39c960c3-r16"),
-            ("kmod-zte-npu", "7.3.8-r11"),
-            ("kmod-zte-npu-pon", "7.3.8-r11"),
-            ("kmod-nf-flow", "7.3.8-r11"),
-            ("kmod-nft-offload", "7.3.8-r11"),
+            ("kmod-zte-npu", "7.3.8-r12"),
+            ("kmod-zte-npu-pon", "7.3.8-r12"),
+            ("kmod-nf-flow", "7.3.8-r12"),
+            ("kmod-nft-offload", "7.3.8-r12"),
             ("kmod-mac80211", "7.3.8.6.18.55-r10"),
             ("wpad-openssl", "2025.08.26-r9"),
             ("usteer", "2025.10.04-r4"),
-            ("zte-core", "2.0.0-r21"),
+            ("zte-core", "2.0.1-r22"),
             ("zte-miniolt", "1.0.0-r3"),
-            ("kmod-npu-tun", "7.3.8-r11"),
-            ("luci-app-zte-home", "2.0.0-r1"),
+            ("kmod-npu-tun", "7.3.8-r12"),
+            ("luci-app-zte-home", "2.0.1-r1"),
             ("luci-app-zte-pon", "4.0.0-r6"),
-            ("luci-app-zte-sqm", "2.1.0-r10"),
+            ("luci-app-zte-sqm", "2.1.0-r11"),
             ("luci-app-zte-roam", "1.0.0-r3"),
             ("luci-app-zte-iptv", "2.0.0-r11"),
             ("zte-iptv-omcproxy", "1.0.0-r3"),
             ("sqm-npu-policy", "27"),
-            ("zte-pon-tools", "2.1-r11"),
+            ("zte-pon-tools", "2.1-r12"),
             ("zte-iptv-msd", "1.0.0-r4"),
+            ("luci-app-store", "1-r1"), ("usign", "1-r1"), ("curl", "8-r1"), ("ca-bundle", "1-r1"),
+            ("btrfs-progs", "1-r1"), ("kmod-fs-btrfs", "7.3.8-r12"),
             ("ksmbd-server", "3.5.3-r1"),
-            ("kmod-fs-ksmbd", "7.3.8-r11"),
+            ("kmod-fs-ksmbd", "7.3.8-r12"),
             ("luci-app-ksmbd", "25.12-r1"),
         ):
             packages[name] = ver

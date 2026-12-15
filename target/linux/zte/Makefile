@@ -12,7 +12,8 @@ KERNEL_PATCHVER:=7.3
 # interlock; v1.4.4 adds BCM-NAT fullcone IPv4 UDP flowtable offload
 # coexistence (984) on top of v1.4.3 (767/768/USB hardening); v2.0.0 bumps
 # to r11 with 259/769/770 kernel fixes cleanly separated from v1.5.0 (-r10).
-LINUX_RELEASE:=11
+# v2.0.1 refreshes the complete kernel/kmod ABI (offload, thermal and crypto).
+LINUX_RELEASE:=12
 
 DEVICE_TYPE:=basic
 

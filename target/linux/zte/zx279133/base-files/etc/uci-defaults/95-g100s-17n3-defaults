@@ -66,26 +66,6 @@ if [ -f /etc/config/ttyd ] && [ -z "$(uci -q get ttyd.@ttyd[0].interface)" ]; th
 	uci -q commit ttyd
 fi
 
-# Constrain Go GC/heap footprint of quickstart on 512 MiB RAM (idempotent, syntax-checked)
-if [ -f /etc/init.d/quickstart ] && \
-   ! grep -q 'GOMEMLIMIT=' /etc/init.d/quickstart && \
-   ! grep -q 'GOGC=' /etc/init.d/quickstart; then
-	QS_TMP="/etc/init.d/.quickstart.init.$$"
-	if awk '
-		!done && /^[ \t]*procd_close_instance([ \t]|$)/ {
-			print "\tprocd_set_param env GOGC=35 GOMEMLIMIT=18MiB"
-			done = 1
-		}
-		{ print }
-		END { exit(done ? 0 : 1) }
-	' /etc/init.d/quickstart > "$QS_TMP" && sh -n "$QS_TMP"; then
-		chmod 0755 "$QS_TMP"
-		mv -f "$QS_TMP" /etc/init.d/quickstart
-	else
-		rm -f "$QS_TMP"
-	fi
-fi
-
 # Disable idle NAS/discovery/WebTTY daemons once on unconfigured install for 512 MiB RAM headroom.
 # Sentinel in /etc/config/system survives sysupgrade so user Web UI choices are preserved:
 # - Samba4 / WSDD2 / Avahi / D-Bus: re-enable anytime in LuCI (System -> Startup)
@@ -192,7 +172,7 @@ fi
 
 # Update only the published G100 package URL. Preserve custom and disabled feeds.
 feed=/etc/apk/repositories.d/g100s-kmods.list
-url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.0.0/packages.adb
+url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.0.1/packages.adb
 # Local kernels have a different package ABI and a private test key.
 # Keep a previously configured release URL for rollback, but do not use
 # its r1 packages with a test kernel. Never edit other feeds or symlinks.

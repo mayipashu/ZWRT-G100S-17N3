@@ -9,6 +9,8 @@ import json
 import lzma
 import re
 import struct
+import runpy
+import time
 import subprocess
 import sys
 import tarfile
@@ -19,12 +21,16 @@ from pathlib import Path
 PREFIX = "istoreos-zte-zx279133-"
 LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
+OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
+SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
+VERSION = "2.0.1"
+SEQUENCE = 201
 COMPANION = "kmod-zte-zx279201"
 COMPANION_MODULES = ("spi-zx279133-ssp", "zx279201")
 AUTOLOAD = "etc/modules.d/29-zte-zx279201"
 BOOT = "etc/modules-boot.d/29-zte-zx279201"
 HELPERS = ("usr/libexec/rpcd/luci.zte-pon", "usr/libexec/rpcd/luci.zte-ota",
-           "etc/init.d/zte-pond", "etc/init.d/cpufreq", "etc/init.d/g100s-lowlat")
+           "etc/init.d/zte-ota-confirm", "etc/init.d/zte-pond", "etc/init.d/cpufreq", "etc/init.d/g100s-lowlat")
 CORE = "usr/sbin/zte-core"
 CORE_LINKS = (
     "usr/sbin/sqm-npu-ctl", "usr/sbin/sqm-npu-autorate", "usr/sbin/npu-qos",
@@ -48,7 +54,7 @@ WORLD_DIRS = (
     "www/luci-static/resources/view/zte-pon",
 )
 WORLD_FILES = (
-    "etc/zwrt_version",
+    "etc/zwrt_version", "etc/zwrt_build", "etc/zwrt_sequence",
     "etc/hotplug.d/firmware/11-mt76-caldata", "lib/upgrade/platform.sh",
     "usr/sbin/zwrt-boot-main", "usr/sbin/zwrt-boot-rescue",
     "usr/sbin/zwrt-boot-stock", "usr/sbin/zwrt-env-init-cfg",
@@ -62,7 +68,6 @@ WORLD_FILES = (
     "usr/share/rpcd/acl.d/luci-app-zte-sqm.json",
     "usr/share/rpcd/acl.d/luci-app-zte-roam.json",
     "usr/share/rpcd/acl.d/luci-app-zte-iptv.json",
-    "usr/share/quickstart/cards.d/zte-apps.json",
 )
 WORLD_DIR_PREFIXES = ("usr/share/", "www/", "etc/hotplug.d/", "lib/preinit/")
 # Device, fwtool compatibility, env offset, kernel offset, UBI size, transit suffix
@@ -75,6 +80,53 @@ BOARDS = {
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def ota_signing():
+    return runpy.run_path(str(Path(__file__).with_name("ota_signing.py")))
+
+
+def source_public_key(path=SOURCE_KEY):
+    require(path.is_file() and not path.is_symlink(), f"Missing or linked release-current.pub: {path}")
+    data = path.read_bytes()
+    ota_signing()["validate_public_key"](data)
+    return data
+
+
+def check_ota_payload(read, public, expected_build=None):
+    build = read("etc/zwrt_build").strip().decode("ascii")
+    require(re.fullmatch("[0-9a-f]{40}", build) and build != "0" * 40, "Invalid ROM build ID")
+    require(not expected_build or build == expected_build, "Stale ROM build ID")
+    require(read("etc/zwrt_sequence").strip() == str(SEQUENCE).encode(), "Invalid ROM release sequence")
+    if public is not None:
+        actual = read(OTA_KEY)
+        validate = ota_signing()["validate_public_key"]
+        require(validate(actual) == validate(public), "Wrong OTA public key in ROM")
+    return build
+
+
+def check_signed_channel(path, directory, key, build):
+    sig = path.with_name(path.name + ".sig")
+    require(0 < path.stat().st_size <= 262144 and 0 < sig.stat().st_size <= 4096, "Bad OTA input length")
+    data = path.read_bytes()
+    signing = ota_signing()
+    signing["verify_bytes"](data, sig.read_bytes(), key)
+    manifest = json.loads(data, object_pairs_hook=signing["unique"])
+    gen = runpy.run_path(str(Path(__file__).with_name("gen-ota-manifest.py")))
+    gen["validate_manifest"](manifest)
+    require(manifest["schema"] == gen["SCHEMA_V2"], "Unsigned-generation OTA schema")
+    stable = manifest["channels"]["stable"]
+    require(stable and stable["expires_at"] > int(time.time()) and
+            (stable["version"], stable["release_sequence"], stable["build_id"]) ==
+            (VERSION, SEQUENCE, build), "Stale OTA release")
+    require(set(stable["boards"]) == {b.replace("_", ",") for b in BOARDS}, "Wrong OTA board set")
+    for board in BOARDS:
+        name = PREFIX + board + "-squashfs-sysupgrade.bin"
+        file = directory / name
+        row = stable["boards"][board.replace("_", ",")]
+        require((row["filename"], row["size"], row["sha256"], row["compat_version"]) ==
+                (name, file.stat().st_size, hashlib.sha256(file.read_bytes()).hexdigest(), BOARDS[board][0]),
+                f"OTA artifact mismatch: {board}")
 
 
 def checksums(directory, required):
@@ -220,6 +272,32 @@ def check_cpufreq_dt(nodes):
             "Optical I2C1 controller must remain enabled")
 
 
+def check_thermal(nodes):
+    zone = "/thermal-zones/soc-thermal"
+    def cell(node, prop):
+        raw = nodes.get(node, {}).get(prop, b"")
+        require(len(raw) == 4, f"Missing thermal cell: {node}/{prop}")
+        return struct.unpack(">I", raw)[0]
+    require(cell(zone, "thermal-sensors") == cell("/soc/temperature-sensor@10e70000", "phandle") and
+            cell(zone, "polling-delay") == 2000 and
+            cell(zone, "polling-delay-passive") == 1000, "Invalid SoC temperature sensor or polling")
+    cpu = cell("/cpus/cpu@0", "phandle")
+    for index in (0, 1):
+        require(cell(f"/cpus/cpu@{index}", "#cooling-cells") == 2, "Missing CPU cooling cells")
+    for i, (name, temp, hyst, low, high) in enumerate((
+            ("warm", 75000, 5000, 1, 1), ("hot", 82000, 6000, 3, 3),
+            ("very-hot", 88000, 8000, 4, 5), ("critical", 100000, 0, 0, 0))):
+        trip = zone + "/trips/" + name
+        require(cell(trip, "temperature") == temp and cell(trip, "hysteresis") == hyst and
+                nodes[trip].get("type") == (b"passive\0" if low else b"critical\0"),
+                f"Incorrect thermal threshold: {name}")
+        if low:
+            link = f"{zone}/cooling-maps/map{i}"
+            require(cell(link, "trip") == cell(trip, "phandle") and
+                    nodes[link].get("cooling-device") == struct.pack(">III", cpu, low, high),
+                    f"Incorrect CPU cooling map: {name}")
+
+
 def fit(data, board, transit):
     require(0 < len(data) <= LIMIT, "FIT exceeds 15 MiB or empty")
     nodes = tree(data)
@@ -246,6 +324,7 @@ def fit(data, board, transit):
     check_layout(board_nodes, board, transit)
     check_datapath(board_nodes)
     check_cpufreq_dt(board_nodes)
+    check_thermal(board_nodes)
     require(parts["kernel"].startswith(b"\x1f\x8b"), "Expected gzip kernel")
     decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
     kernel = decoder.decompress(parts.pop("kernel"), 128 << 20)
@@ -292,29 +371,33 @@ def manifest(path):
                  "kmod-npu-tun", "luci-app-zte-home", "luci-app-zte-pon",
                  "luci-app-zte-sqm", "luci-app-zte-roam", "luci-app-zte-iptv",
                  "zte-iptv-omcproxy", "sqm-npu-policy", "zte-pon-tools",
-                 "ksmbd-server", "kmod-fs-ksmbd", "luci-app-ksmbd"):
+                 "ksmbd-server", "kmod-fs-ksmbd", "luci-app-ksmbd",
+                 "usign", "curl", "ca-bundle", "kmod-fs-btrfs", "btrfs-progs", "luci-app-store"):
         require(name in packages, f"Missing package {name}")
     require(re.fullmatch(r"[0-9.]+~[0-9a-f]{32}-r[0-9]+", packages["kernel"]),
             "Bad kernel ABI version in manifest")
     require("kmod-tun" not in packages, "kmod-tun conflicts with kmod-npu-tun")
     for forbidden in ("quickstart", "luci-app-quickstart", "samba4-server", "unishare"):
         require(forbidden not in packages, f"Forbidden legacy package in manifest: {forbidden}")
-    # Kernel and in-tree Linux kmods share LINUX_RELEASE (r11 for v2.0.0);
+    # Kernel and in-tree Linux kmods share LINUX_RELEASE (r12 for v2.0.1);
     # out-of-tree kmod-mac80211 (PKG_RELEASE:=10) and kmod-mt7996e (PKG_RELEASE:=16)
     # carry their own package release counters.
-    for name, minimum in (("kernel", 11), ("kmod-zte-npu", 11), ("kmod-zte-npu-pon", 11),
-                          ("kmod-zte-zx279201", 11), ("kmod-nf-flow", 11),
-                          ("kmod-nft-offload", 11), ("kmod-npu-tun", 11),
-                          ("kmod-fs-ksmbd", 11),
+    for name, minimum in (("kernel", 12), ("kmod-zte-npu", 12), ("kmod-zte-npu-pon", 12),
+                          ("kmod-zte-zx279201", 12), ("kmod-nf-flow", 12),
+                          ("kmod-nft-offload", 12), ("kmod-npu-tun", 12),
+                          ("kmod-fs-ksmbd", 12),
                           ("kmod-mt7996e", 16), ("kmod-mac80211", 10), ("wpad-openssl", 9),
-                          ("usteer", 4), ("zte-core", 21), ("zte-miniolt", 3),
-                          ("zte-pon-tools", 11), ("luci-app-zte-home", 1),
-                          ("luci-app-zte-pon", 6), ("luci-app-zte-sqm", 10),
+                          ("usteer", 4), ("zte-core", 22), ("zte-miniolt", 3),
+                          ("zte-pon-tools", 12), ("luci-app-zte-home", 1),
+                          ("luci-app-zte-pon", 6), ("luci-app-zte-sqm", 11),
                           ("luci-app-zte-roam", 3), ("luci-app-zte-iptv", 11),
                           ("zte-iptv-omcproxy", 3), ("sqm-npu-policy", 27),
                           ("zte-iptv-msd", 4)):
         suffix = re.search(r"(?:^|-r)(\d+)$", packages[name])
         require(suffix and int(suffix[1]) >= minimum, f"Stale package {name}: {packages[name]}")
+    require(packages["zte-core"].startswith(VERSION + "-r") and
+            packages["luci-app-zte-home"].startswith(VERSION + "-r"),
+            "Firmware, homepage and controller are not from one release")
     return packages
 
 
@@ -342,7 +425,7 @@ def check_ui_helpers(listing, read):
     require(b"ld-musl-aarch64.so.1" in core_bin, "zte-core must be dynamically linked against musl")
     for marker in (b"ZTE_RS_ENGINE", b"alarm_loss", b"--if-active",
                    b"/var/run/sqm-npu-time-synced", b"oam_churning_cnt", b"cpupin",
-                   b"zte-wifi7-v2", b"original_aps_ready", b"host_sync", b"zcam_used"):
+                   b"zte-wifi7-v2", b"original_aps_ready", b"offload_summary", b"zcam_used", b"zte-home-stats.v1.json"):
         require(marker in core_bin, f"Missing Rust/v1.4.4 feature in zte-core: {marker!r}")
     require(b"-MLO" not in core_bin, "Legacy -MLO suffix marker found in zte-core")
     for name in HELPERS:
@@ -378,10 +461,10 @@ def check_ui_helpers(listing, read):
             b"g100s-lowlat" in fw4_hotplug,
             "Missing zte-mld MLO, PON IRQ, or lowlat reload hook in 99-zte-wifi-fw4")
     defaults_95 = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    require(b"kmods/v2.0.0/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
-            "Missing v2.0.0 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
-    require(read("etc/zwrt_version").strip() == b"2.0.0",
-            "Missing or unexpected etc/zwrt_version (expected 2.0.0)")
+    require(b"kmods/v2.0.1/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
+            "Missing v2.0.1 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
+    require(read("etc/zwrt_version").strip() == VERSION.encode(),
+            "Missing or unexpected etc/zwrt_version (expected 2.0.1)")
     home_menu = read("usr/share/luci/menu.d/luci-app-zte-home.json")
     require(b'"admin/zwrt-home"' in home_menu and b'"zte-home/index"' in home_menu,
             "Missing or invalid luci-app-zte-home menu descriptor")
@@ -392,23 +475,26 @@ def check_ui_helpers(listing, read):
     require(b"Edit radio settings" in wireless_ui and b"filterHTModesForBand" in wireless_ui and
             b"has_active_mlo_on_radio" in wireless_ui,
             "Missing radio-only edit or 2.4 GHz / MLO guard in LuCI wireless view")
-    card_manifest = read("usr/share/quickstart/cards.d/zte-apps.json")
-    require(b'"plugin.zte-apps"' in card_manifest and b'"quickstart-card-v1"' in card_manifest,
-            "Missing native quickstart-card-v1 manifest")
-    card_js = read("www/luci-static/zte-apps/card.c1779186c099.js")
-    require(b"apiVersion" in card_js and b"card-runtime-v1.js" in card_js,
-            "Missing native quickstart-card-v1 ESM card")
-    card_lua = read("usr/lib/lua/luci/controller/zte_apps_card.lua")
-    require(b"action_card" in card_lua, "Missing quickstart-card-v1 Lua controller")
+    require(not any(x in listing for x in ("usr/share/quickstart/", "/zte_apps_card.lua",
+                    "/zte-apps/card.", "/etc/init.d/quickstart", "/istore_backend.lua")), "Obsolete homepage backend")
+    require(not re.search(r"squashfs-root/etc/modules(?:-boot)?\.d/\S*ksmbd", listing),
+            "Unconditional ksmbd autoload")
+    store = read("usr/lib/lua/luci/controller/store.lua")
+    require(b"admin" in store and b"store" in store and b"quickstart/http.sock" not in store,
+            "Missing independent app store route")
+    home_js = read("www/luci-static/resources/view/zte-home/index.js")
+    require(b"update_summary" in home_js and b"hw_flow_pct" in home_js and
+            b"zte-apps/card" not in home_js and b"mac-snap" not in home_js,
+            "Stale or command-based homepage")
     apps_view = read("www/luci-static/resources/view/status/apps.js")
     require(b"zte-app-icons" in apps_view, "Missing status/apps.js detail view")
     require(read("www/luci-static/resources/zte-app-icons/sprite.webp").startswith(b"RIFF"),
             "Missing or invalid official app icon sprite.webp")
     require(b'"by_name"' in read("www/luci-static/resources/zte-app-icons/apps.json"),
             "Missing or invalid official app icon apps.json")
-    preload_stub = read("www/luci-static/resources/preload/zte_home_apps.js")
-    require(b"baseclass.extend" in preload_stub and len(preload_stub) <= 128,
-            "Missing or oversized preload/zte_home_apps.js compatibility stub")
+    stub = read("www/luci-static/resources/preload/zte_home_apps.js")
+    require(b"baseclass.extend" in stub and len(stub) <= 128 and b"quickstart" not in stub.lower(),
+            "Cached LuCI tabs require the inert compatibility stub")
     oaf_db = read("usr/share/sqm-npu/oaf.db")
     require(oaf_db.startswith(b"ZOAF") and len(oaf_db) >= 8000, "Missing or truncated ZOAF v2 oaf.db")
 
@@ -444,6 +530,14 @@ def check_rootfs_permissions(listing):
 
 def sysupgrade(path, board):
     data = path.read_bytes()
+    # A newly appended native ucert trailer wraps the metadata. Its CRC is not a signature.
+    while len(data) >= 24:
+        magic, crc, kind, length = struct.unpack(">4I", data[-16:])
+        if kind:
+            break
+        require(magic == 0x46577830 and 16 < length <= len(data) and
+                zlib.crc32(data[:-16]) ^ 0xffffffff == crc, "Bad outer fwtool record")
+        data = data[:-length]
     magic, crc, kind, length = struct.unpack(">4I", data[-16:])
     require(magic == 0x46577830 and kind == 0x01000000 and 24 < length <= len(data)
             and zlib.crc32(data[:-16]) ^ 0xffffffff == crc, "Invalid fwtool trailer or CRC")
@@ -546,11 +640,16 @@ def check_rescue_lan1(files, read, release):
                 f"Recovery LAN1 module differs from sysupgrade: {name}")
 
 
-def check_board(directory, board):
+def check_board(directory, board, public=None, expected_build=None, signed=False):
     base = PREFIX + board
     sysfile = directory / (base + "-squashfs-sysupgrade.bin")
     packages = manifest(directory / (base + ".manifest"))
     revision, key, read, system_kernel = sysupgrade(sysfile, board)
+    build = check_ota_payload(read, public, expected_build)
+    if signed:
+        desc = ota_signing()["verify_image"](sysfile, public)
+        require((desc["board"], desc["version"], desc["build_id"], desc["release_sequence"]) ==
+                (board.replace("_", ","), VERSION, build, SEQUENCE), "Descriptor does not match ROM")
     check_companion(read, packages)
     transit = directory / (base + "-" + BOARDS[board][-1] + "-initramfs.itb")
     transit_key, files, rescue_kernel = transit_info(transit.read_bytes(), board)
@@ -601,7 +700,7 @@ def check_board(directory, board):
         path = module_path(listed, release, modname)
         mod_elf = module_data(path, read(path))
         require(b"BCM-NAT\0" in mod_elf, f"Missing 984 BCM-NAT flowtable coexistence in {modname}.ko")
-    return revision, key, packages, system_kernel
+    return revision, key, packages, system_kernel, build
 
 
 def check_feed(directory, apk, key, packages):
@@ -640,21 +739,39 @@ def check_feed(directory, apk, key, packages):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("release", type=Path)
+    parser.add_argument("release", type=Path, nargs="?")
+    parser.add_argument("--check-source-key", action="store_true", help="Validate the offline public key before building")
+    parser.add_argument("--require-ota-pubkey", action="store_true", help="Require the pinned release key in BOTH ROMs")
+    parser.add_argument("--require-ota-signatures", action="store_true", help="Require signed sysupgrade images and pinned keys")
+    parser.add_argument("--ota-manifest", type=Path, help="Verify final stable v2 manifest, .sig and both signed artifacts")
+    parser.add_argument("--expected-build-id", help="Require the exact source commit in both ROMs")
     parser.add_argument("--kmods", type=Path, help="Signed kmod feed with SHA256SUMS.txt")
     parser.add_argument("--apk", default="apk", help="Host apk v3 executable")
     parser.add_argument("--key-sha256", help="Trusted SHA256 of the DER-encoded APK public key")
     args = parser.parse_args()
+    signed = bool(args.require_ota_signatures or args.ota_manifest)
+    public = source_public_key() if args.require_ota_pubkey or args.check_source_key or signed else None
+    if args.check_source_key:
+        require(not args.release and not signed and not args.require_ota_pubkey,
+                "--check-source-key is a separate preflight, not release verification")
+        print("OTA source public key OK")
+        return
+    require(args.release is not None, "A release directory is required")
     required = {PREFIX + board + suffix for board, spec in BOARDS.items()
                 for suffix in ("-squashfs-sysupgrade.bin", ".manifest", "-"+spec[-1]+"-initramfs.itb")}
     checksums(args.release, required)
     first = None
     for board in BOARDS:
-        result = check_board(args.release, board)
+        result = check_board(args.release, board, public, args.expected_build_id, signed)
         require(first is None or first == result, "Boards differ in kernel, revision, key or manifest")
         first = result
         print(f"{board}: sysupgrade, LAN1 modules and boot order, transit, manifest OK")
-    _, key, packages, _ = first
+    _, key, packages, _, build = first
+    if args.ota_manifest:
+        check_signed_channel(args.ota_manifest, args.release, public, build)
+        print("Signed OTA manifest, images and ROM identity OK")
+    elif not signed:
+        print("Pre-signing build only: OTA signatures NOT verified")
     der = subprocess.check_output(["openssl", "pkey", "-pubin", "-outform", "DER"], input=key)
     digest = hashlib.sha256(der).hexdigest()
     require(not args.key_sha256 or args.key_sha256.lower() == digest, "Public key pin mismatch")

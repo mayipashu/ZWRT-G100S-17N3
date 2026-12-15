@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Source, build and release identity invariants. Does not read a developer's private keys."""
+import base64
+from pathlib import Path
+import runpy
+import struct
+import tempfile
+import tomllib
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+TOOLS = ROOT / 'tools/g100s-17n3'
+RUST = ROOT / 'package/zte/zte-rs'
+VERIFY = runpy.run_path(str(TOOLS / 'verify-dual-images.py'))
+
+
+class Contract(unittest.TestCase):
+    def test_public_key_is_mandatory_in_release_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pub = Path(tmp) / 'release-current.pub'
+            for raw in (None, b'', b'not a key', b'untrusted comment: placeholder\n' +
+                        base64.b64encode(b'Ed' + bytes(range(40))) + b'\n',
+                        b'untrusted comment: invalid\n' + base64.b64encode(b'Ed' + bytes(40)) + b'\n'):
+                if raw is not None:
+                    pub.write_bytes(raw)
+                with self.subTest(data=raw), self.assertRaises(ValueError):
+                    VERIFY['source_public_key'](pub)
+
+    def test_ota_key_pin_and_build(self):
+        from nacl.signing import SigningKey
+        def key():
+            return b'untrusted comment: generated in memory\n' + base64.b64encode(
+                b'Ed' + bytes(range(8)) + bytes(SigningKey.generate().verify_key)) + b'\n'
+        public, wrong = key(), key()
+        build = 'cafe' * 10
+        rom = {'etc/zwrt_sequence': b'201\n', 'etc/zwrt_build': build.encode(), VERIFY['OTA_KEY']: public}
+        check = VERIFY['check_ota_payload']
+        self.assertEqual(check(rom.__getitem__, public, build), build)
+        for name, data in ((VERIFY['OTA_KEY'], wrong), ('etc/zwrt_build', b'1' * 40),
+                           ('etc/zwrt_build', b'0' * 40), ('etc/zwrt_sequence', b'200')):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                check({**rom, name: data}.__getitem__, public, build)
+
+    def test_production_graph_and_links(self):
+        crates = {p.parent.name: tomllib.loads(p.read_text()) for p in (RUST / 'crates').glob('*/Cargo.toml')}
+        lock = tomllib.loads((RUST / 'Cargo.lock').read_text())['package']
+        self.assertEqual({p['name'] for p in lock}, set(crates))
+        version = tomllib.loads((RUST / 'Cargo.toml').read_text())['workspace']['package']['version']
+        self.assertEqual(version, '2.0.1')
+        for row in lock:
+            crate = crates[row['name']]
+            ver = crate['package']['version']
+            self.assertEqual(row['version'], version if isinstance(ver, dict) else ver)
+            self.assertEqual(set(row.get('dependencies', [])), set(crate.get('dependencies', {})))
+        features = crates['zte-core-bin']['features']
+        self.assertEqual(features['default'], ['production'])
+        self.assertEqual(features['production'], [])
+        seen = set()
+        def visit(name, stack):
+            self.assertNotIn(name, stack)
+            if name in seen:
+                return
+            seen.add(name)
+            for target, dep in crates[name].get('dependencies', {}).items():
+                if not dep.get('optional'):
+                    visit(target, stack + [name])
+        visit('zte-core-bin', [])
+        self.assertTrue({'zte-ota', 'zte-pon-core', 'zte-sqm-ctl'} <= seen)
+        self.assertFalse(any(n.startswith('zwrt-') or n in ('zte-agentd', 'zte-mcp') for n in seen))
+        self.assertNotIn('zte-sqm-ctl', crates['zte-pon-core']['dependencies'])
+        applets = [l.split() for l in (RUST / 'crates/zte-core-bin/applets.list').read_text().splitlines()
+                   if l and not l.startswith('#')]
+        self.assertEqual(len(applets), len({a[1] for a in applets}))
+        prod = {n for f, n, _, _ in applets if f == 'production'}
+        self.assertEqual(len(prod), 22)
+        self.assertNotIn('init', prod)
+        self.assertNotIn('zwrt-sysupgrade', prod)
+        self.assertTrue({Path(p).name for p in VERIFY['CORE_LINKS'] + VERIFY['CORE_REL_LINKS']} <= prod)
+        for f, name, entry, link in applets:
+            self.assertIn(f, features)
+            if link != '-':
+                self.assertEqual(f, 'production')
+            if f == 'production':
+                self.assertIn(entry.split('::')[0].replace('_', '-'), seen)
+        make = (ROOT / 'package/zte/zte-core/Makefile').read_text()
+        self.assertIn('core_links', make)
+        self.assertIn('--no-default-features --features production', make)
+
+    def test_thermal_maps_are_not_just_thresholds(self):
+        def cells(*vals):
+            return struct.pack('>' + 'I' * len(vals), *vals)
+        zone = '/thermal-zones/soc-thermal'
+        nodes = {zone: {'thermal-sensors': cells(5), 'polling-delay': cells(2000),
+                        'polling-delay-passive': cells(1000)},
+                 '/soc/temperature-sensor@10e70000': {'phandle': cells(5)},
+                 '/cpus/cpu@0': {'#cooling-cells': cells(2), 'phandle': cells(7)},
+                 '/cpus/cpu@1': {'#cooling-cells': cells(2)}}
+        for i, (name, temp, hyst, low, high) in enumerate((
+                ('warm', 75000, 5000, 1, 1), ('hot', 82000, 6000, 3, 3),
+                ('very-hot', 88000, 8000, 4, 5), ('critical', 100000, 0, 0, 0))):
+            nodes[zone + '/trips/' + name] = {'temperature': cells(temp), 'hysteresis': cells(hyst),
+                'type': b'passive\0' if low else b'critical\0', 'phandle': cells(i + 10)}
+            if low:
+                nodes[zone + f'/cooling-maps/map{i}'] = {
+                    'trip': cells(i + 10), 'cooling-device': cells(7, low, high)}
+        check = VERIFY['check_thermal']
+        check(nodes)
+        for node, prop in (('/trips/critical', 'temperature'), ('/cooling-maps/map0', 'trip'),
+                           ('/cooling-maps/map2', 'cooling-device'), ('/trips/hot', 'hysteresis')):
+            with self.subTest(node=node), self.assertRaises(ValueError):
+                check({**nodes, zone + node: {**nodes[zone + node], prop: cells(0)}})
+
+    def test_build_workflow_parity(self):
+        name = 'build-istoreos-g100s.yml'
+        workflow = (ROOT / '.github/workflows' / name).read_bytes()
+        self.assertEqual(workflow, (TOOLS / ('github-workflow-' + name)).read_bytes())
+        self.assertIn(b'--check-source-key', workflow)
+        self.assertIn(b'prepare-ksmbd.py', workflow)
+        self.assertIn(b'--require-ota-pubkey', (TOOLS / 'stage-dual-release.sh').read_bytes())
+        for config in (ROOT / 'configs').glob('g100*-istoreos-25.12.defconfig'):
+            text = config.read_text()
+            for pkg in ('btrfs-progs', 'kmod-fs-btrfs', 'luci-app-store'):
+                self.assertIn(f'CONFIG_PACKAGE_{pkg}=y', text)
+            self.assertIn('CONFIG_VERSION_CODE="ZWRT-2.0.1"', text)
