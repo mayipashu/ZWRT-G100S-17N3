@@ -7,9 +7,9 @@ on:
         description: Version baked into the APK feed URL (no tag will be created)
         type: choice
         required: true
-        default: v2.0.1
+        default: v2.1.0
         options:
-          - v2.0.1
+          - v2.1.0
       publish_kmods:
         description: Reserved for compatibility. This build accepts false only.
         type: boolean
@@ -39,8 +39,8 @@ jobs:
       - name: Validate build-only request
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" == v2.0.1 && "$PUBLISH_KMODS" == false ]] || {
-            echo "::error::Only v2.0.1 builds with publish_kmods=false are supported."
+          [[ "$RELEASE_TAG" == v2.1.0 && "$PUBLISH_KMODS" == false ]] || {
+            echo "::error::Only v2.1.0 builds with publish_kmods=false are supported."
             exit 1
           }
 
@@ -196,7 +196,7 @@ jobs:
       - name: Upload pre-signing candidates for offline signing
         uses: actions/upload-artifact@v4
         with:
-          name: istoreos-g100-dual-v2.0.1
+          name: istoreos-g100-dual-v2.1.0
           path: ${{ runner.temp }}/g100-out/release/
           if-no-files-found: error
           compression-level: 0
@@ -205,7 +205,7 @@ jobs:
       - name: Upload the signed kernel repository
         uses: actions/upload-artifact@v4
         with:
-          name: istoreos-g100-kmods-v2.0.1
+          name: istoreos-g100-kmods-v2.1.0
           path: ${{ runner.temp }}/g100-out/kmods/
           if-no-files-found: error
           compression-level: 0

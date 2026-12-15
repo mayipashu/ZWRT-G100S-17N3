@@ -209,14 +209,15 @@ class ReleaseTests(unittest.TestCase):
         )
         files["etc/init.d/cpufreq"] += b"scaling_max_freq scaling_min_freq 1200000"
         files["etc/init.d/g100s-lowlat"] += b"cpupin aql_txq_limit zx279133-pon"
+        files["sbin/cpuinfo"] += b"zx279133_pvt"
         files["etc/hotplug.d/ntp/30-sqm-npu-time-synced"] = b"date +%s > /var/run/sqm-npu-time-synced\n"
         files["etc/config/sqm-npu"] = b"option autorate_reflectors '223.5.5.5 119.29.29.29 114.114.114.114'\n"
         files["etc/hotplug.d/net/99-zte-wifi-fw4"] = b"case \"$INTERFACE\" in phy*-ap*|zte-mld[0-9]*) ;; esac\nzx279133-pon g100s-lowlat\n"
-        files["etc/uci-defaults/95-g100s-17n3-defaults"] = b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.0.1/packages.adb\n/etc/init.d/g100s-lowlat enable\n"
+        files["etc/uci-defaults/95-g100s-17n3-defaults"] = b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.1.0/packages.adb\n/etc/init.d/g100s-lowlat enable\n"
         files["etc/apk/repositories.d/distfeeds.list"] = (
             b"https://downloads.openwrt.org/releases/25.12.6/packages/aarch64_cortex-a53/base/packages.adb\n"
         )
-        files["etc/zwrt_version"] = b"2.0.1\n"
+        files["etc/zwrt_version"] = b"2.1.0\n"
         files["usr/share/luci/menu.d/luci-app-zte-home.json"] = b'{"admin/zwrt-home":{"action":{"type":"view","path":"zte-home/index"}}}\n'
         files["www/luci-static/resources/view/network/zte-sqm.js"] = b"range(1,500) range(1,1000)"
         files["etc/modules.d/mt7996e"] = b"mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1 zte_mru=1\n"
@@ -333,22 +334,22 @@ class ReleaseTests(unittest.TestCase):
 
     def test_lan1_manifest(self):
         _, packages = self.companion_fixture()
-        packages["kernel"] = "7.3.8~" + "a" * 32 + "-r12"
-        packages["kmod-zte-zx279201"] = "7.3.8-r12"
+        packages["kernel"] = "7.3.8~" + "a" * 32 + "-r13"
+        packages["kmod-zte-zx279201"] = "7.3.8-r13"
         for name, ver in (
-            ("kmod-mt7996e", "7.3.8.2026.03.19~39c960c3-r16"),
-            ("kmod-zte-npu", "7.3.8-r12"),
-            ("kmod-zte-npu-pon", "7.3.8-r12"),
-            ("kmod-nf-flow", "7.3.8-r12"),
-            ("kmod-nft-offload", "7.3.8-r12"),
+            ("kmod-mt7996e", "7.3.8.2026.03.19~39c960c3-r17"),
+            ("kmod-zte-npu", "7.3.8-r13"),
+            ("kmod-zte-npu-pon", "7.3.8-r13"),
+            ("kmod-nf-flow", "7.3.8-r13"),
+            ("kmod-nft-offload", "7.3.8-r13"),
             ("kmod-mac80211", "7.3.8.6.18.55-r10"),
             ("wpad-openssl", "2025.08.26-r9"),
             ("usteer", "2025.10.04-r4"),
-            ("zte-core", "2.0.1-r22"),
+            ("zte-core", "2.1.0-r23"),
             ("zte-miniolt", "1.0.0-r3"),
-            ("kmod-npu-tun", "7.3.8-r12"),
-            ("luci-app-zte-home", "2.0.1-r1"),
-            ("luci-app-zte-pon", "4.0.0-r6"),
+            ("kmod-npu-tun", "7.3.8-r13"),
+            ("luci-app-zte-home", "2.1.0-r1"),
+            ("luci-app-zte-pon", "4.0.0-r7"),
             ("luci-app-zte-sqm", "2.1.0-r11"),
             ("luci-app-zte-roam", "1.0.0-r3"),
             ("luci-app-zte-iptv", "2.0.0-r11"),
@@ -357,9 +358,9 @@ class ReleaseTests(unittest.TestCase):
             ("zte-pon-tools", "2.1-r12"),
             ("zte-iptv-msd", "1.0.0-r4"),
             ("luci-app-store", "1-r1"), ("usign", "1-r1"), ("curl", "8-r1"), ("ca-bundle", "1-r1"),
-            ("btrfs-progs", "1-r1"), ("kmod-fs-btrfs", "7.3.8-r12"),
+            ("btrfs-progs", "1-r1"), ("kmod-fs-btrfs", "7.3.8-r13"),
             ("ksmbd-server", "3.5.3-r1"),
-            ("kmod-fs-ksmbd", "7.3.8-r12"),
+            ("kmod-fs-ksmbd", "7.3.8-r13"),
             ("luci-app-ksmbd", "25.12-r1"),
         ):
             packages[name] = ver
@@ -367,12 +368,12 @@ class ReleaseTests(unittest.TestCase):
         path.write_text("".join(f"{n} - {v}\n" for n, v in packages.items()))
         self.assertEqual(VERIFY["manifest"](path), packages)
         with self.subTest(case="stale_kernel"):
-            stale = dict(packages, kernel="7.3.8~" + "a" * 32 + "-r10")
+            stale = dict(packages, kernel="7.3.8~" + "a" * 32 + "-r12")
             path.write_text("".join(f"{n} - {v}\n" for n, v in stale.items()))
             with self.assertRaisesRegex(ValueError, "Stale package kernel"):
                 VERIFY["manifest"](path)
         with self.subTest(case="stale_zte_core"):
-            stale = dict(packages, **{"zte-core": "2.0.0-r20"})
+            stale = dict(packages, **{"zte-core": "2.0.1-r22"})
             path.write_text("".join(f"{n} - {v}\n" for n, v in stale.items()))
             with self.assertRaisesRegex(ValueError, "Stale package zte-core"):
                 VERIFY["manifest"](path)
@@ -382,7 +383,7 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Stale package zte-miniolt"):
                 VERIFY["manifest"](path)
         with self.subTest(case="stale_mt7996e"):
-            stale = dict(packages, **{"kmod-mt7996e": "7.3.8.2026.03.19~39c960c3-r15"})
+            stale = dict(packages, **{"kmod-mt7996e": "7.3.8.2026.03.19~39c960c3-r16"})
             path.write_text("".join(f"{n} - {v}\n" for n, v in stale.items()))
             with self.assertRaisesRegex(ValueError, "Stale package kmod-mt7996e"):
                 VERIFY["manifest"](path)
@@ -454,10 +455,10 @@ class ReleaseTests(unittest.TestCase):
                 for p in sorted(d.iterdir())))
             return d, key, json.dumps({"packages": rows}).encode()
 
-        kver = "7.3.8~" + "a" * 32 + "-r12"
+        kver = "7.3.8~" + "a" * 32 + "-r13"
         base_rows = [
             {"name": "kernel", "version": kver, "arch": "aarch64_cortex-a53", "depends": []},
-            {"name": "kmod-ipt-core", "version": "7.3.8-r12", "arch": "aarch64_cortex-a53",
+            {"name": "kmod-ipt-core", "version": "7.3.8-r13", "arch": "aarch64_cortex-a53",
              "depends": [f"kernel={kver}"]},
             *(
                 {"name": pkg, "version": "1.8.10-r4", "arch": "aarch64_cortex-a53", "depends": ["libc"]}
@@ -466,7 +467,7 @@ class ReleaseTests(unittest.TestCase):
         ]
         d, key, payload = make_feed([dict(r) for r in base_rows])
         with patch("subprocess.check_output", return_value=payload), patch("subprocess.run"):
-            VERIFY["check_feed"](d, "apk", key, {"kernel": kver, "kmod-ipt-core": "7.3.8-r12"})
+            VERIFY["check_feed"](d, "apk", key, {"kernel": kver, "kmod-ipt-core": "7.3.8-r13"})
 
         with self.subTest(case="reject_unlisted_userspace_apk"):
             bad = [dict(r) for r in base_rows] + [

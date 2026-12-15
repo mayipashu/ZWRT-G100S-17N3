@@ -165,17 +165,44 @@ uci() {{
         self.assertEqual(out["minfreq"], "688128")
         self.assertEqual(out["maxfreq"], "1200000")
         self.assertEqual(out["zwrt_gov_migrated"], "1")
+        self.assertEqual(out["zwrt_maxfreq_migrated"], "1")
 
     def test_legacy_schedutil_migrates_once_then_preserves_user_revert(self):
         out = self.run_migration({"governor": "schedutil", "minfreq": "688128", "maxfreq": "1200000"})
         self.assertEqual(out["governor"], "performance")
         self.assertEqual(out["zwrt_gov_migrated"], "1")
+        self.assertEqual(out["zwrt_maxfreq_migrated"], "1")
 
         # User later switches back to schedutil -> next upgrade must preserve it
         out["governor"] = "schedutil"
         out2 = self.run_migration(out)
         self.assertEqual(out2["governor"], "schedutil")
         self.assertEqual(out2["zwrt_gov_migrated"], "1")
+
+    def test_legacy_1000mhz_cap_migrates_once_then_preserves_user_revert(self):
+        # Direct upgrade from v1.2.x-v1.4.2 (schedutil + maxfreq=1000000, empty minfreq)
+        out = self.run_migration({"governor": "schedutil", "maxfreq": "1000000"})
+        self.assertEqual(out["governor"], "performance")
+        self.assertEqual(out["minfreq"], "688128")
+        self.assertEqual(out["maxfreq"], "1200000")
+        self.assertEqual(out["zwrt_gov_migrated"], "1")
+        self.assertEqual(out["zwrt_maxfreq_migrated"], "1")
+
+        # Upgrade from v2.0.1 that already migrated governor but kept legacy maxfreq=1000000
+        out_v201 = self.run_migration({
+            "governor": "performance",
+            "zwrt_gov_migrated": "1",
+            "minfreq": "688128",
+            "maxfreq": "1000000",
+        })
+        self.assertEqual(out_v201["maxfreq"], "1200000")
+        self.assertEqual(out_v201["zwrt_maxfreq_migrated"], "1")
+
+        # User manually sets maxfreq back to 1000000 after migration -> preserved on next upgrade
+        out_v201["maxfreq"] = "1000000"
+        out_reverted = self.run_migration(out_v201)
+        self.assertEqual(out_reverted["maxfreq"], "1000000")
+        self.assertEqual(out_reverted["zwrt_maxfreq_migrated"], "1")
 
     def test_explicit_non_schedutil_governors_never_overwritten(self):
         for gov in ("ondemand", "powersave", "userspace", "performance"):
@@ -184,6 +211,7 @@ uci() {{
             self.assertEqual(out["minfreq"], "500000")
             self.assertEqual(out["maxfreq"], "1000000")
             self.assertEqual(out["zwrt_gov_migrated"], "1")
+            self.assertEqual(out["zwrt_maxfreq_migrated"], "1")
 
 
 if __name__ == "__main__":

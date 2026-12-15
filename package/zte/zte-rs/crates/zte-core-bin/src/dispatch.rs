@@ -7,7 +7,7 @@
 //! deterministically unit-testable.
 
 pub const ENGINE_BANNER: &str =
-    "ZWRT-OS 2.0.1 / ZTE_RS_ENGINE v2.0.1 (zwrt-core/zte-core unified pure-Rust multi-call binary)";
+    "ZWRT-OS 2.1.0 / ZTE_RS_ENGINE v2.1.0 (zwrt-core/zte-core unified pure-Rust multi-call binary)";
 pub const PROG_NAME: &str = "zte-core";
 pub const MASTER_PROGS: &[&str] = &["zte-core", "zwrt-core"];
 
@@ -326,7 +326,7 @@ mod tests {
         assert!(list.contains("cpupin\n"));
         assert!(list.contains("zwrt-init\n"));
         let usage = format_usage(SAMPLE, Some("nope"));
-        assert!(usage.contains("ZWRT-OS 2.0.1"));
+        assert!(usage.contains("ZWRT-OS 2.1.0"));
         assert!(usage.contains("ZTE_RS_ENGINE"));
         assert!(usage.contains("unknown applet: nope"));
         assert!(usage.contains("cpupin"));

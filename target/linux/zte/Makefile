@@ -13,7 +13,8 @@ KERNEL_PATCHVER:=7.3
 # coexistence (984) on top of v1.4.3 (767/768/USB hardening); v2.0.0 bumps
 # to r11 with 259/769/770 kernel fixes cleanly separated from v1.5.0 (-r10).
 # v2.0.1 refreshes the complete kernel/kmod ABI (offload, thermal and crypto).
-LINUX_RELEASE:=12
+# v2.1.0 adds 775 WOE reorder lock/BA hardening and 765 Mini-OLT UX3326 fixes.
+LINUX_RELEASE:=13
 
 DEVICE_TYPE:=basic
 

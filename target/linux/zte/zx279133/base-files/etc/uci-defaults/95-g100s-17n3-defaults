@@ -29,9 +29,10 @@ fi
 
 # Default CPU frequency scaling (performance @ 1200 MHz verified fixed-rail
 # OEM-parity cap; 500..1200 MHz OPPs enabled in DTS, 1300/1400 MHz disabled).
-# One-time upgrade migration moves legacy schedutil -> performance while
-# preserving explicit user governors (e.g. ondemand/powersave) and any
-# post-migration switch back to schedutil.
+# One-time upgrade migrations move legacy schedutil -> performance and legacy
+# v1.2.x-v1.4.2 maxfreq='1000000' -> '1200000' while preserving explicit user
+# governors/caps (e.g. custom minfreq='500000', ondemand/powersave) and any
+# post-migration manual revert.
 if [ -f /etc/config/cpufreq ]; then
 	_cpu_gov="$(uci -q get cpufreq.@cpufreq[0].governor)"
 	if [ -z "$_cpu_gov" ]; then
@@ -43,10 +44,24 @@ if [ -f /etc/config/cpufreq ]; then
 		fi
 		uci -q set cpufreq.@cpufreq[0].zwrt_gov_migrated='1'
 	fi
-	[ -z "$(uci -q get cpufreq.@cpufreq[0].minfreq)" ] && \
+	_cpu_min="$(uci -q get cpufreq.@cpufreq[0].minfreq)"
+	_cpu_max="$(uci -q get cpufreq.@cpufreq[0].maxfreq)"
+	[ -z "$_cpu_min" ] && \
 		uci -q set cpufreq.@cpufreq[0].minfreq='688128'
-	[ -z "$(uci -q get cpufreq.@cpufreq[0].maxfreq)" ] && \
+	if [ -z "$_cpu_max" ]; then
 		uci -q set cpufreq.@cpufreq[0].maxfreq='1200000'
+		uci -q set cpufreq.@cpufreq[0].zwrt_maxfreq_migrated='1'
+	elif [ "$(uci -q get cpufreq.@cpufreq[0].zwrt_maxfreq_migrated)" != "1" ]; then
+		if [ "$_cpu_max" = "1000000" ] && \
+		   { [ -z "$_cpu_min" ] || [ "$_cpu_min" = "688128" ]; }; then
+			case "$_cpu_gov" in
+			""|schedutil|performance)
+				uci -q set cpufreq.@cpufreq[0].maxfreq='1200000'
+				;;
+			esac
+		fi
+		uci -q set cpufreq.@cpufreq[0].zwrt_maxfreq_migrated='1'
+	fi
 	uci -q commit cpufreq
 	if [ -x /etc/init.d/cpufreq ]; then
 		/etc/init.d/cpufreq enable 2>/dev/null || true
@@ -183,7 +198,7 @@ fi
 
 # Update only the published G100 package URL. Preserve custom and disabled feeds.
 feed=/etc/apk/repositories.d/g100s-kmods.list
-url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.0.1/packages.adb
+url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.1.0/packages.adb
 # Local kernels have a different package ABI and a private test key.
 # Keep a previously configured release URL for rollback, but do not use
 # its r1 packages with a test kernel. Never edit other feeds or symlinks.

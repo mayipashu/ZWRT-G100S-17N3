@@ -33,11 +33,11 @@ class Contract(unittest.TestCase):
                 b'Ed' + bytes(range(8)) + bytes(SigningKey.generate().verify_key)) + b'\n'
         public, wrong = key(), key()
         build = 'cafe' * 10
-        rom = {'etc/zwrt_sequence': b'201\n', 'etc/zwrt_build': build.encode(), VERIFY['OTA_KEY']: public}
+        rom = {'etc/zwrt_sequence': b'210\n', 'etc/zwrt_build': build.encode(), VERIFY['OTA_KEY']: public}
         check = VERIFY['check_ota_payload']
         self.assertEqual(check(rom.__getitem__, public, build), build)
         for name, data in ((VERIFY['OTA_KEY'], wrong), ('etc/zwrt_build', b'1' * 40),
-                           ('etc/zwrt_build', b'0' * 40), ('etc/zwrt_sequence', b'200')):
+                           ('etc/zwrt_build', b'0' * 40), ('etc/zwrt_sequence', b'201')):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 check({**rom, name: data}.__getitem__, public, build)
 
@@ -46,7 +46,7 @@ class Contract(unittest.TestCase):
         lock = tomllib.loads((RUST / 'Cargo.lock').read_text())['package']
         self.assertEqual({p['name'] for p in lock}, set(crates))
         version = tomllib.loads((RUST / 'Cargo.toml').read_text())['workspace']['package']['version']
-        self.assertEqual(version, '2.0.1')
+        self.assertEqual(version, '2.1.0')
         for row in lock:
             crate = crates[row['name']]
             ver = crate['package']['version']
@@ -128,7 +128,7 @@ class Contract(unittest.TestCase):
                            'iptables-mod-ipopt', 'iptables-mod-filter'):
                 self.assertIn(f'CONFIG_PACKAGE_{compat}=m', text)
                 self.assertNotIn(f'CONFIG_PACKAGE_{compat}=y', text)
-            self.assertIn('CONFIG_VERSION_CODE="ZWRT-2.0.1"', text)
+            self.assertIn('CONFIG_VERSION_CODE="ZWRT-2.1.0"', text)
         base_files_mk = (ROOT / 'target/linux/zte/zx279133/base-files.mk').read_text()
         self.assertIn('Package/base-files/postinst', base_files_mk)
         self.assertIn('/targets\\/zte\\/zx279133\\//d', base_files_mk)
