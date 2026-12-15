@@ -228,7 +228,7 @@ Backport verified safety and correctness fixes from fxfall/ZWRT 6fa8fa7756 /
  #include <linux/rwsem.h>
  #include <linux/zte_nppt_offload.h>
  #include <linux/zte_nppt_woe.h>
-@@ -4088,41 +4089,45 @@
+@@ -4100,41 +4101,45 @@
  	if (req->version && req->version != ZTE_NPU_CTL_VERSION)
  		return -EINVAL;
  
@@ -292,7 +292,7 @@ Backport verified safety and correctness fixes from fxfall/ZWRT 6fa8fa7756 /
  		return -EINVAL;
  	}
  
-@@ -4203,10 +4208,11 @@
+@@ -4215,10 +4220,11 @@
  	if (req->op == ZTE_NPU_QOS_OP_SET_FLAGS) {
  		ret = 0;
  		mutex_lock(&np->access);
@@ -307,7 +307,7 @@ Backport verified safety and correctness fixes from fxfall/ZWRT 6fa8fa7756 /
  		if (req->flags_mask & ZTE_NPU_QOS_F_SQM_ENABLED) {
  			ret = zx279133_qos_set_enabled(
  				!!(req->flags_val & ZTE_NPU_QOS_F_SQM_ENABLED));
-@@ -4214,8 +4220,15 @@
+@@ -4226,8 +4232,15 @@
  				return ret;
  		}
  		if (req->flags_mask & ZTE_NPU_QOS_F_QUEUE_SPLIT) {

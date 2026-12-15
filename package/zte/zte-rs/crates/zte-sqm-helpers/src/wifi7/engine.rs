@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use crate::common::{
     command_exists, create_temp_dir, create_temp_file, fs_sync, has_sysroot, list_dir_prefixed,
-    resolve_path, run_cmd_status_code, run_cmd_stdout, set_mode, sha256_hex, write_file_mode,
+    resolve_path, run_cmd_status_code, run_cmd_stdout, set_mode, sha256_bytes, sha256_hex,
+    write_file_mode,
 };
 use crate::uci_compat::{uci_quote, UciDoc, UciOrderedSection, UciValue};
 use crate::wifi7::parsers::{
@@ -23,6 +24,7 @@ use crate::wifi7::parsers::{
 pub const CFG_PATH: &str = "/etc/config/wireless";
 pub const STATE_DIR: &str = "/var/run/zte-wifi7";
 pub const BACKUP_DIR: &str = "/etc/config/.zte-wifi7-original";
+const MIGRATION_UNDO: &str = "migrate-lowlat.undo";
 const BACKUP_FILES: [&str; 5] = ["original", "aps", "enabled", "owner", "manifest"];
 
 #[derive(Clone, Debug, Default)]
@@ -97,6 +99,12 @@ impl Wifi7Context {
 
     pub fn prepare(&mut self) {
         self.plan = PreflightPlan::default();
+        // A status reader that lost the flock must not undo an in-flight migration.
+        if !self.state.pending && !recover_migration() {
+            self.state.supported = false;
+            self.state.reason = "无线迁移记录与当前配置不匹配，已保留现场".to_string();
+            return;
+        }
         let cfg = resolve_path(CFG_PATH);
         let Ok(meta) = fs::symlink_metadata(&cfg) else {
             self.state.reason = "无线配置不可读取或格式异常".to_string();
@@ -434,28 +442,23 @@ impl Wifi7Context {
                 return false;
             }
         }
-        let Ok(orig) = fs::read(backup.join("original")) else {
-            return false;
-        };
-        let Ok(aps) = fs::read(backup.join("aps")) else {
-            return false;
-        };
-        let Ok(enabled) = fs::read(backup.join("enabled")) else {
-            return false;
-        };
         let Ok(owner) = fs::read(backup.join("owner")) else {
             return false;
         };
         let Ok(manifest) = fs::read(backup.join("manifest")) else {
             return false;
         };
-        let expected = format_sha256_manifest(&[
-            ("original", &orig),
-            ("aps", &aps),
-            ("enabled", &enabled),
-            ("owner", &owner),
-        ]);
-        manifest == expected.as_bytes()
+        Self::backup_manifest(&backup, &owner)
+            .is_ok_and(|expected| manifest == expected.as_bytes())
+    }
+
+    fn backup_manifest(backup: &Path, owner: &[u8]) -> std::io::Result<String> {
+        Ok(format_sha256_manifest(&[
+            ("original", &fs::read(backup.join("original"))?),
+            ("aps", &fs::read(backup.join("aps"))?),
+            ("enabled", &fs::read(backup.join("enabled"))?),
+            ("owner", owner),
+        ]))
     }
 
     fn valid_backup(&self, sec: &UciOrderedSection) -> bool {
@@ -467,6 +470,143 @@ impl Wifi7Context {
             return false;
         };
         Self::owner_digest(sec) == stored_owner.trim()
+    }
+
+    /// Upgrade only an existing, verified in-place AP under the normal Wi-Fi lock.
+    pub fn migrate_lowlat(&mut self) -> Result<(), &'static str> {
+        const INVALID: &str = "托管热点或恢复快照不匹配，未更改配置";
+        const BUSY: &str = "存在待提交的配置或无线操作，请稍后重试";
+        let cfg = resolve_path(CFG_PATH);
+        if self.state.pending
+            || has_staged_uci()
+            || fs::read(&cfg).ok().as_deref() != Some(self.plan.snapshot_bytes.as_slice())
+        {
+            return Err(BUSY);
+        }
+        // prepare() checks owner, type, ifname, mode and MLO. Reject ambiguous identities.
+        let mut matches = self.plan.snapshot_doc.sections.iter().enumerate().filter(|(_, s)| {
+            s.name.as_deref() == Some(SECTION) || s.get_option("ifname") == Some(IFNAME)
+        });
+        let (idx, sec) = matches.next().ok_or(INVALID)?;
+        if !self.state.supported
+            || !self.state.managed
+            || self.state.legacy
+            || matches.next().is_some()
+            || !self.valid_backup(sec)
+        {
+            return Err(INVALID);
+        }
+        // Radio sections are outside the managed AP digest. Check that the
+        // two referenced radios still identify one 2.4 GHz and one 5 GHz link.
+        let devices = sec.get_str_joined("device").ok_or(INVALID)?;
+        let bands = devices.split_ascii_whitespace().map(|id| {
+            self.plan.snapshot_doc.section_by_id(id)
+                .filter(|radio| radio.stype == "wifi-device")
+                .and_then(|radio| radio.get_option("band"))
+        }).collect::<Vec<_>>();
+        if !matches!(bands.as_slice(), [Some("2g"), Some("5g")] | [Some("5g"), Some("2g")]) {
+            return Err(INVALID);
+        }
+        let mut additions = String::new();
+        if sec.get_entry("dtim_period").is_none() {
+            additions.push_str("\toption dtim_period '1'\n");
+        }
+        if sec.get_entry("uapsd").is_none()
+            && sec.get_entry("uapsd_advertisement_enabled").is_none()
+        {
+            additions.push_str("\toption uapsd '0'\n");
+        }
+        // Before netifd starts there is no interface to verify. A partially live
+        // MLD is not that case: do not claim success or restart a link in CAC.
+        if !self.state.active
+            && (iw_dev_info_ok(IFNAME) || resolve_path(&format!("/sys/class/net/{IFNAME}")).exists())
+        {
+            return Err("双频热点尚未就绪，请稍后重试");
+        }
+        if additions.is_empty() {
+            let settings = lowlat_settings(sec).ok_or(INVALID)?;
+            if self.state.active && !hostapd_lowlat_matches(settings) {
+                return Err("热点运行参数与配置不一致，请稍后重试");
+            }
+            return Ok(());
+        }
+
+        // Splice at the next section boundary, retaining comments and unrelated bytes.
+        let original = self.plan.snapshot_bytes.clone();
+        let mut text = String::from_utf8(original.clone()).map_err(|_| INVALID)?;
+        let mut headers = 0;
+        let mut end = 0;
+        for line in text.split_inclusive('\n') {
+            if line.split_ascii_whitespace().next() == Some("config") {
+                if headers == idx + 1 {
+                    break;
+                }
+                headers += 1;
+            }
+            end += line.len();
+        }
+        if !text[..end].ends_with('\n') {
+            additions.insert(0, '\n');
+        }
+        text.insert_str(end, &additions);
+        let doc = UciDoc::parse_strict(&text).map_err(|_| INVALID)?;
+        let migrated = doc.section_by_name(SECTION).ok_or(INVALID)?;
+        let settings = lowlat_settings(migrated).ok_or(INVALID)?;
+
+        let backup = resolve_path(BACKUP_DIR);
+        let owner = backup.join("owner");
+        let manifest = backup.join("manifest");
+        let old_owner = fs::read(&owner).map_err(|_| INVALID)?;
+        let old_manifest = fs::read(&manifest).map_err(|_| INVALID)?;
+        let digest = format!("{}\n", Self::owner_digest(migrated));
+        let updated = Self::backup_manifest(&backup, digest.as_bytes()).map_err(|_| INVALID)?;
+        let files: [(&Path, &[u8], &[u8]); 3] = [
+            (&cfg, &original, text.as_bytes()),
+            (&owner, &old_owner, digest.as_bytes()),
+            (&manifest, &old_manifest, updated.as_bytes()),
+        ];
+
+        if !self.valid_backup(sec) || !save_migration(&backup, &files) {
+            return Err("无法保存无线迁移记录，未更改配置");
+        }
+        let committed = files.iter().all(|&(path, old, new)| {
+            !has_staged_uci() && install_file_atomic(path, new, old)
+        }) && fs_sync()
+            && self.valid_backup(migrated)
+            && fs::read(&cfg).ok().as_deref() == Some(text.as_bytes())
+            && !has_staged_uci();
+
+        // uci-defaults runs before netifd. Never start radios at boot.
+        let reload = committed && self.state.active;
+        let other_aps = if reload { current_existing_aps() } else { Vec::new() };
+        let ok = committed
+            && (!reload
+                || (run_cmd_status_code("wifi", &["reload"]) == 0
+                    && self.check_running(1, text.as_bytes(), &other_aps, Some(settings))
+                    && self.valid_backup(migrated)
+                    && fs::read(&cfg).ok().as_deref() == Some(text.as_bytes())
+                    && !has_staged_uci()));
+        if !ok {
+            if !recover_migration() {
+                return Err("无线配置恢复失败或存在并发修改，已保留迁移记录");
+            }
+            if fs::read(&cfg).ok().as_deref() != Some(original.as_slice()) {
+                return Err("无线配置被并发修改，已保留新配置和匹配的恢复快照");
+            }
+            if reload
+                && (run_cmd_status_code("wifi", &["reload"]) != 0
+                    || !self.check_running(1, &original, &other_aps, None))
+            {
+                return Err("已恢复原配置，请检查无线运行状态");
+            }
+            return Err("无线配置迁移失败，已恢复原配置");
+        }
+        if !finish_migration(&backup) {
+            return Err("无法确认无线迁移已完成，请稍后重试");
+        }
+        self.plan.snapshot_doc = doc;
+        self.plan.snapshot_bytes = text.into_bytes();
+        Ok(())
     }
 
     fn save_backup(&mut self, candidate_sec: &UciOrderedSection) -> bool {
@@ -868,7 +1008,13 @@ impl Wifi7Context {
         seen2 && seen5
     }
 
-    fn check_running(&mut self, target: u8, expected_cfg: &[u8]) -> bool {
+    fn check_running(
+        &mut self,
+        target: u8,
+        expected_cfg: &[u8],
+        other_aps: &[(String, u8)],
+        lowlat: Option<(u16, bool)>,
+    ) -> bool {
         let cfg = resolve_path(CFG_PATH);
         let mld_net = resolve_path(&format!("/sys/class/net/{IFNAME}"));
         for _ in 0..150 {
@@ -880,7 +1026,10 @@ impl Wifi7Context {
                 self.state.managed = true;
                 self.state.configured = true;
                 self.refresh_runtime();
-                if self.state.active && (self.state.legacy || after.is_empty()) {
+                if self.state.active
+                    && (self.state.legacy || after.as_slice() == other_aps)
+                    && lowlat.map_or(true, hostapd_lowlat_matches)
+                {
                     return true;
                 }
             } else if !iw_dev_info_ok(IFNAME) && !mld_net.exists() {
@@ -943,7 +1092,7 @@ impl Wifi7Context {
 
         let cfg = resolve_path(CFG_PATH);
         let cand_clone = self.candidate_bytes.clone();
-        if !self.check_running(target, &cand_clone)
+        if !self.check_running(target, &cand_clone, &[], None)
             || fs::read(&cfg).ok().as_deref() != Some(cand_clone.as_slice())
         {
             // Never interrupt a partially restored AP pair or restart DFS CAC on timeout.
@@ -972,7 +1121,7 @@ impl Wifi7Context {
                 self.changed = false;
                 let orig_clone = self.original_bytes.clone();
                 if run_cmd_status_code("wifi", &["reload"]) == 0
-                    && self.check_running(previous, &orig_clone)
+                    && self.check_running(previous, &orig_clone, &[], None)
                     && fs::read(&cfg).ok().as_deref() == Some(orig_clone.as_slice())
                 {
                     self.failure = "未确认无线变更生效，已恢复原配置".to_string();
@@ -1003,6 +1152,28 @@ impl Wifi7Context {
             let _ = fs::rename(&res_new, &res_final);
         }
     }
+}
+
+fn lowlat_settings(sec: &UciOrderedSection) -> Option<(u16, bool)> {
+    let dtim = parse_dtim_period(sec.get_option("dtim_period")?)?;
+    let (_, _, uapsd) = extract_ap_uapsd(sec).ok()??;
+    Some((dtim, uapsd))
+}
+
+fn hostapd_lowlat_matches((dtim, uapsd): (u16, bool)) -> bool {
+    // Query each running BSS, not netifd's input files or an old ENABLED AP.
+    ["", ".link1"].iter().enumerate().all(|(id, suffix)| {
+        let object = format!("hostapd.{IFNAME}{suffix}");
+        let Some(status) = run_cmd_stdout("ubus", &["call", &object, "get_status"]) else {
+            return false;
+        };
+        let values = run_cmd_stdout("jsonfilter", &[
+            "-s", &status, "-e", "@.ifname", "-e", "@.mld_link_id", "-e", "@.status",
+            "-e", "@.dtim_period", "-e", "@.uapsd_advertisement_enabled",
+        ]);
+        let expected = format!("{IFNAME}\n{id}\nENABLED\n{dtim}\n{}", u8::from(uapsd));
+        values.is_some_and(|s| s.trim_end() == expected)
+    })
 }
 
 fn extract_ap_uapsd(
@@ -1161,21 +1332,129 @@ fn dir_has_nonempty_file(dir: &Path) -> bool {
     false
 }
 
-fn install_cfg_atomic(new_bytes: &[u8], expected_current: &[u8]) -> bool {
-    let cfg = resolve_path(CFG_PATH);
-    let Some(dir) = cfg.parent() else {
+fn sync_directory(dir: &Path) -> bool {
+    fs::File::open(dir).and_then(|f| f.sync_all()).is_ok()
+}
+
+// The six text fields are the old/new pairs for wireless, owner and manifest.
+// Publish one checksummed, private undo record before changing any of them.
+fn save_migration(backup: &Path, files: &[(&Path, &[u8], &[u8]); 3]) -> bool {
+    let journal = backup.join(MIGRATION_UNDO);
+    let fields: Vec<_> = files.iter().flat_map(|&(_, old, new)| [old, new]).collect();
+    if fields.iter().any(|v| v.contains(&0)) || fs::symlink_metadata(&journal).is_ok() {
+        return false;
+    }
+    let data = fields.join(&0);
+    let Some(dir) = backup.parent() else { return false };
+    let Ok((tmp, mut f)) = create_temp_file(dir, ".zte-mlo-undo.", 0o600) else {
         return false;
     };
+    let ok = f.write_all(&sha256_bytes(&data)).is_ok()
+        && f.write_all(&data).is_ok()
+        && f.sync_all().is_ok()
+        && fs::rename(&tmp, &journal).is_ok()
+        && sync_directory(backup);
+    if !ok {
+        let _ = fs::remove_file(tmp);
+    }
+    ok
+}
+
+fn finish_migration(backup: &Path) -> bool {
+    fs::remove_file(backup.join(MIGRATION_UNDO)).is_ok() && sync_directory(backup)
+}
+
+fn recover_migration() -> bool {
+    let backup = resolve_path(BACKUP_DIR);
+    let journal = backup.join(MIGRATION_UNDO);
+    match fs::symlink_metadata(&backup) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return false,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    }
+    match fs::symlink_metadata(&journal) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return false,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    }
+    let Ok(data) = fs::read(&journal) else { return false };
+    if data.len() < 32 || data[..32] != sha256_bytes(&data[32..]) {
+        return false;
+    }
+    let fields = data[32..].split(|&b| b == 0).collect::<Vec<_>>();
+    let Ok([old, new, owner0, owner1, manifest0, manifest1]): Result<[&[u8]; 6], _> =
+        fields.try_into()
+    else {
+        return false;
+    };
+
+    let cfg = resolve_path(CFG_PATH);
+    if !fs::symlink_metadata(&cfg).is_ok_and(|m| m.is_file())
+        || !BACKUP_FILES.iter().all(|name| {
+            fs::symlink_metadata(backup.join(name)).is_ok_and(|m| m.is_file() && m.len() > 0)
+        })
+    {
+        return false;
+    }
+    // Validate the *entire* replacement set before the first rollback rename.
+    // An interrupted rollback can itself leave any mix of old and new files.
+    let owner = backup.join("owner");
+    let manifest = backup.join("manifest");
+    let (Ok(live), Ok(own), Ok(meta)) = (fs::read(&cfg), fs::read(&owner), fs::read(&manifest))
+    else {
+        return false;
+    };
+    if (own != owner0 && own != owner1) || (meta != manifest0 && meta != manifest1) {
+        return false;
+    }
+    // Never overwrite a concurrent edit. Only repair metadata for a
+    // managed AP whose digest is one of the two journalled identities.
+    let edited = live != old && live != new;
+    let wanted = if edited { live.as_slice() } else { old };
+    let Ok(text) = std::str::from_utf8(wanted) else { return false };
+    let Ok(doc) = UciDoc::parse_strict(text) else { return false };
+    let Some(sec) = doc.section_by_name(SECTION) else { return false };
+    let actual = Wifi7Context::owner_digest(sec);
+    let (digest, record) = if actual == String::from_utf8_lossy(owner0).trim() {
+        (owner0, manifest0)
+    } else if edited && actual == String::from_utf8_lossy(owner1).trim() {
+        (owner1, manifest1)
+    } else {
+        return false;
+    };
+    if !Wifi7Context::backup_manifest(&backup, digest).is_ok_and(|m| m.as_bytes() == record) {
+        return false;
+    }
+    let restore: [(&Path, &[u8], &[u8]); 3] = [
+        (&cfg, &live, wanted),
+        (&owner, &own, digest),
+        (&manifest, &meta, record),
+    ];
+    restore.iter().all(|&(path, current, target)| {
+        current == target || install_file_atomic(path, target, current)
+    }) && fs_sync()
+        && restore.iter().all(|&(path, _, target)| fs::read(path).ok().as_deref() == Some(target))
+        && finish_migration(&backup)
+}
+
+fn install_cfg_atomic(new_bytes: &[u8], expected_current: &[u8]) -> bool {
+    install_file_atomic(&resolve_path(CFG_PATH), new_bytes, expected_current)
+}
+
+fn install_file_atomic(cfg: &Path, new_bytes: &[u8], expected_current: &[u8]) -> bool {
+    // Keep interrupted staging files outside the fixed backup file set.
+    let wireless = resolve_path(CFG_PATH);
+    let Some(dir) = wireless.parent() else { return false };
     let Ok((tmp, mut f)) = create_temp_file(dir, ".zte-wifi7.", 0o600) else {
         return false;
     };
     let ok = f.write_all(new_bytes).is_ok()
-        && f.flush().is_ok()
+        && f.sync_all().is_ok()
         && {
             drop(f);
-            fs::read(&cfg).ok().as_deref() == Some(expected_current)
+            fs::read(cfg).ok().as_deref() == Some(expected_current)
         }
-        && fs::rename(&tmp, &cfg).is_ok();
+        && fs::rename(&tmp, cfg).is_ok();
     if !ok {
         let _ = fs::remove_file(&tmp);
     }
@@ -1416,6 +1695,242 @@ mod tests {
         assert!(resolve_lowlat_copy_opts(&src, &low).is_err());
     }
 
+    fn migration_files() -> Vec<Vec<u8>> {
+        let mut files = vec![fs::read(resolve_path(CFG_PATH)).unwrap()];
+        for name in BACKUP_FILES {
+            files.push(fs::read(resolve_path(BACKUP_DIR).join(name)).unwrap());
+        }
+        files
+    }
+
+    fn managed_ap(env: &TestEnvGuard, opts: &[(&str, &str)]) -> Wifi7Context {
+        env.install_mock_bins();
+        env.write("etc/config/wireless", &make_wireless_cfg("", ""), false);
+        let mut ctx = Wifi7Context::new();
+        ctx.prepare();
+        assert!(ctx.state.supported, "{}", ctx.state.reason);
+        ctx.original_bytes = ctx.plan.snapshot_bytes.clone();
+        ctx.plan.copy_opts = opts.iter().map(|&(k, v)| (k.into(), v.into())).collect();
+        assert!(ctx.make_candidate(1));
+        let mut cfg = String::from_utf8(ctx.candidate_bytes).unwrap();
+        cfg.push_str("# preserve independent edits\nconfig wifi-iface 'guest'\n option mode 'ap'\n");
+        env.write("etc/config/wireless", &cfg, false);
+        let mut managed = Wifi7Context::new();
+        managed.prepare();
+        assert!(managed.state.managed && managed.state.supported);
+        managed
+    }
+
+    #[test]
+    fn migrate_recovers_every_interrupted_replacement_before_preflight() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnvGuard::new("wifi7-undo-");
+        let mut ctx = managed_ap(&env, &[]);
+        let before = migration_files();
+        ctx.migrate_lowlat().unwrap();
+        let after = migration_files();
+        let backup = resolve_path(BACKUP_DIR);
+        let journal = backup.join(MIGRATION_UNDO);
+        let cfg = resolve_path(CFG_PATH);
+        let owner = backup.join("owner");
+        let manifest = backup.join("manifest");
+        let files: [(&Path, &[u8], &[u8]); 3] = [
+            (&cfg, &before[0], &after[0]),
+            (&owner, &before[4], &after[4]),
+            (&manifest, &before[5], &after[5]),
+        ];
+        // Include a crash after wireless only, during rollback, or after all
+        // three durable renames but before the final commit (journal unlink).
+        for mask in 0..8 {
+            assert!(save_migration(&backup, &files));
+            assert_eq!(fs::metadata(&journal).unwrap().permissions().mode() & 0o077, 0);
+            for (i, &(path, old, new)) in files.iter().enumerate() {
+                fs::write(path, if mask & (1 << i) == 0 { old } else { new }).unwrap();
+            }
+            let cut = migration_files();
+            let mut reader = Wifi7Context::new();
+            reader.state.pending = true;
+            reader.prepare();
+            assert_eq!(migration_files(), cut);
+            assert!(journal.exists());
+
+            let mut restarted = Wifi7Context::new();
+            restarted.prepare();
+            assert!(restarted.state.supported, "mask={mask}: {}", restarted.state.reason);
+            assert_eq!(migration_files(), before);
+            assert!(!journal.exists());
+            assert!(restarted.make_candidate(0));
+        }
+
+        // Unknown metadata must stop rollback before touching either other file.
+        assert!(save_migration(&backup, &files));
+        fs::write(&cfg, &after[0]).unwrap();
+        fs::write(&owner, &after[4]).unwrap();
+        fs::write(&manifest, "concurrent").unwrap();
+        let conflict = migration_files();
+        assert!(!recover_migration());
+        assert_eq!(migration_files(), conflict);
+        assert!(journal.exists());
+        fs::write(&manifest, &after[5]).unwrap();
+        fs::write(&journal, "truncated").unwrap();
+        assert!(!recover_migration());
+        assert_eq!(migration_files(), after);
+    }
+
+    fn mock_live_ap(env: &TestEnvGuard) {
+        env.write("iw", r#"#!/bin/sh
+[ "$*" = "dev zte-mld0 info" ] || exit 0
+echo 'type AP
+MLD with links:
+- link ID 0
+  channel 1 (2412 MHz)
+- link ID 1
+  channel 149 (5745 MHz)'
+"#, true);
+        env.write("hostapd_cli", "#!/bin/sh\necho state=ENABLED\n", true);
+        env.write("ubus", r#"#!/bin/sh
+[ "$1 $3" = "call get_status" ] || exit 1
+case "$2" in
+    hostapd.zte-mld0) id=0 ;;
+    hostapd.zte-mld0.link1) id=1 ;;
+    *) exit 1 ;;
+esac
+echo "$id" >> "$ZTE_SYSROOT/checked"
+cat "$ZTE_SYSROOT/status$id"
+"#, true);
+        env.write("jsonfilter", r#"#!/bin/sh
+[ "$3 $4 $5 $6 $7 $8 $9" = "-e @.ifname -e @.mld_link_id -e @.status -e" ] || exit 1
+[ "${10} ${11} ${12}" = "@.dtim_period -e @.uapsd_advertisement_enabled" ] || exit 1
+printf '%s\n' "$2"
+"#, true);
+        env.write("status0", "zte-mld0\n0\nENABLED\n1\n0\n", false);
+        env.write("status1", "zte-mld0\n1\nENABLED\n1\n0\n", false);
+    }
+
+    #[test]
+    fn migrate_preserves_matching_metadata_after_concurrent_radio_edit() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnvGuard::new("wifi7-edited-");
+        let mut ctx = managed_ap(&env, &[]);
+        mock_live_ap(&env);
+        ctx.prepare();
+        assert!(ctx.state.active);
+        env.write("wifi", r#"#!/bin/sh
+cfg="$ZTE_SYSROOT/etc/config/wireless"
+sed "s/htmode 'EHT20'/htmode 'EHT40'/" "$cfg" > "$cfg.changed"
+mv "$cfg.changed" "$cfg"
+exit 1
+"#, true);
+        assert!(ctx.migrate_lowlat().is_err());
+        let mut recheck = Wifi7Context::new();
+        recheck.prepare();
+        assert!(recheck.state.supported, "{}", recheck.state.reason);
+        assert!(!resolve_path(BACKUP_DIR).join(MIGRATION_UNDO).exists());
+        let ap = recheck.plan.snapshot_doc.section_by_name(SECTION).unwrap();
+        assert_eq!(lowlat_settings(ap), Some((1, false)));
+        assert!(recheck.valid_backup(ap));
+        assert!(recheck.make_candidate(0));
+        assert!(String::from_utf8(recheck.candidate_bytes).unwrap().contains("EHT40"));
+    }
+
+    #[test]
+    fn migrate_checks_both_live_links_and_rejects_ineffective_reload() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnvGuard::new("wifi7-running-");
+        let mut ctx = managed_ap(&env, &[]);
+        mock_live_ap(&env);
+        ctx.prepare();
+        assert!(ctx.state.active);
+        let before = migration_files();
+        env.write("status1", "zte-mld0\n1\nENABLED\n2\n1\n", false);
+        assert!(ctx.migrate_lowlat().is_err());
+        assert_eq!(migration_files(), before);
+        assert!(fs::read_to_string(env.root.join("checked")).unwrap().starts_with("0\n1\n"));
+        env.write("status1", "zte-mld0\n1\nENABLED\n1\n1\n", false);
+        assert!(!hostapd_lowlat_matches((1, false)));
+        env.write("status1", "zte-mld0\n1\nENABLED\n1\n0\n", false);
+        env.write("status0", "zte-mld0\n0\nENABLED\n3\n0\n", false);
+        assert!(!hostapd_lowlat_matches((1, false)));
+        env.write("status0", "zte-mld0\n0\nENABLED\n1\n0\n", false);
+        ctx.migrate_lowlat().unwrap();
+        env.write("status1", "zte-mld0\n1\nENABLED\n1\n", false);
+        assert!(ctx.migrate_lowlat().is_err()); // idempotent path must not falsely stamp
+        for id in 0..2 {
+            env.write(&format!("status{id}"), &format!("zte-mld0\n{id}\nENABLED\n3\n1\n"), false);
+        }
+        assert!(hostapd_lowlat_matches((3, true)));
+    }
+
+    #[test]
+    fn migrate_respects_explicit_dtim_and_both_uapsd_aliases() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for opts in [
+            &[("dtim_period", "3"), ("uapsd", "1")][..],
+            &[("uapsd_advertisement_enabled", "on")],
+            &[("dtim_period", "4")],
+        ] {
+            let env = TestEnvGuard::new("wifi7-custom-");
+            let mut ctx = managed_ap(&env, opts);
+            let before = migration_files();
+            ctx.migrate_lowlat().unwrap();
+            let doc = UciDoc::load_file(&resolve_path(CFG_PATH)).unwrap();
+            let sec = doc.section_by_name(SECTION).unwrap();
+            assert!(ctx.valid_backup(sec));
+            for &(k, v) in opts {
+                assert_eq!(sec.get_option(k), Some(v));
+            }
+            if opts.len() == 2 {
+                assert_eq!(before, migration_files());
+            } else if sec.get_entry("uapsd_advertisement_enabled").is_some() {
+                assert!(sec.get_entry("uapsd").is_none());
+                assert_eq!(sec.get_option("dtim_period"), Some("1"));
+            } else {
+                assert_eq!(sec.get_option("uapsd"), Some("0"));
+            }
+            assert_eq!(doc.section_by_name("guest").unwrap().entries.len(), 1);
+        }
+    }
+
+    #[test]
+    fn migrate_rejects_changed_radio_identity_even_with_intact_ap_digest() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnvGuard::new("wifi7-identity-");
+        let mut ctx = managed_ap(&env, &[]);
+        let cfg = fs::read_to_string(resolve_path(CFG_PATH)).unwrap();
+        let changed = cfg.replace("band '5g'", "band '2g'");
+        assert_ne!(changed, cfg);
+        env.write("etc/config/wireless", &changed, false);
+        ctx.prepare();
+        let before = migration_files();
+        assert!(ctx.migrate_lowlat().is_err());
+        assert_eq!(migration_files(), before);
+    }
+
+    #[test]
+    fn migrate_rejects_pending_or_invalid_and_rolls_back_all_files() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnvGuard::new("wifi7-rollback-");
+        let mut ctx = managed_ap(&env, &[]);
+        let before = migration_files();
+        env.write("tmp/.uci/wireless", "pending", false);
+        assert!(ctx.migrate_lowlat().is_err());
+        assert_ne!(crate::wifi7::run(&["migrate-lowlat".into()]), 0);
+        assert_eq!(migration_files(), before);
+        fs::remove_file(env.root.join("tmp/.uci/wireless")).unwrap();
+
+        // Fail the first sync, after all three replacements have been made.
+        env.write("sync", "#!/bin/sh\n[ -e \"$ZTE_SYSROOT/failed\" ] && exit 0\n: > \"$ZTE_SYSROOT/failed\"\nexit 1\n", true);
+        assert!(ctx.migrate_lowlat().is_err());
+        assert!(env.root.join("failed").exists());
+        assert_eq!(migration_files(), before);
+        assert!(ctx.valid_backup(ctx.plan.snapshot_doc.section_by_name(SECTION).unwrap()));
+
+        env.write("etc/config/.zte-wifi7-original/manifest", "invalid", false);
+        let invalid = migration_files();
+        assert!(ctx.migrate_lowlat().is_err());
+        assert_eq!(migration_files(), invalid);
+    }
+
     #[test]
     fn test_mlo_merge_allows_5g_dtim1_uapsd0_and_preserves_custom_values() {
         let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1534,17 +2049,19 @@ mod tests {
             "unrecorded dtim_period/uapsd additions must NOT bypass exact owner digest verification"
         );
 
-        // Recording the new post-migration owner digest + manifest keeps backup valid and preserves radio edits on disable
-        let new_owner_bytes = format!("{}\n", Wifi7Context::owner_digest(migrated_sec)).into_bytes();
-        let new_manifest_str = format_sha256_manifest(&[
-            ("original", &orig_bytes),
-            ("aps", &aps_bytes),
-            ("enabled", &enabled_bytes),
-            ("owner", &new_owner_bytes),
-        ]);
-        fs::write(backup.join("owner"), &new_owner_bytes).expect("new owner");
-        fs::write(backup.join("manifest"), new_manifest_str.as_bytes()).expect("new manifest");
-        env.write("etc/config/wireless", &migrated_str, false);
+        // The real upgrade path must re-sign only the managed AP, even before
+        // netifd is up, and never touch the original APs or enabled-file hash.
+        env.write("etc/config/wireless", &legacy_mlo_str, false);
+        let mut migration = Wifi7Context::new();
+        migration.prepare();
+        migration.migrate_lowlat().expect("upgrade managed AP");
+        assert_eq!(fs::read_to_string(resolve_path(CFG_PATH)).unwrap(), migrated_str);
+        assert_eq!(fs::read(backup.join("original")).unwrap(), orig_bytes);
+        assert_eq!(fs::read(backup.join("aps")).unwrap(), aps_bytes);
+        assert_eq!(fs::read(backup.join("enabled")).unwrap(), enabled_bytes);
+        let once = migration_files();
+        assert_eq!(crate::wifi7::run(&["migrate-lowlat".into()]), 0);
+        assert_eq!(migration_files(), once);
 
         let mut ctx_migrated = Wifi7Context::new();
         ctx_migrated.prepare();

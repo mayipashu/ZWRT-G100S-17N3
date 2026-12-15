@@ -7,7 +7,7 @@ Hook the deflink wcid where mt7996 actually runs.
 ---
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -1383,6 +1383,52 @@
+@@ -1384,6 +1384,52 @@
  	ieee80211_set_active_links_async(vif, active_links);
  }
  
@@ -60,7 +60,7 @@ Hook the deflink wcid where mt7996 actually runs.
  static int
  mt7996_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  		 struct ieee80211_sta *sta, enum ieee80211_sta_state old_state,
-@@ -1396,8 +1442,12 @@
+@@ -1397,8 +1443,12 @@
  		return mt7996_mac_sta_add(dev, vif, sta);
  
  	if (old_state == IEEE80211_STA_NONE &&
@@ -74,7 +74,7 @@ Hook the deflink wcid where mt7996 actually runs.
  
  	if (old_state == IEEE80211_STA_AUTH &&
  	    new_state == IEEE80211_STA_ASSOC) {
-@@ -1406,6 +1456,9 @@
+@@ -1407,6 +1457,9 @@
  	} else if (old_state == IEEE80211_STA_ASSOC &&
  		   new_state == IEEE80211_STA_AUTHORIZED) {
  		ev = MT76_STA_EVENT_AUTHORIZE;

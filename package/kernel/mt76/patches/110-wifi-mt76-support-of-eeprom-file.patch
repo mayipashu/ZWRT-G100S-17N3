@@ -47,7 +47,7 @@ Subject: [PATCH] wifi: mt76: support mediatek,eeprom-file firmware loading
  static int mt76_get_of_eeprom_data(struct mt76_dev *dev, void *eep, int len)
  {
  	struct device_node *np = dev->dev->of_node;
-@@ -152,6 +183,10 @@ static int mt76_get_of_eeprom(struct mt76_dev *dev, void *eep, int len)
+@@ -159,6 +190,10 @@ static int mt76_get_of_eeprom(struct mt76_dev *dev, void *eep, int len)
  	if (!np)
  		return -ENOENT;
  

@@ -36,6 +36,7 @@ class BackendTests(unittest.TestCase):
             hdr = (work / 'zx279133-wifi.h').read_text()
             types = ''.join(body(hdr, f'struct zx279133_wifi_{k}_entry {{', '};')
                             for k in ('sta', 'ba'))
+            types += body(hdr, 'struct zx279133_mld_retire {', '};')
             logic = body(src, 'static bool zx279133_wifi_sta_ready(')
             logic += body(src[src.index('/* Shared by AP link removal'):],
                           'static void zx279133_mld5_retire(')
@@ -64,7 +65,7 @@ class BackendTests(unittest.TestCase):
             hdr = (work / 'zx279133-wifi.h').read_text()
             woe = (work / 'zx279133-woe.c').read_text()
             parts = [body(hdr, f'struct zx279133_wifi_{k}_entry {{', '};') for k in ('sta', 'ba')]
-            parts += ['#include "hardware.h"\n']
+            parts += [body(hdr, 'struct zx279133_mld_retire {', '};'), '#include "hardware.h"\n']
             parts += [body(src, f'static bool zx279133_wifi_sta_{k}(')
                       for k in ('ready', 'pending', 'retry', 'retiring')]
             # Run the driver's actual post-reset station and BA requeue loops.

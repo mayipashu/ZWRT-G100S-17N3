@@ -251,6 +251,9 @@ static void gate_tests(void) {
 #else
     assert(!zte_mld5_direct && !zte_mld5_all && !zte_mld5_mlo && !zte_mld2);
 #endif
+    setup(true); deny=true;
+    assert(mt7996_zte_woe_sta_update(&device,&iface,&client,true)==-EBUSY);
+    assert(!owner.deflink.woe_vport && !adds && checks==1);
     setup(true); publish(); assert(adds==1 && owner.deflink.woe_vport==19);
     assert(ether_addr_equal(ap.woe_setup_bssid[1],bss[1].addr));
     mt7996_zte_woe_sta_update(&device,&iface,&client,false);

@@ -1,0 +1,396 @@
+Subject: [PATCH] net: zx279133: report drained MLD outputs and fence delayed wake
+
+Keep the first retirement cause on each child across reuse. Notify the
+registered radio only after erase, FAST invalidation and TCF reap. A
+generation check under the admission locks fences delayed PS work from a
+new reservation even when the WCID, port and MAC are identical.
+
+--- a/include/linux/zte_woe.h
++++ b/include/linux/zte_woe.h
+@@ -449,6 +449,10 @@
+ 	void (*notify_tx_dmad_wr)(void *priv, u32 woe_id, u32 wr_idx);
+ 	void (*notify_cpu_dmad_done)(void *priv, u32 woe_id);
+ 	void (*notify_rx_ready)(void *priv, u32 woe_id);
++	/* Called under the port TX lock after FAST invalidation and TCF reap.
++	 * Only queue work; never re-enter the NPU or wait here.
++	 */
++	void (*mld_retired)(void *priv, u16 wcid, u8 vport, u32 generation, int error);
+ };
+ 
+ bool zte_woe_available(void);
+@@ -498,6 +502,11 @@
+  * Only an existing MLD link output owned by this WCID and MAC may change.
+  */
+ int zte_wifi_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep);
++int zte_wifi_mld_ps_set_gen(u16 wcid, u8 vport, const u8 *mac, bool asleep, u32 gen);
++/* Atomic snapshot. A matching tuple yields a nonzero generation with
++ * 0 while live, -EINPROGRESS while withdrawing, or the final error.
++ */
++int zte_wifi_mld_generation(u16 wcid, u8 vport, const u8 *mac, u32 *gen);
+ void zte_wifi_idm_q11_epoch(u64 *started, u64 *done, u32 *pending);
+ void zte_wifi_mld5_remove(struct net_device *dev, const u8 *bssid, u8 bss_idx);
+ int zte_wifi_vport_set_isolate(struct net_device *dev, bool isolate);
+--- a/drivers/net/ethernet/zte/zx279133-wifi.h
++++ b/drivers/net/ethernet/zte/zx279133-wifi.h
+@@ -120,6 +120,13 @@
+ #define ZX279133_WLTBL_TID_BASE_BLK	27428U	/* SDT 0x67: 1200x 64b (600 blks) */
+ #define ZX279133_WLTBL_SSID_BASE_BLK	28028U	/* SDT 0x68: 64x 32b (16 blks) */
+ 
++struct zx279133_mld_retire {
++	const char *stage;
++	int error;
++	u32 gen;
++	u16 wcid;
++};
++
+ struct zx279133_wifi_slot {
+ 	struct net_device __rcu *ndev;
+ 	int ifindex;
+@@ -146,6 +153,8 @@
+ 	u32 mld_ps_changes;
+ 	u32 mld_ps_errors;
+ 	int mld_ps_errno;
++	u32 mld_gen;
++	struct zx279133_mld_retire mld_last;
+ 	u32 mld5_policy;
+ 	u8 mld5_bssid[ETH_ALEN];
+ 	bool gro_disabled;
+@@ -173,6 +182,8 @@
+ 				   struct net_device *ndev);
+ void zx279133_wifi_hw_reprogram_locked(struct zx279133_eth *eth);
+ void zx279133_mld5_drain_complete(struct zx279133_eth *eth);
++void zx279133_woe_mld_retired(u8 band, u8 vport,
++			      const struct zx279133_mld_retire *last);
+ int zx279133_wifi_peer_port(struct zx279133_eth *eth, const u8 *mac,
+ 			    u16 *port);
+ int zx279133_wifi_dev_vport(const struct zx279133_eth *eth,
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -1471,7 +1471,8 @@
+ }
+ 
+ static void zx279133_mld5_retire(struct zx279133_eth *eth,
+-				struct zx279133_wifi_sta_entry *sta);
++				struct zx279133_wifi_sta_entry *sta,
++				const char *stage, int error);
+ 
+ static bool zx279133_mld5_retire_parent(struct zx279133_eth *eth, u8 parent,
+ 					 int bss_idx, const u8 *bssid)
+@@ -1495,7 +1496,7 @@
+ 			if (!ether_addr_equal(output->mld5_bssid, bssid))
+ 				continue;
+ 		}
+-		zx279133_mld5_retire(eth, sta);
++		zx279133_mld5_retire(eth, sta, "unlink", -ECANCELED);
+ 		changed = true;
+ 	}
+ 	return changed;
+@@ -1885,7 +1886,7 @@
+ 				    (!sta->mld5 || sta->mld5_parent != target_vport)))
+ 					continue;
+ 				if (sta->mld5)
+-					zx279133_mld5_retire(eth, sta);
++					zx279133_mld5_retire(eth, sta, "policy", -ESTALE);
+ 				else if (flag_bit == ZX279133_WIFI_VPORT_F_MC2UC)
+ 					sta->dirty = true;
+ 				else
+@@ -1997,10 +1998,25 @@
+ 
+ /* Shared by AP link removal and the normal STA retirement path. */
+ static void zx279133_mld5_retire(struct zx279133_eth *eth,
+-				struct zx279133_wifi_sta_entry *sta)
++				struct zx279133_wifi_sta_entry *sta,
++				const char *stage, int error)
+ {
+ 	unsigned int b;
+ 
++	/* Under wifi_sta_lock, only the first withdrawal owns the cause.
++	 * A later delete or failed erase must not replace it.
++	 */
++	if (sta->valid && sta->mld5 && sta->vport >= ZX279133_WIFI_VPORT_BASE &&
++	    sta->vport <= ZX279133_WIFI_DYN_VPORT_MAX) {
++		struct zx279133_wifi_slot *child =
++			&eth->wifi_slots[sta->vport - ZX279133_WIFI_VPORT_BASE];
++
++		if (child->mld5_wcid == sta->wcid && child->mld5_parent == sta->mld5_parent)
++			child->mld_last = (struct zx279133_mld_retire) {
++				.stage = stage, .error = error,
++				.gen = child->mld_gen, .wcid = sta->wcid,
++			};
++	}
+ 	sta->valid = false;
+ 	sta->dirty = true;
+ 	sta->sync_retries = 0;
+@@ -2258,12 +2274,27 @@
+ 	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+ 	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
+ 		struct zx279133_wifi_slot *s = &eth->wifi_slots[i];
++		struct zx279133_mld_retire last;
++		u8 band;
+ 
+ 		if (!s->mld5_draining || s->used)
+ 			continue;
++		/* Ordinary STA deletion/roaming bypasses the error paths. */
++		if (s->mld_last.gen != s->mld_gen)
++			s->mld_last = (struct zx279133_mld_retire) {
++				.stage = "withdraw", .error = -ECANCELED,
++				.gen = s->mld_gen, .wcid = s->mld5_wcid,
++			};
++		/* Hand off an immutable retirement, not the reusable slot. */
++		last = s->mld_last;
++		band = s->band_idx;
+ 		s->mld5_parent = 0;
+ 		s->mld5_draining = false;
+ 		s->mld5_pinned = false;
++		/* wifi_reg_lock still excludes reallocation. */
++		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++		zx279133_woe_mld_retired(band, ZX279133_WIFI_VPORT_BASE + i, &last);
++		spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+ 	}
+ 	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 	mutex_unlock(&zx279133_wifi_reg_lock);
+@@ -2467,6 +2498,10 @@
+ 	if (!direct)
+ 		goto release;
+ 
++	/* Zero is reserved for unbound radio state. */
++	child->mld_gen++;
++	if (!child->mld_gen)
++		child->mld_gen++;
+ 	child->mld_ps_active = false;
+ 	child->mld_ps_errno = 0;
+ 	child->mld5_reserved = true;
+@@ -2529,8 +2564,52 @@
+ 	       child->bss_idx == sta->bss_idx;
+ }
+ 
+-int zte_wifi_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep)
++/* A fast programming failure may finish before the radio publishes its
++ * binding. Snapshot the generation and drain state together to close that
++ * race. A recycled WCID or output is never evidence of a successful drain.
++ */
++int zte_wifi_mld_generation(u16 wcid, u8 vport, const u8 *mac, u32 *gen)
+ {
++	const struct zx279133_wifi_sta_entry *sta;
++	const struct zx279133_wifi_slot *child;
++	struct zx279133_eth *eth;
++	unsigned long flags;
++	int ret = -ENODEV;
++
++	if (!gen)
++		return -EINVAL;
++	*gen = 0;
++	if (!mac || !is_valid_ether_addr(mac) || wcid >= ZX279133_WIFI_MAX_WCIDS ||
++	    vport < ZX279133_WIFI_VPORT_BASE || vport > ZX279133_WIFI_DYN_VPORT_MAX)
++		return -EINVAL;
++
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	if (!eth || eth->is_zx279132 ||
++	    READ_ONCE(eth->woe_ops) != &zx279133_mtk_woe_ops)
++		goto out;
++	child = &eth->wifi_slots[vport - ZX279133_WIFI_VPORT_BASE];
++	sta = &eth->wifi_stas[wcid];
++	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++	ret = -ESTALE;
++	if (child->mld5_reserved && child->mld5_wcid == wcid &&
++	    sta->wcid == wcid && sta->vport == vport && ether_addr_equal(sta->mac, mac)) {
++		*gen = child->mld_gen;
++		if (child->mld5_parent)
++			ret = sta->valid && sta->mld5 && !child->mld5_draining ?
++				0 : -EINPROGRESS;
++		else if (child->mld_last.gen == *gen)
++			ret = child->mld_last.error;
++	}
++	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++out:
++	rcu_read_unlock();
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zte_wifi_mld_generation);
++
++static int zx279133_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep, u32 gen)
++{
+ 	struct zx279133_wifi_slot *child, *parent;
+ 	struct zx279133_wifi_sta_entry *sta;
+ 	struct zx279133_eth *eth;
+@@ -2560,7 +2639,8 @@
+ 
+ 	ret = -ESTALE;
+ 	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+-	if (!zx279133_mld_ps_owned(eth, child, wcid, vport, mac))
++	if ((gen && child->mld_gen != gen) ||
++	    !zx279133_mld_ps_owned(eth, child, wcid, vport, mac))
+ 		goto release;
+ 	parent = &eth->wifi_slots[sta->mld5_parent - ZX279133_WIFI_VPORT_BASE];
+ 	if (!parent->mld5_pinned || parent->vport != sta->mld5_parent ||
+@@ -2596,10 +2676,15 @@
+ 		ret = -ESTALE;
+ 		goto release;
+ 	}
+-	if (!ret && (!zx279133_mld5_policy_ready(eth, parent) ||
+-		     !READ_ONCE(eth->wifi_woe_hw_active) ||
+-		     !READ_ONCE(eth->wifi_woe_ppu_armed)))
++	if (ret) {
++		zx279133_mld5_retire(eth, sta, "ps", ret);
++	} else if (!zx279133_mld5_policy_ready(eth, parent) ||
++		   !READ_ONCE(eth->wifi_woe_hw_active) ||
++		   !READ_ONCE(eth->wifi_woe_ppu_armed)) {
++		/* Preserve the PS API result, but never retry a stale policy. */
++		zx279133_mld5_retire(eth, sta, "policy", -ESTALE);
+ 		ret = -EAGAIN;
++	}
+ 	child->mld_ps_errno = ret;
+ 	if (ret) {
+ 		/* The row could have changed even on a timed-out write. Do
+@@ -2607,7 +2692,6 @@
+ 		 */
+ 		child->mld_ps_errors++;
+ 		WRITE_ONCE(child->hw_programmed, false);
+-		zx279133_mld5_retire(eth, sta);
+ 		retire = true;
+ 	} else {
+ 		/* An -EAGAIN must not change what a future reset replays. */
+@@ -2627,6 +2711,19 @@
+ out:
+ 	mutex_unlock(&zx279133_wifi_retire_lock);
+ 	return ret;
++}
++
++int zte_wifi_mld_ps_set_gen(u16 wcid, u8 vport, const u8 *mac, bool asleep, u32 gen)
++{
++	if (!gen)
++		return -ESTALE;
++	return zx279133_mld_ps_set(wcid, vport, mac, asleep, gen);
++}
++EXPORT_SYMBOL_GPL(zte_wifi_mld_ps_set_gen);
++
++int zte_wifi_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep)
++{
++	return zx279133_mld_ps_set(wcid, vport, mac, asleep, 0);
+ }
+ EXPORT_SYMBOL_GPL(zte_wifi_mld_ps_set);
+ 
+@@ -2807,6 +2904,7 @@
+ 	for (unsigned int pass = 0; pass < 2U; pass++) {
+ 		for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++) {
+ 			struct zx279133_wifi_sta_entry snap;
++			const char *stage;
+ 			u8 tid_baid[8] = {};
+ 			bool tid_ba_valid[8] = {};
+ 			unsigned long flags;
+@@ -2932,9 +3030,10 @@
+ 			    snap.sta_slot >= ZX279133_WIFI_MAX_STA_SLOTS)
+ 				continue;
+ 
+-			if (snap.mld5 && zx279133_mld5_program(eth, &snap)) {
++			ret = snap.mld5 ? zx279133_mld5_program(eth, &snap) : 0;
++			if (ret) {
+ 				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+-				zx279133_mld5_retire(eth, &eth->wifi_stas[i]);
++				zx279133_mld5_retire(eth, &eth->wifi_stas[i], "program", ret);
+ 				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 				retry = true;
+ 				continue;
+@@ -2952,7 +3051,7 @@
+ 			if (ret) {
+ 				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+ 				if (snap.mld5)
+-					zx279133_mld5_retire(eth, &eth->wifi_stas[i]);
++					zx279133_mld5_retire(eth, &eth->wifi_stas[i], "zcam_alloc", ret);
+ 				retry |= zx279133_wifi_sta_retry(&eth->wifi_stas[i]);
+ 				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 				continue;
+@@ -2963,6 +3062,7 @@
+ 			 * Reuse existing BAIDs and TCF QID on refresh.
+ 			 */
+ 			ret = zx279133_tcf_admit_locked(eth, &snap);
++			stage = ret ? "tcf" : "tid";
+ 			for (t = 0; t < 8U && !ret; t++)
+ 				ret = zx279133_np_wltbl_tid_write_locked(
+ 					eth, snap.sta_slot * 8U + t,
+@@ -2978,7 +3078,8 @@
+ 					  !zx279133_mld5_policy_ready(eth,
+ 						&eth->wifi_slots[snap.mld5_parent -
+ 							ZX279133_WIFI_VPORT_BASE])))
+-				zx279133_mld5_retire(eth, &eth->wifi_stas[i]);
++				zx279133_mld5_retire(eth, &eth->wifi_stas[i],
++						      ret ? stage : "policy", ret ?: -ESTALE);
+ 			if (ret || !eth->wifi_stas[i].valid ||
+ 			    eth->wifi_stas[i].dirty) {
+ 				eth->wifi_stas[i].hw_programmed = false;
+@@ -3013,7 +3114,7 @@
+ 				eth->wifi_stas[i].zaddr = za;
+ 				eth->wifi_stas[i].zcam_valid = true;
+ 				if (snap.mld5)
+-					zx279133_mld5_retire(eth, &eth->wifi_stas[i]);
++					zx279133_mld5_retire(eth, &eth->wifi_stas[i], "zcam_write", ret);
+ 				retry |= zx279133_wifi_sta_retry(&eth->wifi_stas[i]);
+ 				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 				continue;
+@@ -3523,7 +3624,7 @@
+ 			/* Do not bind two identities to a TID block. The caller
+ 			 * gets a soft admission failure, not the previous lease.
+ 			 */
+-			zx279133_mld5_retire(eth, sta);
++			zx279133_mld5_retire(eth, sta, "owner", -ESTALE);
+ 			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 			mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
+ 			rcu_read_unlock();
+@@ -4208,14 +4309,22 @@
+ 		const struct zx279133_wifi_slot *sl = &eth->wifi_slots[i];
+ 
+ 		if (sl->mld5_reserved) {
+-			seq_printf(s, "mld_output=%u parent=%u programmed=%u draining=%u punt_tx=%lld dropped=%lld ps=%d ps_changes=%u ps_errors=%u ps_errno=%d\n",
++			struct zx279133_mld_retire last;
++			unsigned long flags;
++
++			spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++			last = sl->mld_last;
++			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++			seq_printf(s, "mld_output=%u parent=%u programmed=%u draining=%u punt_tx=%lld dropped=%lld ps=%d ps_changes=%u ps_errors=%u ps_errno=%d "
++				   "gen=%u retire_stage=%s retire_errno=%d retire_wcid=%u retire_gen=%u\n",
+ 				   ZX279133_WIFI_VPORT_BASE + i, sl->mld5_parent,
+ 				   READ_ONCE(sl->hw_programmed), sl->mld5_draining,
+ 				   atomic64_read(&sl->dn_xmit_packets),
+ 				   atomic64_read(&sl->dn_drop_packets),
+ 				   sl->hw_programmed ? (int)sl->mld_ps_active : -1,
+ 				   sl->mld_ps_changes, sl->mld_ps_errors,
+-				   sl->mld_ps_errno);
++				   sl->mld_ps_errno, sl->mld_gen, last.stage ?: "none",
++				   last.error, last.wcid, last.gen);
+ 			continue;
+ 		}
+ 		if (!sl->used || sl->is_usb)
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -1594,6 +1594,29 @@
+ }
+ EXPORT_SYMBOL_GPL(zte_woe_unregister_wifi_ops);
+ 
++/* Protect both the singleton lifetime and the callback/priv pair. The
++ * unregister path clears both pointers under the same port lock.
++ */
++void zx279133_woe_mld_retired(u8 band, u8 vport,
++			      const struct zx279133_mld_retire *last)
++{
++	struct zte_woe_dev *w;
++	struct zte_woe_port_ctx *p;
++	unsigned long flags;
++
++	mutex_lock(&g_zte_woe_singleton_lock);
++	w = READ_ONCE(g_zte_woe);
++	if (zte_woe_port_valid(w, band)) {
++		p = &w->ports[band];
++		spin_lock_irqsave(&p->tx_lock, flags);
++		if (p->wifi_ops && p->wifi_ops->mld_retired)
++			p->wifi_ops->mld_retired(p->wifi_priv, last->wcid, vport,
++						 last->gen, last->error);
++		spin_unlock_irqrestore(&p->tx_lock, flags);
++	}
++	mutex_unlock(&g_zte_woe_singleton_lock);
++}
++
+ /*
+  * Advance TXD_RING_RD and TX_DMAD_RING_RD up to MT7916 WFDMA hw_didx,
+  * tracking CPU-TXD vs WOE-TXD completions accurately.

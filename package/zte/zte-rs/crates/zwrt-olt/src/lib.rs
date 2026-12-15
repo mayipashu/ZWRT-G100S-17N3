@@ -371,6 +371,9 @@ fn run_one_shot_laser_off(
             "未检测到可验证的下联光口关光硬件通道（缺少 fttr_ctrl 与 /dev/peripheral）"
                 .to_string()
         });
+    } else if linux_bus.fttr_status_path().is_none() {
+        // A successful write alone cannot establish that permission was revoked.
+        hard_err.get_or_insert_with(|| "缺少内核 fttr_status，无法确认下行激光已关闭".to_string());
     }
 
     if let Some(err) = hard_err {

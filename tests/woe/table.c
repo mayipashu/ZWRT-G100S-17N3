@@ -40,7 +40,13 @@ struct zx279133_eth {
     struct zte_nppt *flow_offload;
     struct zx279133_wifi_sta_entry wifi_stas[ZX279133_WIFI_MAX_WCIDS];
     struct zx279133_wifi_ba_entry wifi_bas[ZTE_WOE_REORDER_MAX_BAIDS];
-    struct {bool mc2uc;} wifi_slots[32];
+    struct zx279133_wifi_slot {
+        bool mc2uc;
+        u8 mld5_parent;
+        u16 mld5_wcid;
+        u32 mld_gen;
+        struct zx279133_mld_retire mld_last;
+    } wifi_slots[32];
 };
 static struct zx279133_eth state;
 static struct zte_nppt np;
@@ -168,9 +174,29 @@ int main(void)
     assert(s->dirty && s->sync_retries==3 && !zx279133_wifi_sta_ready(s));
     assert(!premature && !owner);
 
-    init(); s->mld5=true; s->mld5_parent=16; s->vport=17; state.wifi_bas[5].vport=17; fail_bss=true; sync_sta();
-    assert(!attempts && !visible && !s->valid && s->dirty);
-    sync_sta(); assert(restores==1 && returned==1 && !s->mld5);
+    /* Preserve the initiating programming failure through a second withdrawal
+     * and a full delete pass. An invalidated policy is not a retryable error. */
+    const char *stages[]={"program","zcam_alloc","tid","zcam_write","policy","tcf"};
+    for (int i=0;i<6;i++) {
+        init(); s->mld5=true; s->mld5_parent=16; s->vport=17; state.wifi_bas[5].vport=17;
+        struct zx279133_wifi_slot *child=&state.wifi_slots[1];
+        child->mld5_parent=16; child->mld5_wcid=1; child->mld_gen=9;
+        fail_bss=i==0; fail_alloc=i==1; failed_tid=i==2?3:-1; fail_lookup=i==3;
+        state.wifi_woe_hw_active=i!=4;
+        if (i==5) {
+            state.tcf.enabled=true;
+            memset(state.tcf.busy,1,sizeof(state.tcf.busy));
+        }
+        sync_sta();
+        assert(!s->valid && s->dirty && attempts==(i==3) && visible==(i==3));
+        assert(!strcmp(child->mld_last.stage,stages[i]));
+        assert(child->mld_last.error==(i==4?-ESTALE:i==5?-ENOSPC:-1));
+        assert(child->mld_last.wcid==1 && child->mld_last.gen==9);
+        zx279133_mld5_retire(&state,s,"unlink",-ECANCELED);
+        failed_tid=-1; sync_sta();
+        assert(restores==1 && returned==1 && !s->mld5 && !visible && !reserved);
+        assert(!strcmp(child->mld_last.stage,stages[i]));
+    }
 
     init(); s->mld5=true; s->mld5_parent=16; s->vport=17; state.wifi_bas[5].vport=17; withdraw_at_lookup=true; sync_sta();
     assert(attempts==1 && !visible && !reserved && !s->valid);

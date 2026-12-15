@@ -455,6 +455,7 @@ def check_ui_helpers(listing, read):
             struct.unpack_from("<H", core_bin, 18)[0] == 183,
             "Invalid aarch64 ELF64 zte-core binary")
     require(b"ld-musl-aarch64.so.1" in core_bin, "zte-core must be dynamically linked against musl")
+    require(b"migrate-lowlat.undo" in core_bin, "Missing transactional migrate-lowlat in zte-core")
     for marker in (b"ZTE_RS_ENGINE", b"alarm_loss", b"--if-active",
                    b"/var/run/sqm-npu-time-synced", b"oam_churning_cnt", b"cpupin",
                    b"zte-wifi7-v2", b"original_aps_ready", b"offload_summary", b"zcam_used", b"zte-home-stats.json"):
@@ -466,8 +467,11 @@ def check_ui_helpers(listing, read):
                 b"zte_mld5_all=1", b"zte_mld5_mlo=1", b"zte_mld2=1", b"zte_mru=1"]
     require(read("etc/modules.d/mt7996e").split() == expected,
             "Missing WOE module parameter or unexpected options")
-    require(b"factory_eht160" in read("etc/uci-defaults/96-g100s-wifi-mesh"),
+    mesh = read("etc/uci-defaults/96-g100s-wifi-mesh")
+    require(b"factory_eht160" in mesh,
             "Missing initial 5 GHz channel width guard")
+    require(b"zte-wifi7 migrate-lowlat" in mesh and b"json_get_type kind ok" in mesh,
+            "Missing managed MLO migration result check")
     require(b"network.zx201_conduit" in read("etc/uci-defaults/97-g100-zx201-conduit"),
             "Missing LAN1 transport migration")
     for path, markers in (("usr/sbin/wpad", (b"mld_link_id", b"mld_sta")),
@@ -680,9 +684,13 @@ def sysupgrade(path, board):
     return version["revision"], read(KEY), read, parts["kernel_digest"]
 
 
+# The NPU and mt7996e must agree on the generation-fenced PS interface.
+MLD_LEASE_SYMBOLS = (b"zte_wifi_mld_generation", b"zte_wifi_mld_ps_set_gen")
+
+
 def check_npu(module):
     for export in (b"zte_wifi_mld5_add", b"zte_wifi_mld5_remove", b"zte_nppt_wifi_peer_port",
-                   b"zte_wifi_mld_add", b"zte_wifi_mld_ps_set"):
+                   b"zte_wifi_mld_add", b"zte_wifi_mld_ps_set", *MLD_LEASE_SYMBOLS):
         require(export + b"\0" in module, f"Missing NPU export: {export!r}")
     for param in (b"woe_txd_len", b"woe_desc_mode", b"woe_ring_regs"):
         require(b"parmtype=" + param + b":" not in module, f"Debug npu.ko: {param.decode()}")
@@ -788,7 +796,8 @@ def check_board(directory, board, public=None, expected_build=None, signed=False
                            b"mld5_ptk_ready=%u woe_vport=%u", b"zte_mld5_mlo:",
                            b"zte_mld5_direct:", b"zte_mld5_all:", b"zte_mld2:",
                            b"ps_sync_sleep=%u ps_sync_wake=%u ps_active=%u",
-                           b"ps_gate: rx=", b"ps_drain: capped=", b"ps_timing: queue_max_us=", b"zte_wifi_mld_ps_set\0",
+                           b"ps_gate: rx=", b"ps_drain: capped=", b"ps_timing: queue_max_us=",
+                           b"wake_suppressed=%u", *(symbol + b"\0" for symbol in MLD_LEASE_SYMBOLS),
                            b"ieee80211_sta_ps_aql_limit\0", b"ieee80211_sta_ps_backlog\0",
                            b"zte_wifi_mld_add\0",
                            b"WOE disabled after reset, using native TX",
@@ -799,6 +808,7 @@ def check_board(directory, board, public=None, expected_build=None, signed=False
     require(npu == module_data(module, files[module]), "Transit NPU mismatch")
     check_npu(npu)
     require(b"ps_changes=" in npu, "No per-port WOE sleep gate counters")
+    require(b"retire_stage=" in npu, "No MLD output retirement diagnostics")
     for file, name in (("mac80211", "mac80211"), ("mt76-core", "mt76")):
         paths = {row.lstrip("/") for row in read(f"lib/apk/packages/kmod-{file}.list").decode().splitlines()}
         path = module_path(paths, release, name)

@@ -183,9 +183,13 @@ class ReleaseTests(unittest.TestCase):
         required = b"".join(
             s + b"\0"
             for s in (b"zte_wifi_mld5_add", b"zte_wifi_mld5_remove",
-                      b"zte_nppt_wifi_peer_port", b"zte_wifi_mld_add", b"zte_wifi_mld_ps_set")
+                      b"zte_nppt_wifi_peer_port", b"zte_wifi_mld_add", b"zte_wifi_mld_ps_set",
+                      b"zte_wifi_mld_generation", b"zte_wifi_mld_ps_set_gen")
         )
         VERIFY["check_npu"](required + b"parmtype=woe_tx_desc_mode:int\0")
+        for symbol in (b"zte_wifi_mld_generation", b"zte_wifi_mld_ps_set_gen"):
+            with self.subTest(missing=symbol), self.assertRaises(ValueError):
+                VERIFY["check_npu"](required.replace(symbol + b"\0", b""))
         for name in (b"woe_txd_len", b"woe_desc_mode", b"woe_ring_regs"):
             with self.assertRaises(ValueError):
                 VERIFY["check_npu"](required + b"parmtype=" + name + b":uint\0")
@@ -206,7 +210,7 @@ class ReleaseTests(unittest.TestCase):
         files[VERIFY["CORE"]] = (
             elf_hdr + b"ld-musl-aarch64.so.1 ZTE_RS_ENGINE alarm_loss --if-active "
             b"/var/run/sqm-npu-time-synced oam_churning_cnt cpupin "
-            b"zte-wifi7-v2 original_aps_ready offload_summary zcam_used zte-home-stats.json"
+            b"zte-wifi7-v2 original_aps_ready offload_summary zcam_used zte-home-stats.json migrate-lowlat.undo"
         )
         files[VERIFY["TTYD_BIN"]] = elf_hdr + b"ld-musl-aarch64.so.1 libwebsockets.so.19"
         files["etc/init.d/ttyd"] += (
@@ -250,7 +254,8 @@ class ReleaseTests(unittest.TestCase):
         files["usr/share/luci/menu.d/luci-app-zte-home.json"] = b'{"admin/zwrt-home":{"action":{"type":"view","path":"zte-home/index"}}}\n'
         files["www/luci-static/resources/view/network/zte-sqm.js"] = b"range(1,500) range(1,1000)"
         files["etc/modules.d/mt7996e"] = b"mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1 zte_mru=1\n"
-        files["etc/uci-defaults/96-g100s-wifi-mesh"] = b"factory_eht160"
+        mesh = "etc/uci-defaults/96-g100s-wifi-mesh"
+        files[mesh] = b"factory_eht160 zte-wifi7 migrate-lowlat json_get_type kind ok"
         files["etc/uci-defaults/97-g100-zx201-conduit"] = b"network.zx201_conduit"
         files["usr/sbin/wpad"] = b"mld_link_id mld_sta"
         files["sbin/usteerd"] = b"mld_band_steering link_usable"
@@ -269,6 +274,10 @@ class ReleaseTests(unittest.TestCase):
         files["usr/share/sqm-npu/oaf.db"] = b"ZOAF" + b"\x00" * 8192
         check = VERIFY["check_ui_helpers"]
         check(listing, files.__getitem__)
+        for name, marker in ((VERIFY["CORE"], b"migrate-lowlat.undo"), (mesh, b"json_get_type kind ok")):
+            stale = {**files, name: files[name].replace(marker, b"")}
+            with self.subTest(stale=name), self.assertRaisesRegex(ValueError, "migrat"):
+                check(listing, stale.__getitem__)
         for bad in ("usr/share/quickstart/cards.d/zte-apps.json", "etc/modules.d/40-ksmbd",
                     "usr/lib/lua/luci/controller/zte_apps_card.lua",
                     "www/luci-static/argon/css/cascade.css",

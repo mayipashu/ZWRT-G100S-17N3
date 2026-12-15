@@ -288,7 +288,7 @@ int main(void)
     assert(zte_wifi_mld_ps_set(1,17,first,false)==-EAGAIN);
     assert(sta->mld_ps && out->mld_ps_active && !sta->dirty);
     eth->wifi_woe_hw_active=true;
-    zx279133_mld5_retire(eth,sta);
+    zx279133_mld5_retire(eth,sta,"unlink",-ECANCELED);
     mutex_lock(&eth->datapath_lock);
     assert(!zx279133_mld5_program(eth,sta) && out->mld5_draining);
     mutex_unlock(&eth->datapath_lock);
@@ -307,6 +307,37 @@ int main(void)
     rx(17,first,false);
     rx(17,replacement,true);
 
+    /* Same tuple, fresh lease: neither a stale nor a zero generation can
+     * touch MMIO. An early programming failure remains visible after drain. */
+    init();publish(1);publish(2);
+    u32 gen, seen;
+    assert(!zte_wifi_mld_generation(1,17,first,&gen) && gen);
+    assert(zte_wifi_mld_generation(1,17,second,&seen)==-ESTALE && !seen);
+    fail_read=reads+1;
+    int callbacks=retired;
+    assert(zte_wifi_mld_ps_set_gen(1,17,first,true,gen)==-ETIMEDOUT);
+    assert(zte_wifi_mld_generation(1,17,first,&seen)==-EINPROGRESS && seen==gen);
+    assert(!strcmp(out->mld_last.stage,"ps") && out->mld_last.error==-ETIMEDOUT);
+    mutex_lock(&eth->datapath_lock);
+    assert(!zx279133_mld5_program(eth,sta) && out->mld5_draining);
+    mutex_unlock(&eth->datapath_lock);
+    eth->wifi_sta_slot_used[0]&=~(1UL<<sta->sta_slot);
+    sta->sta_slot=ZX279133_WIFI_MAX_STA_SLOTS;
+    sta->dirty=sta->mld5=sta->zcam_valid=sta->hw_programmed=false;
+    assert(zte_wifi_mld_generation(1,17,first,&seen)==-EINPROGRESS && seen==gen);
+    assert(retired==callbacks);
+    zx279133_mld5_drain_complete(eth);
+    assert(retired==callbacks+1);
+    assert(zte_wifi_mld_generation(1,17,first,&seen)==-ETIMEDOUT && seen==gen);
+    assert(zte_wifi_mld_add(&ap,primary,4,1,first,true,1)==17);
+    assert(!zte_wifi_mld_generation(1,17,first,&seen) && seen && seen!=gen);
+    assert(out->mld_last.gen==gen && !strcmp(out->mld_last.stage,"ps"));
+    publish(1);enter_sleep();before=writes;
+    assert(zte_wifi_mld_ps_set_gen(1,17,first,false,gen)==-ESTALE);
+    assert(zte_wifi_mld_ps_set_gen(1,17,first,false,0)==-ESTALE);
+    assert(writes==before && out->mld_ps_active);
+    assert(!zte_wifi_mld_ps_set_gen(1,17,first,false,seen) && !out->mld_ps_active);
+
     /* Pre-read and post-read failures isolate only this reservation. */
     for (unsigned int err=1;err<=7;err++) {
         init();publish(1);publish(2);
@@ -318,6 +349,8 @@ int main(void)
         int expected=err==7?-EAGAIN:err==6?-EIO:-ETIMEDOUT;
         assert(zte_wifi_mld_ps_set(1,17,first,true)==expected);
         assert(out->mld_ps_errors==1 && out->mld_ps_errno==expected);
+        assert(!strcmp(out->mld_last.stage,err==7?"policy":"ps"));
+        assert(out->mld_last.error==(err==7?-ESTALE:expected));
         assert(!sta->valid && sta->dirty && !out->hw_programmed && pending_work);
         assert(out->mld5_pinned && sta->zcam_valid && !out->mld5_draining);
         assert(eth->wifi_stas[2].valid && !eth->wifi_stas[2].dirty);
@@ -357,7 +390,8 @@ def make_src(work):
     tables = '\n'.join(line for line in tables.splitlines()
                        if not line.startswith(('#define ZX279133_WIFI_VPORT_', '#define ZX279133_WIFI_DYN_')))
     parts = [PREFIX, body(hdr, 'struct zx279133_wifi_sta_entry {', '};'),
-             body(hdr, 'struct zx279133_wifi_ba_entry {', '};'), stub, FIXTURE,
+             body(hdr, 'struct zx279133_wifi_ba_entry {', '};'),
+             body(hdr, 'struct zx279133_mld_retire {', '};'), stub, FIXTURE,
              tables, body(woe, 'bool zte_woe_any_enabled('),
              body(wifi, 'static inline u32\nzx279133_wifi_slot_policy_flags('),
              body(wifi, 'static bool zx279133_wifi_sta_ready('),
@@ -369,6 +403,9 @@ def make_src(work):
              body(wifi, 'static int zx279133_mld5_program('),
              body(wifi, 'void zx279133_mld5_drain_complete('),
              body(wifi, 'static bool zx279133_mld_ps_owned('),
+             body(wifi, 'int zte_wifi_mld_generation('),
+             body(wifi, 'static int zx279133_mld_ps_set('),
+             body(wifi, 'int zte_wifi_mld_ps_set_gen('),
              body(wifi, 'int zte_wifi_mld_ps_set('),
              body(wifi, 'int zx279133_wifi_peer_port('),
              body(wifi, 'static struct net_device *\nzx279133_mtk_woe_vport_ndev_rcu('),

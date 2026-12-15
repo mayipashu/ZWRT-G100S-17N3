@@ -308,6 +308,11 @@ pub trait Zx279201Bus: Send + Sync {
     /// Returns whether the dual-register laser safety interlock currently permits optical emission.
     fn is_laser_allowed(&self) -> bool;
 
+    /// Passive diagnostics have no safety guard, but can still read the kernel interlock.
+    fn fttr_status_path(&self) -> Option<&Path> {
+        None
+    }
+
     /// Synchronizes the software laser-allowed mirror after verified sysfs readback or safe shutdown.
     fn set_laser_allowed_state(&self, _allowed: bool) {}
 
@@ -655,14 +660,34 @@ pub struct FttrSysfsStatus {
 }
 
 impl FttrSysfsStatus {
-    /// Fail-closed check: returns `true` ONLY when kernel `fttr_status` explicitly and
-    /// unambiguously confirms ALL required readiness/interlock flags:
-    /// `ready=1`, `pon_abs=0`, `bob_reset_n=1`, `tx_disable=0`, `fttr_ctrl_en=1`,
-    /// `pon_configured=1`, `compat_active=1`, and `laser_allowed=1`.
-    /// Any missing (`None`) or unexpected value fails closed (`false`).
+    /// Without independent I2C evidence an asserted SFP absence pin is a hard veto.
     pub fn confirms_laser_allowed(&self) -> bool {
+        self.confirms_laser_allowed_for(None)
+    }
+
+    fn module_present(&self, bob: Option<&crate::ux3326::Ux3326Transceiver>) -> bool {
+        match self.pon_abs {
+            Some(false) => true,
+            // Only full UX3326S programming verifies the I2C chip ID and all seven
+            // calibration regions. A passive probe can set init_verified alone.
+            Some(true) => bob.is_some_and(|x| {
+                x.pages_verified() == 7
+                    && x.is_init_verified()
+                    && x.is_calibrated()
+                    && x.is_hw_ready()
+                    && x.is_gpio6_released()
+                    && !x.has_brownout_alarm()
+            }),
+            None => false,
+        }
+    }
+
+    pub(crate) fn confirms_laser_allowed_for(
+        &self,
+        bob: Option<&crate::ux3326::Ux3326Transceiver>,
+    ) -> bool {
         self.ready == Some(true)
-            && self.pon_abs == Some(false)
+            && self.module_present(bob)
             && self.bob_reset_n == Some(true)
             && self.tx_disable == Some(false)
             && self.fttr_ctrl_en == Some(true)
@@ -800,6 +825,10 @@ impl LinuxSpiBus {
 }
 
 impl Zx279201Bus for LinuxSpiBus {
+    fn fttr_status_path(&self) -> Option<&Path> {
+        self.fttr_status_path.as_deref()
+    }
+
     fn read32(&self, spi_word_addr: u32) -> Result<u32> {
         let _guard = self
             .io_lock
@@ -2997,11 +3026,13 @@ impl LaserSafetyGuard {
                 )
             })?;
 
-            if !matches!(read_fttr_sysfs_status(status_path), Ok(st) if st.bob_reset_n == Some(true)) {
+            if !matches!(read_fttr_sysfs_status(status_path),
+                Ok(st) if st.bob_reset_n == Some(true) && st.module_present(Some(xcvr)))
+            {
                 xcvr.invalidate_calibration();
                 let _ = self.assert_laser_off();
                 return Err(OltError::SafetyInterlock(
-                    "内核未确认光模块已解除复位，拒绝开光".to_string(),
+                    "未确认光模块在位并解除复位，拒绝开光".to_string(),
                 ));
             }
 
@@ -3016,7 +3047,7 @@ impl LaserSafetyGuard {
                     "回读内核 fttr_status 失败，已强制关光拒绝谎报开光: {e}"
                 ))
             })?;
-            if !st.confirms_laser_allowed() {
+            if !st.confirms_laser_allowed_for(Some(xcvr)) {
                 let _ = self.assert_laser_off();
                 return Err(OltError::SafetyInterlock(format!(
                     "内核 fttr_status 完整回读未确认允许开光 (ready={:?}, pon_abs={:?}, bob_reset_n={:?}, tx_disable={:?}, fttr_ctrl_en={:?}, pon_configured={:?}, compat_active={:?}, laser_allowed={:?})，已强制关光",
@@ -3059,7 +3090,7 @@ impl LaserSafetyGuard {
                 let _ = self.assert_laser_off();
                 OltError::SafetyInterlock(format!("回读 fttr_status 失败，已保持关光: {e}"))
             })?;
-            if !st.confirms_laser_allowed() {
+            if !st.confirms_laser_allowed_for(Some(xcvr)) {
                 let _ = self.assert_laser_off();
                 return Err(OltError::SafetyInterlock(
                     "fttr_status 回读未确认 laser_allowed=1，已保持关光状态".to_string(),
@@ -3538,6 +3569,9 @@ mod tests {
         assert!(ok_st.confirms_laser_allowed());
         assert!(!ok_st.confirms_laser_off());
 
+        let bob = full.replace("pon_abs=0", "pon_abs=1");
+        assert!(!parse_fttr_sysfs_status(&bob).confirms_laser_allowed());
+
         // Dropping ANY single required field must fail closed (never treat missing tx_disable as off).
         for drop_tok in [
             "ready=1",
@@ -3559,7 +3593,7 @@ mod tests {
         // Invalid/ambiguous or unsafe values must also fail closed.
         for bad in [
             "ready=0 pon_abs=0 bob_reset_n=1 tx_disable=0 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1",
-            "ready=1 pon_abs=1 bob_reset_n=1 tx_disable=0 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1",
+            "ready=1 pon_abs=maybe bob_reset_n=1 tx_disable=0 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1",
             "ready=1 pon_abs=0 bob_reset_n=0 tx_disable=0 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1",
             "ready=1 pon_abs=0 bob_reset_n=1 tx_disable=1 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1",
             "ready=1 pon_abs=0 bob_reset_n=1 tx_disable=maybe fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1",
@@ -3573,6 +3607,46 @@ mod tests {
                 "invalid status must fail closed: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn pon_abs_requires_identified_and_calibrated_bob() {
+        let bus = Arc::new(InMemoryBus::new_zx279201());
+        let i2c = Arc::new(MockUx3326I2c::with_gpio6_bus(bus.clone()));
+        let mut xcvr = crate::ux3326::Ux3326Transceiver::new(
+            i2c.clone(),
+            Some(crate::integration_tests::make_v2_cal()),
+        )
+        .with_sleep_enabled(false);
+        let st = parse_fttr_sysfs_status(
+            "ready=1 pon_abs=1 bob_reset_n=1 tx_disable=0 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1",
+        );
+        assert!(!st.confirms_laser_allowed());
+        assert!(!st.confirms_laser_allowed_for(Some(&xcvr)));
+        i2c.seed_chip_id(*b"NOT-BOB");
+        assert!(xcvr.initialize(bus.as_ref(), false).is_err());
+        assert!(!st.confirms_laser_allowed_for(Some(&xcvr)));
+
+        // A lookalike can echo the lower-page coefficients without passing ID verification.
+        let v2 = xcvr.calibration().unwrap().v2().unwrap();
+        for (reg, byte) in v2.lower_a2.iter().enumerate() {
+            i2c.seed_reg(reg as u8, *byte);
+        }
+        assert!(xcvr.probe_readonly(Some(bus.as_ref()), false).init_verified);
+        assert!(!st.confirms_laser_allowed_for(Some(&xcvr)));
+
+        let mut bob = calibrated_xcvr(&bus);
+        assert!(st.confirms_laser_allowed_for(Some(&bob)));
+        for bad in [
+            FttrSysfsStatus { pon_abs: None, ..st },
+            FttrSysfsStatus { bob_reset_n: Some(false), ..st },
+            FttrSysfsStatus { tx_disable: Some(true), ..st },
+            FttrSysfsStatus { laser_allowed: Some(false), ..st },
+        ] {
+            assert!(!bad.confirms_laser_allowed_for(Some(&bob)));
+        }
+        bob.assert_hw_reset_low(bus.as_ref()).unwrap();
+        assert!(!st.confirms_laser_allowed_for(Some(&bob)));
     }
 
     #[test]

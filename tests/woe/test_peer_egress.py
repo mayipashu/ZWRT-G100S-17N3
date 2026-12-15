@@ -36,7 +36,7 @@ def function(code, head):
 
 def provider(wifi, hdr):
     """Keep the actual 750 link lookup, policy and reverse mapping in the fixture."""
-    types = ''
+    types = function(hdr, 'struct zx279133_mld_retire {').rstrip() + ';\n'
     for tag in ('sta_entry', 'slot'):
         start = hdr.index(f'struct zx279133_wifi_{tag} {{')
         types += hdr[start:hdr.index('\n};', start) + 3] + '\n'
@@ -369,6 +369,12 @@ RESET = r'''
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+/* RETIRE TYPE */
+#define ZX279133_WIFI_VPORT_BASE 16U
 #define ZX279133_WIFI_DYN_VPORT_COUNT 31U
 #define READ_ONCE(x) (x)
 enum { ACCESS = 1, DATAPATH, REG, STA };
@@ -381,7 +387,19 @@ static int zx279133_mtk_woe_ops;
 #define lockdep_assert_held(p) assert(depth >= *(p))
 #define down_read(p) assert(depth == DATAPATH)
 #define up_read(p) assert(depth == DATAPATH)
-struct zx279133_wifi_slot { bool used, mld5_pinned, mld5_draining, mld5_reserved; int mld5_parent; };
+struct zx279133_wifi_slot {
+    bool used, mld5_pinned, mld5_draining, mld5_reserved;
+    int mld5_parent, band_idx, mld5_wcid;
+    u32 mld_gen;
+    struct zx279133_mld_retire mld_last;
+};
+static int notifications;
+static void zx279133_woe_mld_retired(int band, int vp, const struct zx279133_mld_retire *last)
+{
+    assert(depth == REG && band == 1 && vp == 46 && last->wcid == 10);
+    assert(last->gen == 7 && last->error == -EIO);
+    notifications++;
+}
 struct zx279133_eth {
     int datapath_lock, wifi_sta_lock;
     bool hardware_prepared, multi_port_mode, is_zx279132, woe_ext_desc_32b;
@@ -430,6 +448,10 @@ int main(void)
     eth.wifi_slots[1].mld5_pinned = true;
     child->mld5_reserved = child->mld5_pinned = child->mld5_draining = true;
     child->mld5_parent = 16;
+    child->band_idx = 1;
+    child->mld5_wcid = 10;
+    child->mld_gen = 7;
+    child->mld_last = (struct zx279133_mld_retire){"program", -EIO, 7, 10};
     result = -EIO;
     assert(zx279133_nppt_topology_reset(&np) == -EIO);
     result = -EBUSY;
@@ -453,12 +475,14 @@ int main(void)
     tcf_pending=true;
     assert(!zx279133_nppt_topology_reset(&np));
     assert(!drains && !depth && child->mld5_draining && child->mld5_pinned);
+    assert(!notifications);
     tcf_pending=false;
     eth.multi_port_mode = true;
     assert(!zx279133_nppt_topology_reset(&np));
     assert(drains == 1 && !depth && !child->mld5_draining && !child->mld5_pinned);
     assert(!child->mld5_parent && child->mld5_reserved && eth.wifi_slots[1].mld5_pinned);
     assert(!zx279133_nppt_topology_reset(&np) && drains == 1 && !depth);
+    assert(notifications == 1);
     return 0;
 }
 '''
@@ -471,7 +495,8 @@ class PeerEgressTests(unittest.TestCase):
             _, api, _, _, wifi, hdr = sources(work)
             self.assertIn('void zx279133_mld5_drain_complete(', hdr)
             src = work / 'reset.c'
-            src.write_text(RESET +
+            retire = function(hdr, 'struct zx279133_mld_retire {').rstrip() + ';'
+            src.write_text(RESET.replace('/* RETIRE TYPE */', retire) +
                            function(wifi, 'void zx279133_mld5_drain_complete(') +
                            function(api, 'int zx279133_nppt_topology_reset(') + RESET_CASES)
             exe = work / 'reset'

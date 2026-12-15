@@ -41,6 +41,8 @@ struct zx279133_wifi_slot {
 	bool mld_ps_active;
 	u32 mld_ps_changes, mld_ps_errors;
 	int mld_ps_errno;
+	u32 mld_gen;
+	struct zx279133_mld_retire mld_last;
 	bool mld5_reserved, mld5_draining, mld5_pinned, used, up, is_usb, is_wan, explicit_reg;
 	bool isolate, hairpin_cpu, mc2uc;
 	u32 mld5_policy;
@@ -68,6 +70,17 @@ static struct zx279133_eth eth_context, *zx279133_wifi_primary_eth = &eth_contex
 static int locked, reading, spinning, pending_work, flushes, fail_erase, individual_port;
 
 static bool zte_woe_port_running(void) { return individual_port; }
+static int retired;
+static void zx279133_woe_mld_retired(u8 band, u8 port, const struct zx279133_mld_retire *last)
+{
+	const struct zx279133_wifi_slot *s = &eth_context.wifi_slots[port - 16];
+
+	assert(locked && !spinning && !s->mld5_parent && !s->mld5_draining && !s->mld5_pinned);
+	assert(last != &s->mld_last);
+	assert(last->gen && s->mld_gen == last->gen && last->wcid == s->mld5_wcid);
+	assert(last->error < 0 && last->stage && s->band_idx == band);
+	retired++;
+}
 
 static void flush_work_for_test(void)
 {

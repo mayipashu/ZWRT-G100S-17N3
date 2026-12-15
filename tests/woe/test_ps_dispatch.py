@@ -40,12 +40,17 @@ static int held, writes, response, interrupts, observed;
 static bool target[48];
 #define ETH_ALEN 6
 #define MT7996_ZTE_WOE_WTBL_MAX 1024
+#define DECLARE_BITMAP(name,n) bool name[n]
+#define for_each_set_bit(i,map,n) for ((i)=0; (i)<(n); (i)++) if ((map)[i])
+#define __set_bit(i,map) ((map)[i]=true)
+#define __clear_bit(i,map) ((map)[i]=false)
 #define MT_WCID_FLAG_PS 0
 #define array_size(a) (sizeof(a)/sizeof((a)[0]))
 #define ARRAY_SIZE(a) array_size(a)
 #define READ_ONCE(x) (x)
 #define test_bit(i,p) ((*(p))&(1U<<(i)))
 #define atomic_read(p) (*(p))
+#define atomic_inc(p) (++*(p))
 #define ether_addr_copy(a,b) memcpy(a,b,6)
 #define ether_addr_equal(a,b) (!memcmp(a,b,6))
 #define rcu_access_pointer(p) (p)
@@ -63,7 +68,7 @@ static bool target[48];
 #define queue_delayed_work(q,w,d) do{if(!(w)->queued){(w)->queued=true;(w)->delay=(d);}}while(0)
 #define cancel_delayed_work_sync(w) do{assert(!held);(w)->queued=false;}while(0)
 struct ieee80211_sta {u8 addr[6]; u32 depth; u32 cap; bool hold, awake_probe; struct ieee80211_txq *txq[16]; void *drv_priv; bool mlo; u16 valid_links;};
-struct mt76_wcid {u16 idx; bool link_valid; unsigned long flags; u8 phy_idx; int non_aql_packets, host_inflight; u16 ps_inflight_limit; bool drain_throttled; struct mt76_wcid *def_wcid;};
+struct mt76_wcid {u16 idx; bool link_valid, sta_disabled, offchannel; u8 hw_key_idx; unsigned long flags; u8 phy_idx; int non_aql_packets, host_inflight; u16 ps_inflight_limit; bool drain_throttled; struct mt76_wcid *def_wcid;};
 static unsigned long jiffies;
 static bool zte_tcf_hold = true;
 static int readers, unthrottles;
@@ -98,15 +103,26 @@ static u32 ieee80211_sta_ps_backlog(struct ieee80211_sta *s) {
 }
 struct mt7996_sta_link {
     struct mt76_wcid wcid;
-    u8 woe_vport, rx_pm; bool woe_pm_fallback;
+    struct mt7996_sta *sta;
+    u8 woe_vport, rx_pm; bool woe_pm_fallback,woe_ptk_ready,woe_mld_secure;
+    bool woe_retry;
+    unsigned long woe_retry_due;
     int woe_ps_wake,woe_ps_sleep,free_no_try; uint64_t host_free;
     struct {u8 flowid_mask;} twt;
 };
-static int zte_wifi_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool ps);
+static int zte_wifi_mld_ps_set_gen(u16 wcid,u8 vp,const u8 *mac,bool ps,u32 gen);
+static unsigned lease=1;
+static int retirement;
+static int zte_wifi_mld_generation(u16 wcid, u8 vp, const u8 *mac, u32 *gen) {
+    assert(held && wcid && vp && mac);
+    *gen=lease;
+    return retirement;
+}
 """
 FIXTURE = r"""
 struct mt7996_zte_woe_ctx {struct mt7996_woe_ps ps; bool active,ser_in_progress;};
-struct mt7996_dev {struct {struct mt7996_zte_woe_ctx *woe; struct mt76_wcid *wcid[1024]; struct mutex mutex; u16 token_count;} mt76;};
+struct mt7996_woe_band {struct mt7996_zte_woe_ctx *parent;};
+struct mt7996_dev {int woe_wake_suppressed;struct {struct mt7996_zte_woe_ctx *woe; struct mt76_wcid *wcid[1024]; struct mutex mutex; u16 token_count;} mt76;};
 static struct mt7996_ps_hw_snap mock_hw = {.valid=true};
 static int hw_snaps;
 static bool mt76_wcid_set_ps_inflight_limit(void *mdev, struct mt76_wcid *w, u16 lim) {
@@ -134,12 +150,16 @@ static void mt7996_ps_hw_snapshot(struct mt7996_dev *d, u8 band_idx,
     *hw = mock_hw;
 }
 struct ieee80211_vif {void *drv_priv;u16 active_links,valid_links;};
+static int mt7996_zte_woe_sta_update(struct mt7996_dev *,struct ieee80211_vif *,
+                                     struct ieee80211_sta *,bool);
 struct mt7996_vif {u32 woe_link_gen;};
 struct mt7996_sta {
     struct mt7996_sta_link deflink;
     struct mt7996_vif *vif;
     u8 deflink_id,woe_auth_bss,woe_auth_bssid[6];u32 woe_link_gen;
-    bool woe_rekey_allowed,woe_rearm_tried;
+    bool woe_rekey_allowed,woe_rearm_tried,woe_mlo_pending;
+    u8 woe_mlo_rearms,woe_setup_id;
+    u16 woe_setup_wcid;
 };
 struct mt7996_vif_link {struct {u8 idx,band_idx;} mt76;};
 struct ieee80211_bss_conf {bool enable_beacon,csa_active; const u8 *bssid;};
@@ -148,7 +168,7 @@ static struct ieee80211_bss_conf cfg;
 #define mt7996_vif_link(d,v,i) (assert((d)->mt76.mutex.busy), &viflink)
 #define link_conf_dereference_protected(v,i) (&cfg)
 static int zte_wltbl_sta_update(u16 idx,u8 port,const u8 *addr,bool valid) {
-    assert(!held && idx==8 && port==17 && addr[0]==2 && !valid);
+    assert(!held && (idx==8 || idx==7) && port==17 && addr[0]==2 && !valid);
     withdrawals++;
     return ack;
 }
@@ -163,10 +183,31 @@ static struct mt7996_dev dev = {.mt76.woe=&ctx};
 static struct mt7996_sta_link a = {.wcid={.idx=7,.link_valid=true},.woe_vport=17};
 static struct mt7996_sta_link b = {.wcid={.idx=9,.link_valid=true},.woe_vport=46};
 static const u8 m1[6]={2,0,0,0,0,1},m2[6]={2,0,0,0,0,2};
+static int admissions, admit_result;
+static u8 next_port=17;
+static int mt7996_zte_woe_sta_update(struct mt7996_dev *d,struct ieee80211_vif *v,
+                                     struct ieee80211_sta *s,bool valid) {
+    struct mt7996_sta *m=s->drv_priv;
+    assert(d==&dev && v->drv_priv==m->vif && valid && !held && !ctx.ps.io.busy);
+    assert(!m->deflink.woe_vport && m->woe_mlo_pending && !m->deflink.wcid.flags);
+    admissions++;
+    if (admit_result) return admit_result;
+    retirement=0; lease++;
+    m->deflink.woe_vport=next_port;
+    mt7996_woe_ps_owner(&ctx,&m->deflink,s->addr,next_port,true);
+    return 0;
+}
 static void notify(struct mt7996_sta_link *s,bool ps,bool mcu) {
     mt7996_zte_woe_ps_event(&dev,s,ps,mcu);
 }
-static int zte_wifi_mld_ps_set(u16 wcid,u8 vp,const u8 *mac,bool ps) {
+/* Advance a quiet wake through the hardware-only hold in legacy fixtures.
+ * The MLO timing tests drive each edge and timer independently. */
+static void wake_after_hold(struct mt7996_sta_link *s,bool mcu) {
+    notify(s,false,mcu);
+    jiffies+=msecs_to_jiffies(MT7996_PS_WAKE_HOLD_MS);
+}
+static int zte_wifi_mld_ps_set_gen(u16 wcid,u8 vp,const u8 *mac,bool ps,u32 gen) {
+    assert(gen==lease);
     assert(!held && ctx.ps.io.busy && (vp==17 || vp==46));
     if(vp==17)assert(wcid==7 && ether_addr_equal(mac,m1));
     else assert(wcid==9 && ether_addr_equal(mac,m2));
@@ -190,6 +231,7 @@ static unsigned int drain(void) {
 
 TCF_SETUP = r"""
 static void attach(void) {
+    (void)mt7996_woe_mld_retired; (void)wake_after_hold;
     mt7996_woe_ps_init(&ctx.ps,&dev);
     memcpy(stas[7].addr,m1,6);memcpy(stas[9].addr,m2,6);
     dev.mt76.wcid[7]=&a.wcid;dev.mt76.wcid[9]=&b.wcid;
@@ -271,7 +313,7 @@ int main(void) {
     assert(p->quiet==1 && !p->stalls && !p->holding && p->hold_exits==1 && q->holding && target[46]);
     /* Only sustained (>=3 ticks), non-shrinking critical_pressure allows relief escape. */
     stas[9].depth=6000;win[9].queued=6000;win[9].pressure=true;win[9].critical_pressure=false;
-    notify(&b,false,false);service(0);service(1);service(1);service(1);
+    wake_after_hold(&b,false);service(0);service(1);service(1);service(1);
     assert(target[46] && q->holding && !q->relief);
     /* Shrinking critical_pressure resets relief_ticks and must NOT escape. */
     win[9].critical_pressure=true;
@@ -295,7 +337,7 @@ int main(void) {
      * drops <= 192 with cleared epochs -> rolling==1. */
     mock_hw.dmad_consumed=mock_hw.dmad_submitted;
     stas[7].depth=0;win[7].air=true;a.wcid.host_inflight=210;
-    notify(&a,false,false);service(1);assert(target[17] && p->hold_zero);
+    wake_after_hold(&a,false);service(1);assert(target[17] && p->hold_zero);
     service(1);assert(target[17] && p->inflight_waits==1 && !p->rolling);
     a.wcid.host_inflight=180;
     service(1);assert(!target[17] && p->rolling==1 && !p->holding && !stas[7].cap && !stas[7].awake_probe);
@@ -309,19 +351,19 @@ int main(void) {
     /* A failed wake must not expose the next sleep after four retries.
      * Another peer's new sleep/wake wins scheduling over the backoff. */
     stas[7].depth=0;response=-EAGAIN;
-    notify(&a,false,true);service(0);
+    wake_after_hold(&a,true);service(0);
     int start=writes;
     for(int i=0;i<5;i++) service(ctx.ps.work.delay);
     assert(writes==start+5 && p->backoffs==1 && p->pending);
     assert(!p->wanted && target[17] && p->applied && stas[7].hold && stas[7].cap==1200 && stas[7].awake_probe);
     assert(ctx.ps.work.delay==msecs_to_jiffies(250));
     response=0; notify(&b,true,false);service(0);assert(target[46] && target[17]);
-    notify(&b,false,false);service(0);assert(ctx.ps.work.delay==1);
+    wake_after_hold(&b,false);service(0);assert(ctx.ps.work.delay==1);
     service(1);assert(target[17] && !target[46] && p->pending);
     notify(&a,true,false);service(0);assert(stas[7].cap==1200 && !stas[7].awake_probe && !p->pending);
-    notify(&a,false,false);assert(drain()==2 && !target[17] && !stas[7].hold && !stas[7].cap && !stas[7].awake_probe);
+    wake_after_hold(&a,false);assert(drain()==2 && !target[17] && !stas[7].hold && !stas[7].cap && !stas[7].awake_probe);
     /* Verify repeated rejections also recover without another PM event. */
-    notify(&a,true,false);drain();response=-EAGAIN;notify(&a,false,true);
+    notify(&a,true,false);drain();response=-EAGAIN;wake_after_hold(&a,true);
     for(int i=0;i<6;i++)service(ctx.ps.work.delay);
     assert(p->backoffs==2 && target[17] && p->pending);
     response=0;assert(drain()==2 && !target[17] && !p->holding);
@@ -347,7 +389,7 @@ int main(void) {
         assert(drain()==1 && target[17] &&
                (stas[7].mlo ? !stas[7].cap : !!stas[7].cap) &&
                !stas[7].hold && !p->holding);
-        notify(&a,false,true);assert(drain()==1 && !target[17] && !stas[7].cap);
+        wake_after_hold(&a,true);assert(drain()==1 && !target[17] && !stas[7].cap);
     }
     a.wcid.phy_idx=1;
     assert(p->hold_entries==0 && !p->holding);
@@ -363,7 +405,7 @@ int main(void) {
     dev.mt76.wcid[7]=&alt.wcid;
     notify(&a,true,true);assert(!drain() && !p->holding);
     notify(&alt,true,false);assert(drain()==1 && p->holding);
-    notify(&alt,false,true);assert(drain()==2 && !p->holding && !target[17]);
+    wake_after_hold(&alt,true);assert(drain()==2 && !p->holding && !target[17]);
     alt.twt.flowid_mask=1;alt.rx_pm=2;
     mt7996_woe_ps_owner(&ctx,&alt,m1,17,true);
     assert(!p->pending && !p->holding && !drain());
@@ -377,6 +419,7 @@ int main(void) {
 MAIN = r"""
 int main(void) {
     struct mt7996_sta_link stale=a;
+    (void)mt7996_woe_mld_retired; (void)wake_after_hold;
     mt7996_woe_ps_init(&ctx.ps,&dev);
     memcpy(stas[7].addr,m1,6);memcpy(stas[9].addr,m2,6);
     a.woe_pm_fallback=true;
@@ -389,11 +432,11 @@ int main(void) {
     notify(&a,true,true);notify(&stale,false,true);assert(!drain());
     notify(&a,false,false);notify(&a,true,false);
     assert(drain()==1 && writes==1);
-    notify(&a,false,true);notify(&b,true,true);
+    wake_after_hold(&a,true);notify(&b,true,true);
     assert(drain()==1 && !target[17] && target[46]);
     /* Reversal while the independent MMIO operation is in progress. */
     interrupts=1;notify(&a,true,false);
-    assert(drain()==2 && observed==1 && !target[17] && target[46]);
+    assert(drain()==3 && observed==1 && !target[17] && target[46]);
     notify(&a,true,true);
     mt7996_woe_ps_owner(&ctx,&a,m1,17,false);
     assert(drain()==1 && !target[17]);
@@ -402,15 +445,15 @@ int main(void) {
     mt7996_woe_ps_owner(&ctx,&a,m2,17,false);
     notify(&a,true,true);assert(drain()==1 && target[17]);
     int old=writes;
-    response=-EAGAIN;notify(&a,false,true);
+    response=-EAGAIN;wake_after_hold(&a,true);
     assert(drain()==5 && writes==old+5 && ctx.ps.errors==1 && target[17]);
-    response=0;notify(&a,false,false);
+    response=0;wake_after_hold(&a,false);
     assert(drain()==1 && !target[17]);
     response=-EAGAIN;notify(&a,true,true);
     ctx.ps.work.queued=false;ctx.ps.work.work.fn(&ctx.ps.work.work);
     assert(ctx.ps.work.queued && ctx.ps.work.delay>0);
     notify(&a,false,true);assert(!ctx.ps.work.delay);response=0;
-    assert(drain()==1 && !target[17]);
+    assert(drain()==3 && !target[17]);
     response=-ESTALE;notify(&a,true,false);assert(drain()==1 && ctx.ps.stale==1);
     notify(&a,false,true);notify(&a,true,true); assert(!drain());
     mt7996_woe_ps_owner(&ctx,&a,m1,17,true);
@@ -427,20 +470,20 @@ int main(void) {
     assert(stas[7].cap==MT7996_PS_AQL_US);
     assert(drain()==1 && target[17]);
     stas[7].depth=3900;
-    notify(&a,false,false);
+    wake_after_hold(&a,false);
     ctx.ps.work.queued=false;ctx.ps.work.work.fn(&ctx.ps.work.work);
     assert(ctx.ps.work.queued && ctx.ps.work.delay==1 && target[17]);
     assert(ctx.ps.peak==3900 && ctx.ps.deferred==1 && stas[7].cap);
     jiffies+=5;
     notify(&a,false,true);
-    assert(ctx.ps.peers[1].wake_at==jiffies-5);
+    assert(ctx.ps.peers[1].wake_at==jiffies-45);
     stas[7].depth=4;
     assert(drain()==1 && !target[17] && !stas[7].cap && stas[9].cap);
     notify(&a,true,false);drain();stas[7].depth=500;
     notify(&a,false,true);drain();
     assert(ctx.ps.forced==1 && ctx.ps.expired==1 && !target[17] && !stas[7].cap);
     notify(&a,true,false);drain();stas[7].depth=6000;
-    notify(&a,false,false);
+    wake_after_hold(&a,false);
     ctx.ps.work.queued=false;ctx.ps.work.work.fn(&ctx.ps.work.work);
     assert(ctx.ps.work.queued && !target[17] && ctx.ps.forced==2 && stas[7].cap);
     notify(&a,true,true);drain();
@@ -489,6 +532,179 @@ int main(void) {
 """
 
 
+MLO = r"""
+static struct mt7996_vif mvif = {.woe_link_gen=7};
+static struct ieee80211_vif vif = {.drv_priv=&mvif, .valid_links=3, .active_links=3};
+static struct mt7996_sta msta = {
+    .deflink={.wcid={.idx=7,.link_valid=true,.phy_idx=1},
+              .woe_ptk_ready=true,.woe_mld_secure=true,.woe_pm_fallback=true},
+    .vif=&mvif, .woe_link_gen=7,.woe_setup_wcid=7,
+};
+static struct mt7996_sta_link *link=&msta.deflink;
+static struct mt7996_woe_band band={.parent=&ctx};
+static struct mt7996_woe_ps_peer *p=&ctx.ps.peers[1];
+static void bind_peer(void) {
+    link->sta=&msta;
+    link->woe_vport=17;
+    dev.mt76.wcid[7]=&link->wcid;
+    stas[7].mlo=true; stas[7].drv_priv=&msta;
+    memcpy(stas[7].addr,m1,6);
+    mt7996_woe_ps_owner(&ctx,link,m1,17,true);
+}
+static void tick(unsigned int delta) {
+    struct delayed_work *w=&ctx.ps.work;
+    assert(w->queued);
+    jiffies+=delta; w->queued=false;
+    w->work.fn(&w->work);
+    assert(!held && !readers && !ctx.ps.io.busy);
+}
+static void retired(int error) {
+    retirement=error;
+    mt7996_woe_mld_retired(&band,7,17,lease,error);
+}
+static void keys(void) {
+    mt7996_zte_woe_reconcile(&dev,&vif,&stas[7]);
+}
+int main(void) {
+    mt7996_woe_ps_init(&ctx.ps,&dev);
+    ctx.ps.tcf=true;
+    bind_peer();
+    assert(p->bound && p->mlo);
+    notify(link,true,true); tick(0);
+    assert(target[17] && writes==1 && !p->holding && !stas[7].hold && !stas[7].cap);
+    notify(link,false,true); tick(0);
+    assert(ctx.ps.work.delay==40);
+    tick(39); notify(link,false,true); /* duplicates do not extend the deadline */
+    assert(ctx.ps.work.delay==1 && target[17]);
+    notify(link,true,false); tick(0);
+    assert(dev.woe_wake_suppressed==1 && writes==1 && !p->pending);
+    notify(link,false,true); tick(0);
+    mock_hw.valid=false; tick(40); assert(target[17] && !p->hold_zero);
+    mock_hw.valid=true; stas[7].depth=1; tick(1); assert(target[17] && !p->hold_zero);
+    stas[7].depth=0; mock_hw.idm_started=13; mock_hw.dmad_submitted=7;
+    tick(1); tick(1); assert(target[17] && p->idm_waits);
+    mock_hw.idm_done=13; tick(1); assert(target[17] && p->dmad_waits);
+    mock_hw.dmad_consumed=7; tick(1); assert(!target[17] && writes==2);
+    /* Wake before the first dispatch cannot erase a real sleep edge. */
+    notify(link,true,true); notify(link,false,true); tick(0);
+    assert(target[17] && writes==3);
+    tick(0); tick(39); assert(writes==3);
+    mvif.woe_link_gen++; tick(1); assert(target[17] && !p->pending);
+    mvif.woe_link_gen--;
+    wake_after_hold(link,true); tick(0);
+    dev.mt76.wcid[7]=&b.wcid; tick(1);
+    assert(target[17] && writes==3);
+    dev.mt76.wcid[7]=&link->wcid;
+    /* ESTALE before the FAST/TCF barrier cannot start a retry or withdraw. */
+    p->revoked=true; retirement=-EINPROGRESS;
+    keys(); assert(link->woe_vport && !withdrawals && !msta.woe_mlo_pending);
+    for (unsigned i=0;i<3;i++) {
+        int old=reconciles;
+        mt7996_woe_mld_retired(&band,7,17,lease+1,-EIO);
+        assert(!p->drained);
+        retired(-ETIMEDOUT);
+        if (i<2) {
+            unsigned delay=50u<<i;
+            tick(0); assert(ctx.ps.work.delay==delay);
+            keys(); assert(link->woe_vport && !msta.woe_mlo_pending);
+            tick(delay-1); assert(reconciles==old);
+            tick(1);
+        } else tick(0);
+        assert(reconciles==old+1);
+        keys(); assert(!withdrawals && !msta.woe_mlo_pending);
+        if (i<2) {
+            assert(link->woe_vport==17 && p->bound && !link->woe_retry);
+            assert(msta.woe_mlo_rearms==i+1 && admissions==(int)i+1);
+        } else assert(!link->woe_vport && admissions==2);
+    }
+    assert(msta.woe_mlo_rearms==2 && !p->generation);
+    /* Error finishing before bind, policy withdrawal, and timer cancellation. */
+    msta.woe_mlo_rearms=0; lease++; retirement=-EIO; bind_peer();
+    assert(p->rearm && !p->bound); drain();
+    link->woe_ptk_ready=false; keys(); assert(!msta.woe_mlo_pending);
+    link->woe_ptk_ready=true; lease++; retirement=0; bind_peer();
+    retired(-ECANCELED); tick(0); keys(); assert(!msta.woe_mlo_pending);
+    lease++; retirement=0; bind_peer(); retired(-EIO); drain();
+    lease++; retirement=0; keys(); /* same WCID/MAC, different reservation */
+    assert(link->woe_vport && !withdrawals && !msta.woe_mlo_pending);
+    mt7996_woe_ps_owner(&ctx,link,m1,17,false);
+    bind_peer(); retired(-EIO); mt7996_woe_ps_owner(&ctx,link,m1,17,false);
+    int old=reconciles;
+    assert(drain()==1 && old==reconciles);
+    mt7996_woe_ps_stop(&ctx.ps);
+    return 0;
+}
+"""
+
+MLO_RETRY = MLO.split("int main(void)", 1)[0] + r"""
+int main(void) {
+    (void)wake_after_hold;
+    mt7996_woe_ps_init(&ctx.ps,&dev);
+    bind_peer();
+    /* Shared TXQ, inflight and non-AQL traffic never go idle. Neither
+     * this backlog nor later HW submissions can move the frozen fence. */
+    stas[7].depth=800;
+    win[7].queued=800; win[7].air=true;
+    link->wcid.host_inflight=300; link->wcid.non_aql_packets=8;
+    notify(link,true,true); tick(0); assert(target[17]);
+    notify(link,false,true); tick(40);
+    mock_hw.idm_started=10; mock_hw.idm_pending=2; mock_hw.dmad_submitted=30;
+    tick(59); assert(!p->hold_zero && target[17]);
+    tick(1); assert(p->hold_zero && p->idm_target==12 && p->dmad_target==30);
+    mock_hw.idm_started=90; mock_hw.dmad_submitted=99; mock_hw.idm_done=11;
+    tick(1); assert(target[17]);
+    mock_hw.idm_done=12; mock_hw.dmad_consumed=29;
+    tick(1); assert(target[17]);
+    mock_hw.dmad_consumed=30; tick(1);
+    assert(!target[17] && !p->pending && p->rolling==1 && stas[7].depth==800);
+
+    /* Sleep past the deadline. No polling or budget use until a genuine
+     * setup-link wake, even though the old binding has been detached. */
+    link->wcid.flags=BIT(MT_WCID_FLAG_PS);
+    retired(-EIO); tick(0); tick(50); keys();
+    assert(!link->woe_vport && link->woe_retry && msta.woe_mlo_pending);
+    assert(!msta.woe_mlo_rearms && !admissions && !drain());
+    int old=reconciles;
+    notify(link,false,true); keys(); assert(old==reconciles && !admissions);
+    link->wcid.flags=0; notify(link,false,true); assert(reconciles==old+1);
+    keys(); assert(admissions==1 && link->woe_vport==17 && !link->woe_retry);
+
+    /* A different station owns the old port before the retry matures. */
+    msta.woe_mlo_rearms=0; bind_peer();
+    retired(-ETIMEDOUT); tick(0);
+    jiffies+=10; lease++; retirement=0;
+    b.woe_vport=17; dev.mt76.wcid[9]=&b.wcid; memcpy(stas[9].addr,m2,6);
+    mt7996_woe_ps_owner(&ctx,&b,m2,17,true);
+    keys(); assert(admissions==1 && link->woe_retry && !withdrawals);
+    old=reconciles;
+    tick(39); assert(old==reconciles && ctx.ps.work.delay==1);
+    next_port=18; tick(1); assert(reconciles==old+1); keys();
+    assert(admissions==2 && link->woe_vport==18 && !withdrawals);
+    assert(p->bound && p->wcid==9 && b.woe_vport==17 && !link->woe_retry);
+
+    /* A transient first readmission does not spend the second attempt
+     * early or clear its intent. A second failure terminates the loop. */
+    for (int fail=0;fail<=1;fail++) {
+        mt7996_woe_ps_owner(&ctx,link,m1,link->woe_vport,false);
+        msta.woe_mlo_rearms=0; next_port=17; bind_peer();
+        old=admissions; retired(-EIO); tick(0); tick(50);
+        admit_result=-EBUSY; keys();
+        assert(admissions==old+1 && msta.woe_mlo_rearms==1);
+        assert(link->woe_retry && msta.woe_mlo_pending && !link->woe_vport);
+        tick(0); assert(ctx.ps.work.delay==100);
+        tick(99); keys(); assert(admissions==old+1);
+        if (!fail) admit_result=0;
+        tick(1); keys(); keys();
+        assert(admissions==old+2 && msta.woe_mlo_rearms==2);
+        assert(!!link->woe_vport==!fail && !msta.woe_mlo_pending && !link->woe_retry);
+        assert(!drain());
+    }
+    mt7996_woe_ps_stop(&ctx.ps);
+    return 0;
+}
+"""
+
+
 class PowerDispatchTests(unittest.TestCase):
     def run_case(self, case):
         with tempfile.TemporaryDirectory() as tmp:
@@ -496,10 +712,17 @@ class PowerDispatchTests(unittest.TestCase):
             pre = PRE
             if case.startswith('#undef msecs_to_jiffies'):
                 pre = PRE.replace('#define msecs_to_jiffies(n) (n)', '#define msecs_to_jiffies(n) (((n)+9)/10)')
+                pre = pre.replace('(ktime_t)jiffies*1000', '(ktime_t)jiffies*10000')
             subprocess.run(['cc', '-std=c11', '-Werror', '-Wall', '-Wextra', '-O2',
                             '-x', 'c', '-', '-o', exe], input=pre+TYPES+FIXTURE+LOGIC+HELPERS+case,
                            text=True, check=True)
             subprocess.run([exe], cwd=tmp, check=True, timeout=6)
+
+    def test_mlo_wake_hold_drain_and_qualified_rearm(self):
+        self.run_case(MLO)
+
+    def test_mlo_rolling_backlog_sleep_port_reuse_and_transient_readmission(self):
+        self.run_case(MLO_RETRY)
 
     def test_tcf_hold_until_drain(self):
         self.run_case(TCF_HOLD)

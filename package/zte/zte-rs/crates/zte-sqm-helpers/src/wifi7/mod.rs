@@ -69,22 +69,25 @@ pub fn run(cli_args: &[String]) -> i32 {
 pub fn run_with_mode(cli_args: &[String], mode: ApplyMode) -> i32 {
     let _umask = UmaskGuard::set(0o077);
     let mut ctx = Wifi7Context::new();
+    let cmd = cli_args.first().map(|s| s.as_str()).unwrap_or("");
+    // Only the synchronous defaults hook uses the process exit status.
+    let mut exit_code = i32::from(cmd == "migrate-lowlat");
 
     let state_dir = resolve_path(STATE_DIR);
     if fs::create_dir_all(&state_dir).is_err() {
         print_reply(&ctx.state, "无法建立运行状态目录");
-        return 0;
+        return exit_code;
     }
 
     let lock_path = state_dir.join("lock");
     let Ok(c_lock) = CString::new(lock_path.as_os_str().as_bytes()) else {
         print_reply(&ctx.state, "无法建立运行状态目录");
-        return 0;
+        return exit_code;
     };
     let lock_fd = unsafe { open(c_lock.as_ptr(), O_WRONLY | O_CREAT | O_CLOEXEC, 0o600) };
     if lock_fd < 0 {
         print_reply(&ctx.state, "无法建立运行状态目录");
-        return 0;
+        return exit_code;
     }
 
     let locked = unsafe { flock(lock_fd, LOCK_EX | LOCK_NB) == 0 };
@@ -104,13 +107,19 @@ pub fn run_with_mode(cli_args: &[String], mode: ApplyMode) -> i32 {
         }
     }
 
-    let cmd = cli_args.first().map(|s| s.as_str()).unwrap_or("");
     let arg = cli_args.get(1).map(|s| s.as_str()).unwrap_or("");
 
     match (cmd, cli_args.len(), arg) {
         ("status", 1, _) => {
             print_reply(&ctx.state, "");
         }
+        ("migrate-lowlat", 1, _) => match ctx.migrate_lowlat() {
+            Ok(()) => {
+                print_reply(&ctx.state, "");
+                exit_code = 0;
+            }
+            Err(err) => print_reply(&ctx.state, err),
+        },
         ("set-mlo", 2, "0") | ("set-mlo", 2, "1") => {
             let target: u8 = if arg == "1" { 1 } else { 0 };
             if ctx.state.pending {
@@ -182,5 +191,5 @@ pub fn run_with_mode(cli_args: &[String], mode: ApplyMode) -> i32 {
     unsafe {
         close(lock_fd);
     }
-    0
+    exit_code
 }

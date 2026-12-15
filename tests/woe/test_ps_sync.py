@@ -52,7 +52,7 @@ def prepare(work):
                      'mt7996/mcu.h', 'mt7996/mac.c', 'mt7996/mmio.c',
                      'mt7996/debugfs.c'):
             (work / name).write_bytes((src / name).read_bytes())
-    for n in (*range(215, 221), 222, 223, 224, 225, 226, 227, 228, 230, 231, 232):
+    for n in (*range(215, 221), 222, 223, 224, 225, 226, 227, 228, 230, 231, 232, 233, 234, 235):
         apply_patch(next(PATCHES.glob(f'{n}-*.patch')), work)
 
 
@@ -134,12 +134,27 @@ struct mt76_wcid {
     int idx,phy_idx,non_aql_packets,host_inflight,tx_info;
     u8 link_id;
     u16 ps_inflight_limit;
-    int pktid, list;
+    int pktid, list, poll_list;
 };
+enum mt7996_ps_source { MT7996_PS_RX, MT7996_PS_MCU, MT7996_PS_BITMAP, MT7996_PS_EXPIRE };
+unsigned long jiffies;
+#define time_before(a,b) ((long)((a)-(b))<0)
+#define msecs_to_jiffies(ms) (ms)
+struct timer_list {unsigned long expires; bool pending;};
+#define timer_container_of(v,t,m) container_of(t,struct mt7996_dev,m)
+static void timer_reduce(struct timer_list *timer, unsigned long expires)
+{
+    if (!timer->pending || time_before(expires, timer->expires))
+        timer->expires=expires;
+    timer->pending=true;
+}
 struct mt7996_sta_link {
     struct mt76_wcid wcid;
     struct {u8 flowid_mask;} twt;
     int woe_ps_lock, woe_ps_sleep, woe_ps_wake;
+    unsigned long woe_sync_at, rx_pm_at;
+    bool woe_sync_valid, woe_rx_deferred, woe_retry;
+    int rx_pm_changes;
     int woe_ps_tag[3][2], woe_ps_not_mlo, woe_ps_twt;
     u8 rx_pm,woe_vport;
     bool woe_pm_fallback, woe_rx_ps;
@@ -147,7 +162,8 @@ struct mt7996_sta_link {
 struct mt7996_sta {
     struct mt7996_sta_link deflink;
     struct mt7996_sta_link *link[4];
-    u8 deflink_id, seclink_id;
+    u8 deflink_id, seclink_id, woe_setup_id;
+    u16 woe_setup_wcid;
     int mlo_ps_lock;
 };
 static inline struct mt7996_sta_link *mt7996_sta_link(struct mt7996_sta *s, u8 id)
@@ -174,11 +190,12 @@ struct mt76_dev {
     struct mt76_queue_ops *queue_ops;
     struct ieee80211_hw *hw;
     struct {int wed;} mmio;
-    int tx_worker,mutex,status_lock,wcid_list;
+    int tx_worker,mutex,status_lock,sta_poll_lock,wcid_list;
 };
 struct mt7996_dev {
     struct mt76_dev mt76;
     int woe_ps_uni[3], woe_ps_ext5, woe_ps_bad;
+    struct timer_list woe_ps_timer;
 };
 struct mt76_tx_cb {unsigned long jiffies; u16 wcid; u8 pktid; u8 flags;};
 struct ieee80211_hdr {u16 frame_control;};
@@ -189,6 +206,7 @@ struct sk_buff {unsigned int len; u8 *data; int err; struct ieee80211_tx_info tx
 #define ieee80211_is_data(fc) ((void)(fc), 1)
 #define idr_alloc(p,s,lo,hi,g) 3
 #define list_empty(p) 0
+#define list_del_init(p) (*(p)=0)
 #define list_add_tail(a,b) do{}while(0)
 enum mt76_txq_id {AC0,AC1,AC2,AC3};
 enum {MT_TXQ_FREE_THR=4};
@@ -221,7 +239,7 @@ static int atomic_dec_if_positive(int *p){return *p>0 ? --*p : -1;}
 static int atomic_cmpxchg(int *p,int old,int newval)
 {int value=*p;if(value==old)*p=newval;return value;}
 #define mt7996_hw_dev(h) (&chip)
-#define mt7996_sta_link_protected(dev,sta,id) (assert((dev)->mt76.mutex && (dev)->mt76.status_lock),(sta)->link[id])
+#define mt7996_sta_link_protected(dev,sta,id) (assert((dev)->mt76.mutex && ((dev)->mt76.status_lock || (dev)->mt76.sta_poll_lock)),(sta)->link[id])
 #define mutex_lock(l) assert(!(*(l))++)
 #define mutex_unlock(l) assert(!(--(*(l))))
 #define rcu_access_pointer(p) (p)
@@ -349,7 +367,7 @@ static void report(const u8 *buf,unsigned int n,int err)
 static void observation(int idx,bool ps)
 {
     rcu_read_lock();
-    mt7996_mac_ps_update(&chip,&links[idx],ps,false);
+    mt7996_mac_rx_pm(&chip,&links[idx],ps);
     rcu_read_unlock();
 }
 """
@@ -561,6 +579,7 @@ int main(void)
     links[2].woe_pm_fallback=true; /* guard even a stale fallback flag on 2.4G MLO */
     observation(2,true);assert(!asleep(2)&&events==count);
     links[2].woe_pm_fallback=false;links[2].woe_vport=0;links[2].rx_pm=0;
+    jiffies+=40; /* older setup bitmap is no longer authoritative */
     /* Bound 5 GHz MLO setup WCID (links[1], phy_idx=1) permits per-link RX-PM fast gate. */
     count=events;
     links[1].woe_vport=18;links[1].rx_pm=2;
@@ -573,6 +592,22 @@ int main(void)
     assert(asleep(1)&&links[1].woe_rx_ps&&events==count+1&&!last_mcu);
     report(bitmap,sizeof(bitmap),0);
     assert(asleep(1)&&!links[1].woe_rx_ps&&last_mcu);
+    /* A fresh tag-2 sleep beats an old PM-clear, without freezing RX fallback. */
+    count=events;
+    jiffies+=39; observation(1,false);
+    assert(asleep(1)&&events==count);
+    jiffies++; observation(1,false);
+    assert(!asleep(1)&&events==count+1&&!last_mcu);
+    /* The expiry racing the already accepted RX wake cannot replay it. */
+    count=events;
+    mt7996_mac_ps_expire(&chip.woe_ps_timer);
+    assert(!asleep(1)&&events==count);
+    mt7996_woe_ps_binding(&chip,&links[1],false);
+    links[1].rx_pm=1;
+    mt7996_woe_ps_binding(&chip,&links[1],true);
+    observation(1,true);
+    assert(asleep(1)&&!last_mcu);
+    report(bitmap,sizeof(bitmap),0);
     mt7996_woe_ps_binding(&chip,&links[1],false);
     assert(asleep(1)); /* firmware-owned PS bit preserved on unbind */
     count=events;observation(1,false);
@@ -600,6 +635,119 @@ int main(void)
     return 0;
 }
 """
+
+ARBITRATION_CASES = PS_HELPERS + r"""
+static void expire(unsigned long deadline)
+{
+    struct timer_list *timer = &chip.woe_ps_timer;
+    assert(timer->pending && timer->expires == deadline);
+    jiffies=deadline;
+    timer->pending=false;
+    mt7996_mac_ps_expire(timer);
+    assert(!in_rcu);
+}
+int main(void)
+{
+    const u8 sleep[]={2,0,5,0,BIT(4)}, wake[]={2,0,5,0,0};
+    struct mt7996_sta_link *link=&links[1];
+    init();
+    link->woe_vport=18;
+    mt7996_woe_ps_binding(&chip,link,true);
+
+    /* One clear at 39 ms, then silence: the timer, not a second RX, wakes it. */
+    report(sleep,sizeof(sleep),0);
+    int count=events;
+    jiffies=39; observation(1,false);
+    assert(asleep(1) && events==count && link->woe_rx_deferred);
+    expire(40);
+    assert(!asleep(1) && events==count+1 && !last_mcu && txq[1].scheduled==1);
+    assert(!chip.woe_ps_timer.pending && !link->woe_rx_deferred);
+
+    /* An identical PM-set after FW wake is a new sleep, even in the same tick. */
+    observation(1,true);
+    assert(asleep(1) && link->rx_pm==2);
+    report(wake,sizeof(wake),0);
+    assert(!asleep(1) && !link->rx_pm && last_mcu);
+    count=events;
+    observation(1,true);
+    assert(asleep(1) && events==count+1 && !last_mcu);
+    /* Exercise the effective-state mismatch independently of invalidation. */
+    clear_bit(MT_WCID_FLAG_PS,&link->wcid.flags);
+    observation(1,true);
+    assert(asleep(1) && events==count+2);
+    report(wake,sizeof(wake),0);
+    mt7996_woe_ps_binding(&chip,link,false);
+    jiffies+=50;
+    mt7996_woe_ps_binding(&chip,link,true);
+    assert(!asleep(1) && !link->rx_pm && !link->woe_rx_ps);
+
+    /* A newer PM-set or firmware sleep must supersede the deferred clear. */
+    report(sleep,sizeof(sleep),0);
+    jiffies+=38; observation(1,false);
+    jiffies++; observation(1,true);
+    count=events; expire(130);
+    assert(asleep(1) && events==count);
+    report(sleep,sizeof(sleep),0);
+    jiffies++; observation(1,false);
+    jiffies++; report(sleep,sizeof(sleep),0);
+    count=events; expire(170);
+    assert(asleep(1) && events==count && !link->rx_pm);
+
+    /* An earlier timer cannot shorten another bitmap's precedence window. */
+    report(sleep,sizeof(sleep),0);
+    jiffies++; observation(1,false);
+    jiffies++; report(sleep,sizeof(sleep),0);
+    jiffies++; observation(1,false);
+    count=events; expire(210);
+    assert(asleep(1) && events==count);
+    expire(212);
+    assert(!asleep(1) && events==count+1);
+
+    /* No cached pointer survives WCID removal or unbind. */
+    report(sleep,sizeof(sleep),0);
+    jiffies++; observation(1,false);
+    mt7996_woe_ps_binding(&chip,link,false);
+    count=events; expire(252);
+    assert(asleep(1) && events==count && !link->woe_rx_deferred);
+    mt7996_woe_ps_binding(&chip,link,true);
+    report(sleep,sizeof(sleep),0);
+    jiffies++; observation(1,false);
+    dev->wcid[4]=NULL;
+    count=events; expire(292);
+    assert(asleep(1) && events==count);
+
+    /* Detached retries accept only the original, published 5 GHz setup WCID. */
+    struct mt7996_sta *msta=&mstas[1];
+    msta->deflink=*link;
+    link=&msta->deflink;
+    dev->wcid[4]=&link->wcid;
+    stas[1].sta.valid_links=BIT(0)|BIT(1);
+    link->woe_vport=0;
+    link->woe_retry=true;
+    msta->woe_setup_wcid=4;
+    mt7996_woe_ps_binding(&chip,link,false);
+    rcu_read_lock();
+    mt7996_mac_ps_update(&chip,link,true,MT7996_PS_BITMAP);
+    jiffies+=39; mt7996_mac_rx_pm(&chip,link,false);
+    rcu_read_unlock();
+    count=events; expire(332);
+    assert(!test_bit(MT_WCID_FLAG_PS,&link->wcid.flags) && events==count+1);
+    rcu_read_lock();
+    msta->woe_setup_wcid=5;
+    mt7996_mac_rx_pm(&chip,link,true);
+    assert(!test_bit(MT_WCID_FLAG_PS,&link->wcid.flags));
+    msta->woe_setup_wcid=4;
+    link->wcid.phy_idx=MT_BAND0;
+    mt7996_mac_rx_pm(&chip,link,true);
+    assert(!test_bit(MT_WCID_FLAG_PS,&link->wcid.flags));
+    link->wcid.phy_idx=MT_BAND1;
+    mt7996_mac_rx_pm(&chip,link,true);
+    assert(test_bit(MT_WCID_FLAG_PS,&link->wcid.flags));
+    rcu_read_unlock();
+    return 0;
+}
+"""
+
 
 QUEUE_CASES = r"""
 int main(void)
@@ -804,6 +952,9 @@ class PowerSaveTests(unittest.TestCase):
     def test_events_and_fallback(self):
         self.run_events(PS_CASES)
 
+    def test_mlo_rx_expiry_renewed_sleep_and_rebind(self):
+        self.run_events(ARBITRATION_CASES)
+
     def test_raw_ps_sources_filters_and_repeats(self):
         self.run_events(RAW_CASES)
 
@@ -843,12 +994,17 @@ static bool match_chip=true;
 """
             pre = PRE.replace('struct mt7996_dev {', shim + mask[0] + '\n' + stats +
                               'struct mt7996_dev { struct mt7996_ps_frame_stats woe_ps_frame;')
+            self.assertIn('wake_suppressed=%u', debug)
             self.assertIn('bm69_in7=%u bm69_bad7=%u', debug)
             self.assertIn('atomic_inc(&d->bm69_zero7);', mcu)
             self.assertIn('debugfs_create_file("woe_drop", 0400', debug)
             self.assertIn('debugfs_create_file("woe_ps", 0400', debug)
             self.assertIn('memset(msta_link->woe_ps_tag, 0,', (work / 'mt7996/main.c').read_text())
-            self.assertIn('mt7996_mac_ps_update(dev, link, pm == 2, false);', ops)
+            self.assertIn('mt7996_mac_rx_pm(dev, link, ieee80211_has_pm(fc));', ops)
+            init = (work / 'mt7996/init.c').read_text()
+            self.assertIn('timer_setup(&dev->woe_ps_timer, mt7996_mac_ps_expire, 0);', init)
+            self.assertIn('timer_shutdown_sync(&dev->woe_ps_timer);',
+                          function(init, 'mt7996_unregister_device'))
             wire = header[header.index('struct mt7996_mcu_rxd {'):
                           header.index('struct mt7996_mcu_uni_event {')]
             wire += connac[connac.index('struct tlv {'):].split('} __packed;', 1)[0] + '} __packed;\n'
@@ -859,7 +1015,9 @@ static bool match_chip=true;
                              'mt76_wcid_unthrottle_ps_drain'))
             funcs += ''.join(function(ops, n) for n in
                              ('mt7996_mlo_link_awake', 'mt7996_sta_sync_mlo_ps',
+                              'mt7996_ps_sync_fresh', 'mt7996_ps_retry_link',
                               'mt7996_woe_ps_binding', 'mt7996_mac_ps_update',
+                              'mt7996_mac_rx_pm', 'mt7996_mac_ps_expire',
                               'mt7996_mac_twt_ps_release', 'mt7996_mac_reset_sta_ps'))
             funcs += function(mcu, 'mt7996_mcu_ps_transition') + function(mcu, 'mt7996_mcu_rx_ps_sync')
             for name in ('MCU_EVENT_EXT', 'MCU_UNI_EVENT_THERMAL'):
@@ -877,7 +1035,6 @@ static int ext_calls, frees;
             # Run both branches of the actual synchronous TWT ADD transaction.
             funcs += r"""
 #define mt7996_mcu_twt_agrt_update(...) (result)
-#define list_del_init(p) (*(p)=0)
 static bool twt_add(struct mt7996_dev *dev, struct mt7996_sta_link *msta_link, int result)
 {
     int flowid=1;
@@ -1205,6 +1362,7 @@ int main(void)
                               'mt76_txq_send_burst', 'mt76_txq_schedule_list'))
             funcs += ''.join(function(ops, name) for name in
                              ('mt7996_mlo_link_awake', 'mt7996_sta_sync_mlo_ps',
+                              'mt7996_ps_sync_fresh', 'mt7996_ps_retry_link',
                               'mt7996_woe_ps_binding', 'mt7996_mac_ps_update',
                               'mt7996_mac_reset_sta_ps',
                               'mt7996_mlo_link_usable', 'mt7996_mlo_tx_link_id'))

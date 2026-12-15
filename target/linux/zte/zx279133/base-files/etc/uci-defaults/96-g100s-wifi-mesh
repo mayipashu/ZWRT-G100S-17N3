@@ -4,7 +4,7 @@
 # Safe first-boot Wi-Fi / roaming defaults for ZTE ZXEN G100S-17N3 / G100P-17N3.
 # Strictly idempotent and sysupgrade-safe:
 #   - Guarded by persistent markers system.@system[0].g100s_wifi_mesh_init,
-#     system.@system[0].g100s_mt7996e_mru_init, and system.@system[0].g100s_wifi_lowlat_v213
+#     g100s_mt7996e_mru_init, g100s_wifi_lowlat_v213 and g100s_wifi_mlo_lowlat_v221
 #   - Never overwrites user-modified /etc/config/usteer
 #   - Never overwrites user-configured /etc/config/wireless (SSID/key/enc/state/country/txpower/lowlat)
 #   - Never auto-enables radios, MLO, 802.11r, background_radar, or aggressive client kicking
@@ -560,6 +560,27 @@ if [ "$(uci -q get system.@system[0].g100s_wifi_lowlat_v213)" != "1" ]; then
 			fi
 		fi
 	else
+		_defer=1
+	fi
+fi
+
+# Part D: Only the Wi-Fi 7 engine can update a managed AP and its backup together.
+# Run independently of earlier defaults stamps and retry failed migrations next boot.
+migrate_managed_mlo() (
+	# Older helpers exit successfully even for an unknown command.
+	reply="$(zte-wifi7 migrate-lowlat)" || exit 1
+	. /usr/share/libubox/jshn.sh
+	json_load "$reply" && json_get_type kind ok && [ "$kind" = boolean ] &&
+		json_get_var success ok && [ "$success" = 1 ]
+)
+
+if [ "$_defer" -eq 0 ] && \
+   [ "$(uci -q get system.@system[0].g100s_wifi_mlo_lowlat_v221)" != "1" ] && \
+   [ "$(uci -q get wireless.zte_wifi7_mlo.zte_owner)" = "zte-wifi7-v2" ]; then
+	if ! { migrate_managed_mlo && \
+	       uci -q set system.@system[0].g100s_wifi_mlo_lowlat_v221='1' && \
+	       uci -q commit system && \
+	       [ "$(uci -q get system.@system[0].g100s_wifi_mlo_lowlat_v221)" = "1" ]; }; then
 		_defer=1
 	fi
 fi

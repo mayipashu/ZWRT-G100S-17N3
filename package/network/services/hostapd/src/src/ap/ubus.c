@@ -410,6 +410,9 @@ hostapd_bss_get_status(struct ubus_context *ctx, struct ubus_object *obj,
 	if (hapd->conf->mld_ap) {
 		blobmsg_add_string(&b, "ifname", hapd->conf->iface);
 		blobmsg_add_u32(&b, "mld_link_id", hapd->mld_link_id);
+		blobmsg_add_u32(&b, "dtim_period", hapd->conf->dtim_period);
+		blobmsg_add_u32(&b, "uapsd_advertisement_enabled",
+				hapd->conf->wmm_uapsd);
 		blobmsg_printf(&b, "bssid", MACSTR, MAC2STR(hapd->own_addr));
 	} else
 #endif

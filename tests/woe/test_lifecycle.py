@@ -70,9 +70,9 @@ class WoeLifecycleTests(unittest.TestCase):
         self.assertIn("if (!woe)", ADDED)
 
     def test_station_retirement(self):
-        check_order(self, DRIVER, "void mt7996_zte_woe_sta_update(", "vport = READ_ONCE(link->woe_vport)",
+        check_order(self, DRIVER, "int mt7996_zte_woe_sta_update(", "vport = READ_ONCE(link->woe_vport)",
                     "zte_wltbl_sta_update(wcid, vport, sta->addr, valid)", "ret == -ESTALE",
-                    "WRITE_ONCE(link->woe_vport, 0)", "mt7996_woe_ps_binding(dev, link, false)", "if (ret)", "return;",
+                    "WRITE_ONCE(link->woe_vport, 0)", "mt7996_woe_ps_binding(dev, link, false)", "if (ret)", "return ret;",
                     "WRITE_ONCE(link->woe_vport, valid ? vport : 0)",
                     "mt7996_woe_ps_binding(dev, link, valid", "mt7996_woe_ps_owner(")
         check_order(self, ADDED, "msta_link->woe_vport && mt76_zte_woe_active",
@@ -119,7 +119,7 @@ class WoeLifecycleTests(unittest.TestCase):
             '/* The hardware does not support', 1)[0]
         guard = '\n'.join(line[1:] for line in lines.splitlines() if line.startswith('+'))
         guard = guard[guard.index('if (sta &&'):]
-        update = DRIVER.split('void mt7996_zte_woe_sta_update(', 1)[1]
+        update = DRIVER.split('int mt7996_zte_woe_sta_update(', 1)[1]
         on_error = update[update.index('if (!valid && ret == -ESTALE)'):update.index('accepted:')]
         program = r'''
 #include <assert.h>
@@ -142,12 +142,13 @@ struct mt7996_sta { struct sta_link deflink; };
 struct peer { bool mlo; struct mt7996_sta *drv_priv; };
 static int ret, queued;
 static void queue_work(int wq, int *work) { (void)wq; (void)work; queued++; }
-static void mt7996_zte_woe_sta_update(struct device *dev, struct iface *vif,
+static int mt7996_zte_woe_sta_update(struct device *dev, struct iface *vif,
                                       struct peer *sta, bool valid) {
     struct sta_link *link = &sta->drv_priv->deflink;
     assert(!valid);
     @ON_ERROR@
     link->woe_vport = 0;
+    return 0;
 }
 static int key_change(struct device *dev, struct iface *vif, struct peer *sta,
                       struct keyconf *key, int cmd) {

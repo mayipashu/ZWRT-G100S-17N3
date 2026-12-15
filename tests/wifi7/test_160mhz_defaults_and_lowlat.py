@@ -229,7 +229,39 @@ esac
         )
         jf_bin.chmod(0o755)
 
+        jshn = root / "usr/share/libubox/jshn.sh"
+        jshn.parent.mkdir(parents=True)
+        jshn.write_text(
+            """json_load() {
+    result=$(printf '%s' "$1" | python3 -c '
+import json, sys
+obj = json.load(sys.stdin)
+print(json.dumps(obj.get("ok")))
+' 2>/dev/null)
+}
+json_get_type() {
+    [ "$2" = ok ] || return 1
+    case "$result" in true|false) export "$1=boolean";; *) export "$1=string";; esac
+}
+json_get_var() {
+    [ "$2" = ok ] || return 1
+    case "$result" in true) export "$1=1";; *) export "$1=0";; esac
+}
+""", encoding="utf-8",
+        )
+
+        # Rust owns all AP + digest writes. This boundary stub only records dispatch.
+        helper = root / "bin/zte-wifi7"
+        helper.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> ./wifi7.calls\n'
+            'printf "%s\\n" "$MIGRATE_REPLY"\nexit "${MIGRATE_RC:-0}"\n',
+            encoding="utf-8",
+        )
+        helper.chmod(0o755)
+        env["MIGRATE_REPLY"] = '{"ok":true,"error":""}'
+
         script = WIFI_MESH_96.read_text(encoding="utf-8")
+        script = script.replace("/usr/share/libubox/jshn.sh", "./usr/share/libubox/jshn.sh")
         # Rewrite /rom/etc/... once, not as /rom./etc/...
         script = re.sub(r"/(?:etc|rom|sys|proc|sbin|tmp|var/run)/", r".\g<0>", script)
 
@@ -379,6 +411,32 @@ esac
             self.assertEqual(out.get("wireless.default_radio1.uapsd"), "0", board)
             self.assertNotIn("wireless.default_radio0.dtim_period", out)
             self.assertNotIn("wireless.default_radio0.uapsd", out)
+
+    def test_managed_mlo_stamp_requires_success_and_is_independent_of_old_stamps(self):
+        kv = {
+            "system.@system[0].g100s_wifi_mesh_init": "1",
+            "system.@system[0].g100s_wifi_lowlat_v213": "1",
+            "wireless.zte_wifi7_mlo.zte_owner": "zte-wifi7-v2",
+        }
+        stamp = "system.@system[0].g100s_wifi_mlo_lowlat_v221"
+        run, _, _, _, root, run_with_rc = self.make_96_mesh_env(kv)
+        calls = root / "wifi7.calls"
+        failures = [
+            {"MIGRATE_RC": "1"},
+            {"MIGRATE_REPLY": '{"ok":false,"error":"unknown command"}'},
+            {"MIGRATE_REPLY": '{"ok":"true"}'},
+            {"MIGRATE_REPLY": '{"nested":{"ok":true}}'},
+            {"MIGRATE_REPLY": "invalid"},
+            {"MIGRATE_REPLY": ""},
+        ]
+        for case in failures:
+            with self.subTest(case=case):
+                rc, failed = run_with_rc(case)
+                self.assertNotEqual(rc, 0)
+                self.assertNotIn(stamp, failed)
+        self.assertEqual(run()[stamp], "1")
+        self.assertEqual(run()[stamp], "1")
+        self.assertEqual(calls.read_text().splitlines(), ["migrate-lowlat"] * (len(failures) + 1))
 
     def test_smooth_upgrade_from_v212_and_legacy_v20_profiles(self):
         # 1. Config-preserving upgrade from v2.1.2 (radio1 had 6/5/7/8 & VO/VI timer=4; radio0 unset;
@@ -997,10 +1055,14 @@ esac
                 }
             )
             kv.update(extra)
-            run_once, _, _, _, root, _ = self.make_96_mesh_env(kv)
+            _, _, _, _, root, run_with_rc = self.make_96_mesh_env(kv)
             if install_bk:
                 self.install_mlo_backup(root, kv, owner_override=bad_owner, tamper_manifest=bad_manifest)
-            out = run_once()
+            rc, out = run_with_rc({"MIGRATE_RC": "1"})
+            managed = extra.get("wireless.zte_wifi7_mlo.zte_owner") == "zte-wifi7-v2"
+            self.assertEqual(rc, int(managed), case_name)
+            self.assertEqual((root / "wifi7.calls").exists(), managed, case_name)
+            self.assertNotIn("system.@system[0].g100s_wifi_mlo_lowlat_v221", out)
             self.assertNotIn("wireless.zte_wifi7_mlo.dtim_period", out, case_name)
             self.assertNotIn("wireless.zte_wifi7_mlo.uapsd", out, case_name)
 

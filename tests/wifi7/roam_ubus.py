@@ -52,6 +52,7 @@ struct blobmsg_policy { const char *name; int type; };
 struct config { const char *iface, *bssid; int mesh;
 #ifdef CONFIG_IEEE80211BE
     bool mld_ap;
+    int dtim_period, wmm_uapsd;
 #endif
 };
 struct driver { const char *name; };
@@ -74,7 +75,7 @@ static int ctx_ref, failures, calls, removed, freed, errors;
 static const char *ifname,*bssid,*ap_state;
 static bool cac_active;
 static int n_if,n_id,n_addr,n_client;
-static unsigned link, is_mld;
+static unsigned link, is_mld, dtim, uapsd;
 static struct blob_attr *params[20];
 static unsigned reason, pref, delay, imminent, abridged_out, timer;
 #define CONFIG_MESH 1
@@ -132,7 +133,11 @@ static void ubus_remove_object(struct ubus_context *c,struct ubus_object *o) {
 #define MAC2STR(addr) (addr)
 #define blobmsg_printf(b,k,fmt,v) do { assert(!strcmp(k,"bssid")); ++n_addr; bssid=(v); } while(0)
 #define blobmsg_add_string(b,k,v) do { if (!strcmp(k,"status")) ap_state=(v); else { assert(!strcmp(k,"ifname")); ++n_if; ifname=(v); } } while(0)
-#define blobmsg_add_u32(b,k,v) do { assert(!strcmp(k,"mld_link_id")); ++n_id; link=(v); } while(0)
+#define blobmsg_add_u32(b,k,v) do { \
+    if (!strcmp(k,"dtim_period")) dtim=(v); \
+    else if (!strcmp(k,"uapsd_advertisement_enabled")) uapsd=(v); \
+    else { assert(!strcmp(k,"mld_link_id")); ++n_id; link=(v); } \
+} while(0)
 #define blobmsg_add_u8(b,k,v) do { if (!strcmp(k,"cac_active")) cac_active=(v); else { assert(!strcmp(k,"mld_sta")); ++n_client; is_mld=(v); } } while(0)
 #define ap_sta_is_mld(h,s) ((h)->conf->mld_ap && (s)->mld)
 #define blobmsg_parse(policy,n,tb,...) memcpy((tb),params,(n)*sizeof(*params))
@@ -188,7 +193,7 @@ int main(void) {
     assert(!ctx_ref && !a.ubus.obj.name);
     cfg.mesh=0;
 #ifdef CONFIG_IEEE80211BE
-    cfg.mld_ap=true;
+    cfg.mld_ap=true; cfg.dtim_period=1; cfg.wmm_uapsd=0;
     struct hostapd_iface high={.state="DFS",.cac_started=true};
     struct hostapd_data b={.conf=&cfg,.driver=&driver,.iface=&high,.mld_link_id=1,.own_addr="second"};
     a.own_addr="first";
@@ -208,9 +213,10 @@ int main(void) {
     assert(!strcmp(a.ubus.obj.name,"hostapd.fixture0"));
     assert(!strcmp(b.ubus.obj.name,"hostapd.fixture0.link1"));
     status(&a); assert(!link && !strcmp(ifname,cfg.iface) && !strcmp(bssid,"first"));
-    assert(!strcmp(ap_state,"ENABLED") && !cac_active);
+    assert(!strcmp(ap_state,"ENABLED") && !cac_active && dtim==1 && !uapsd);
+    cfg.dtim_period=3; cfg.wmm_uapsd=1;
     status(&b); assert(link==1 && !strcmp(ifname,cfg.iface) && !strcmp(bssid,"second"));
-    assert(!strcmp(ap_state,"DFS") && cac_active);
+    assert(!strcmp(ap_state,"DFS") && cac_active && dtim==3 && uapsd==1);
     assert(n_addr==3 && n_if==2 && n_id==2);
     client(&a,&sta); assert(!is_mld);
     sta.mld=true;

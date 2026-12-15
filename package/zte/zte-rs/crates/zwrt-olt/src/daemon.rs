@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bus::{LaserSafetyGuard, Zx279201Bus};
+use crate::bus::{read_fttr_sysfs_status, LaserSafetyGuard, Zx279201Bus};
 use crate::gpon::{
     GPON_BROADCAST_GEM_ID, GPON_EXT_BURST_T3_OPER, GPON_EXT_BURST_T3_SYNC, GPON_MULTICAST_GEM_ID,
 };
@@ -668,7 +668,7 @@ impl OltEngine {
 
     /// Probes the attached UX3326S transceiver (read-only) and returns a live diagnostic snapshot.
     pub fn ux3326_diag_snapshot(&mut self) -> Ux3326DiagSnapshot {
-        let laser_on = self.effective_laser_on();
+        let laser_on = self.effective_laser_state() == Some(true);
         if let Some(ref mut xcvr) = self.ux3326 {
             let spi_ref = self.spi_bus.as_deref();
             return xcvr.probe_readonly(spi_ref, laser_on);
@@ -676,8 +676,8 @@ impl OltEngine {
         Ux3326DiagSnapshot::unavailable(laser_on, false, self.unavailable_gpio6_released())
     }
 
-    fn cached_ux3326_snapshot(&self) -> Ux3326DiagSnapshot {
-        let laser_on = self.effective_laser_on();
+    fn cached_ux3326_snapshot(&self, laser_state: Option<bool>) -> Ux3326DiagSnapshot {
+        let laser_on = laser_state == Some(true);
         if let Some(ref xcvr) = self.ux3326 {
             return xcvr.snapshot(laser_on);
         }
@@ -685,41 +685,26 @@ impl OltEngine {
     }
 
     fn effective_laser_state(&self) -> Option<bool> {
-        if let Some(ref guard) = self.safety_guard {
-            if guard.fttr_status_path().is_some() {
-                return match guard.read_sysfs_status() {
-                    Ok(Some(st)) => {
-                        if st.confirms_laser_off() {
-                            Some(false)
-                        } else if st.confirms_laser_allowed() {
-                            Some(self.laser_enabled)
-                        } else if st.tx_disable == Some(false) {
-                            Some(true)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
+        let status_path = self
+            .safety_guard
+            .as_ref()
+            .and_then(LaserSafetyGuard::fttr_status_path)
+            .or_else(|| self.spi_bus.as_deref()?.fttr_status_path());
+        if let Some(path) = status_path {
+            let st = read_fttr_sysfs_status(path).ok()?;
+            if st.confirms_laser_off() {
+                return Some(false);
             }
+            // stop() revokes software intent even when hardware shutdown fails.
+            return (self.laser_enabled && st.confirms_laser_allowed_for(self.ux3326.as_ref()))
+                .then_some(true);
         }
-        if let Some(ref bus) = self.spi_bus {
-            if let Ok(disabled) = bus.is_laser_disabled_hw() {
-                return Some(!disabled);
-            }
-        }
-        if self.laser_enabled {
-            Some(true)
-        } else {
-            None
-        }
+        // SPI alone can never confirm that the kernel revoked permission.
+        (self.laser_enabled && !self.spi_bus.as_deref()?.is_laser_disabled_hw().ok()?)
+            .then_some(true)
     }
 
-    fn effective_laser_on(&self) -> bool {
-        self.effective_laser_state() == Some(true)
-    }
-
-    /// Transitions the engine immediately to a verified laser-OFF fault state (P0-02).
+    /// Stop on fault without claiming that shutdown succeeded before readback.
     fn enter_fault_safe_off(&mut self, reason: String) -> OltError {
         let stop_res = self.stop();
         let full_reason = match stop_res {
@@ -840,13 +825,13 @@ impl OltEngine {
                     Ok(Some(_)) => {}
                     Ok(None) => {
                         return Err(self.enter_fault_safe_off(
-                            "开光后 UX3326S 标定系数读回异常（未标定态），已立即安全关光"
+                            "开光后 UX3326S 标定系数读回异常（未标定态），已请求关光"
                                 .to_string(),
                         ));
                     }
                     Err(e) => {
                         return Err(self.enter_fault_safe_off(format!(
-                            "开光后 UX3326S DDM 采样失败，已立即安全关光: {}",
+                            "开光后 UX3326S DDM 采样失败，已请求关光: {}",
                             format_olt_error_zh(&e)
                         )));
                     }
@@ -934,13 +919,13 @@ impl OltEngine {
                 Ok(false) => {}
                 Ok(true) => {
                     return Err(self.enter_fault_safe_off(
-                        "运行期监测到 UX3326S 标定完整性异常或掉电复位，已立即安全关光并停机（严禁运行期热写标定）"
+                        "运行期监测到 UX3326S 标定完整性异常或掉电复位，已请求关光并停机（严禁运行期热写标定）"
                             .to_string(),
                     ));
                 }
                 Err(e) => {
                     return Err(self.enter_fault_safe_off(format!(
-                        "运行期 UX3326S 光学通信/全 0xFF 故障监测触发，已立即安全关光并停机: {}",
+                        "运行期 UX3326S 光学通信/全 0xFF 故障监测触发，已请求关光并停机: {}",
                         format_olt_error_zh(&e)
                     )));
                 }
@@ -1346,6 +1331,9 @@ impl OltEngine {
             CliCommand::Diag => Ok(self.diag_json()),
             CliCommand::LaserOff => {
                 self.stop()?;
+                if self.effective_laser_state() != Some(false) {
+                    return Err(OltError::SafetyInterlock("未确认下行激光已关闭".to_string()));
+                }
                 let mut j = JsonWriter::new();
                 j.begin_obj();
                 j.kv_str("操作", "安全关光");
@@ -1461,6 +1449,11 @@ impl OltEngine {
     /// 输出干净中文 OLT 全局状态 JSON 快照。
     pub fn status_json(&self) -> String {
         let laser_state = self.effective_laser_state();
+        let diag = format_diag_with_state(&self.cached_ux3326_snapshot(laser_state), laser_state);
+        self.status_with_diag(laser_state, &diag)
+    }
+
+    fn status_with_diag(&self, laser_state: Option<bool>, diag: &str) -> String {
         let laser_state_code = match laser_state {
             Some(true) => "on",
             Some(false) => "off",
@@ -1484,7 +1477,7 @@ impl OltEngine {
         if let Some(ref reason) = self.fault_state {
             j.kv_str("故障原因", reason);
         }
-        j.kv_bool("下行激光已开启", laser_state == Some(true));
+        j.kv_opt_bool("下行激光已开启", laser_state);
         j.kv_str("激光状态", laser_state_code);
         j.kv_bool("激光状态已知", laser_state.is_some());
         j.kv_bool("免厂商白名单", true);
@@ -1502,8 +1495,7 @@ impl OltEngine {
                 .count() as u64,
         );
         j.kv_u64("当前活跃告警数", self.policy.active_alarms().len() as u64);
-        let diag_raw = format_ux3326_diag_json(&self.cached_ux3326_snapshot());
-        j.kv_raw_json("光模块", &diag_raw);
+        j.kv_raw_json("光模块", diag);
         j.end_obj();
         j.finish()
     }
@@ -1511,13 +1503,14 @@ impl OltEngine {
     /// 输出 UX3326S 光模块实时诊断 JSON（与 `status["光模块"]` 同结构）。
     pub fn diag_json(&mut self) -> String {
         let snap = self.ux3326_diag_snapshot();
-        format_ux3326_diag_json(&snap)
+        format_diag_with_state(&snap, self.effective_laser_state())
     }
 
     /// 构建 `serve` 运行态原子快照 JSON（`/var/run/zwrt-olt/state.json`）。
     pub fn serve_state_json(&self, running: bool, updated_at: u64) -> String {
-        let diag = format_ux3326_diag_json(&self.cached_ux3326_snapshot());
-        let status = self.status_json();
+        let laser_state = self.effective_laser_state();
+        let diag = format_diag_with_state(&self.cached_ux3326_snapshot(laser_state), laser_state);
+        let status = self.status_with_diag(laser_state, &diag);
         let onus = self.onus_json();
         let alarms = self.alarms_json(false);
         let policy = self.policy_json();
@@ -2686,6 +2679,11 @@ pub fn format_olt_error_zh(err: &OltError) -> String {
 
 /// Formats a [`Ux3326DiagSnapshot`] into the exact `diag` / `status["光模块"]` JSON contract.
 pub fn format_ux3326_diag_json(snap: &Ux3326DiagSnapshot) -> String {
+    // A stand-alone diagnostic snapshot has no interlock readback proving OFF.
+    format_diag_with_state(snap, snap.laser_on.then_some(true))
+}
+
+fn format_diag_with_state(snap: &Ux3326DiagSnapshot, laser_state: Option<bool>) -> String {
     let mut j = JsonWriter::new();
     j.begin_obj();
     j.kv_str("光模块型号", snap.model);
@@ -2693,7 +2691,7 @@ pub fn format_ux3326_diag_json(snap: &Ux3326DiagSnapshot) -> String {
     j.kv_bool("gpio6已释放", snap.gpio6_released);
     j.kv_bool("初始化校验通过", snap.init_verified);
     j.kv_bool("掉电复位告警", snap.brownout_alarm);
-    j.kv_bool("激光已开启", snap.laser_on);
+    j.kv_opt_bool("激光已开启", laser_state);
     j.kv_bool("标定已加载", snap.cal_loaded);
     j.kv_opt_f64("发射光功率dBm", snap.tx_power_dbm);
     j.kv_opt_f64("接收光功率dBm", snap.rx_power_dbm);
@@ -3006,6 +3004,13 @@ impl JsonWriter {
         self.buf.push_str(raw);
         if let Some(flag) = self.need_comma.last_mut() {
             *flag = true;
+        }
+    }
+
+    fn kv_opt_bool(&mut self, k: &str, v: Option<bool>) {
+        match v {
+            Some(v) => self.kv_bool(k, v),
+            None => self.kv_raw_json(k, "null"),
         }
     }
 
@@ -3323,11 +3328,16 @@ mod tests {
             0
         );
 
-        // Explicit laser-off CLI subcommand
+        // Only a confirmed kernel readback can turn shutdown into an OFF report.
+        assert!(engine.execute_cli(&["laser-off"]).is_err());
+        fs::write(&state_path, "tx_disable=1 laser_allowed=0\n").unwrap();
+        let guard = engine.safety_guard.take().unwrap();
+        engine.safety_guard = Some(guard.with_fttr_status_path(Some(state_path.clone())));
         let loff = engine.execute_cli(&["laser-off"]).unwrap();
         assert!(loff.contains("\"操作\":\"安全关光\""));
         assert!(loff.contains("\"下行激光已开启\":false"));
         assert!(loff.contains("\"gpio6已释放\":false"));
+        fs::remove_file(&state_path).unwrap();
     }
 
     #[test]
@@ -3387,6 +3397,64 @@ mod tests {
         assert!(status.contains("\"下行激光已开启\":false"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_shutdown_never_reports_off_while_permission_is_asserted() {
+        let spi = Arc::new(InMemoryBus::new_zx279201());
+        let path = std::env::temp_dir().join(format!("zwrt_olt_stuck_{}", std::process::id()));
+        let guard = LaserSafetyGuard::arm(spi.clone(), 0, None, None)
+            .unwrap()
+            .with_fttr_status_path(Some(path.clone()));
+        let hal = Box::new(GponMacHal::new(spi.clone(), PonFamily::Gpon).unwrap());
+        let policy = MonitoringPolicy::new(
+            PolicyConfig::transparent(),
+            Box::new(MemoryFttrSysfs::new()),
+        );
+        let xcvr = Ux3326Transceiver::new(
+            Arc::new(MockUx3326I2c::with_gpio6_bus(spi.clone())),
+            Some(make_test_cal()),
+        )
+        .with_sleep_enabled(false);
+        let mut engine = OltEngine::new(0, hal, Box::new(DummyOmci), policy)
+            .with_ux3326(xcvr, Some(spi.clone()))
+            .with_safety_guard(guard);
+        let active = "ready=1 pon_abs=1 bob_reset_n=1 tx_disable=0 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1";
+        fs::write(&path, active).unwrap();
+        spi.set_laser_allowed(true);
+        engine.start(true).unwrap();
+        assert_eq!(engine.effective_laser_state(), Some(true));
+        assert!(engine.stop().is_err());
+        assert!(!engine.is_laser_enabled());
+        let sfp = active.replace("pon_abs=1", "pon_abs=0");
+        for raw in [
+            active,
+            sfp.as_str(),
+            "tx_disable=1 laser_allowed=1",
+            "tx_disable=0 laser_allowed=0",
+            "tx_disable=1",
+            "laser_allowed=0",
+        ] {
+            fs::write(&path, raw).unwrap();
+            let status = engine.serve_state_json(false, 1);
+            assert!(status.contains("\"激光状态\":\"unknown\""));
+            assert!(status.contains("\"激光状态已知\":false"));
+            assert!(status.contains("\"下行激光已开启\":null"));
+            assert!(status.contains("\"激光已开启\":null"));
+            assert!(!status.contains("\"激光已开启\":false"));
+        }
+        fs::write(&path, "tx_disable=1 laser_allowed=0").unwrap();
+        assert_eq!(engine.effective_laser_state(), Some(false));
+        assert!(engine.status_json().contains("\"激光状态\":\"off\""));
+
+        // Passive status/diag commands have the Linux bus but no armed guard.
+        engine.safety_guard = None;
+        engine.spi_bus = Some(Arc::new(crate::bus::LinuxSpiBus::new(
+            path.with_extension("unused"), None, Some(path.clone()),
+        )));
+        assert_eq!(engine.effective_laser_state(), Some(false));
+        fs::remove_file(&path).unwrap();
+        assert_eq!(engine.effective_laser_state(), None);
     }
 
     #[test]
@@ -3518,7 +3586,8 @@ mod tests {
         let st = engine.status_json();
         assert!(st.contains("\"故障状态\":true"));
         assert!(st.contains("\"运行状态\":\"failed\""));
-        assert!(st.contains("\"下行激光已开启\":false"));
+        assert!(st.contains("\"激光状态\":\"unknown\""));
+        assert!(st.contains("\"下行激光已开启\":null"));
 
         // Further ranging ticks stay blocked until controlled reinitialization!
         assert!(matches!(

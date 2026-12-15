@@ -40,7 +40,7 @@ void mt7996_zte_woe_vif_update(struct mt7996_dev *dev,
 			       const u8 *bssid, bool valid);
 void mt7996_zte_woe_vif_remove(struct mt7996_dev *dev,
 			       struct ieee80211_vif *vif, u8 band_idx);
-void mt7996_zte_woe_sta_update(struct mt7996_dev *dev,
+int mt7996_zte_woe_sta_update(struct mt7996_dev *dev,
 			       struct ieee80211_vif *vif,
 			       struct ieee80211_sta *sta, bool valid);
 void mt7996_zte_woe_ba_start(struct mt7996_dev *dev,
@@ -132,10 +132,11 @@ static inline void mt7996_zte_woe_vif_remove(struct mt7996_dev *dev,
 	(void)vif;
 	(void)band_idx;
 }
-static inline void mt7996_zte_woe_sta_update(struct mt7996_dev *dev,
+static inline int mt7996_zte_woe_sta_update(struct mt7996_dev *dev,
 					     struct ieee80211_vif *vif,
 					     struct ieee80211_sta *sta, bool valid)
 {
+	return -EOPNOTSUPP;
 }
 static inline void mt7996_zte_woe_ba_start(struct mt7996_dev *dev,
 					   struct ieee80211_vif *vif,
