@@ -21,12 +21,10 @@ use zte_sys::libc_ffi::{
 };
 use zte_sys::sysfs::{read_trimmed, resolve_path};
 use zte_sys::uapi_npu::{
+    wan_binding_device, zte_npu_wan_binding_req, ZTE_NPU_CTL_IOC_WAN_BINDING, ZTE_NPU_WAN_BIND_F_FLUSH,
     zte_npu_wan_ports_req, ZTE_NPU_CTL_DEV_PATH, ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS,
     ZTE_NPU_CTL_VERSION, ZTE_NPU_WAN_MAX_PORTS, ZTE_NPU_WAN_OP_SYNC,
 };
-
-pub const FLUSH_WANID_DBG_PATH: &str = "/sys/kernel/debug/zx279133-np/flush_wanid";
-pub const FLOWS_DBG_ALT_PATH: &str = "/sys/kernel/debug/zx279133-flows-19000000.ethernet";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WanHealthState {
@@ -83,6 +81,8 @@ pub struct ZcamFlushResult {
     pub debugfs_flushed: bool,
     pub debugfs_path: Option<String>,
     pub ioctl_synced: bool,
+    pub wanid_mask: u32,
+    pub flushed: u32,
     pub message: String,
 }
 
@@ -321,11 +321,11 @@ impl MultiWanController {
         allow_hw_flush: bool,
     ) -> Option<ZcamFlushResult> {
         let cfg_clone = self.cfg.clone();
-        let (changed, went_down, wan_id) = {
+        let (changed, went_down) = {
             let w = self.wans.get_mut(wan_index)?;
             let prev = w.state;
             let ch = w.record_probe(ok, rtt_us, &cfg_clone, now_ms);
-            (ch, prev.is_healthy() && w.state == WanHealthState::Down, w.cfg.wan_id)
+            (ch, prev.is_healthy() && w.state == WanHealthState::Down)
         };
 
         let new_primary = match self.compute_route_plan() {
@@ -336,6 +336,9 @@ impl MultiWanController {
             DefaultRoutePlan::None => None,
         };
 
+        let previous = self.wans.iter().position(|w| {
+            self.active_primary.as_deref() == Some(w.cfg.name.as_str())
+        });
         let switched = new_primary != self.active_primary;
         if switched {
             self.active_primary = new_primary;
@@ -349,14 +352,26 @@ impl MultiWanController {
                 .filter(|w| w.cfg.enabled && w.state.is_healthy())
                 .map(|w| w.cfg.ifname.clone())
                 .collect();
-            let res = flush_wanid_zcam(wan_id, &active_ifnames);
-            if let Some(w) = self.wans.get_mut(wan_index) {
-                w.zcam_flushes = w.zcam_flushes.saturating_add(1);
-            }
+            // On failback invalidate the former route, never the new primary.
+            let idx = if went_down { wan_index } else { previous? };
+            let res = self.flush_binding(idx, &active_ifnames);
             self.last_flush = Some(res.clone());
             return Some(res);
         }
         None
+    }
+
+    fn flush_binding(&mut self, idx: usize, active: &[String]) -> ZcamFlushResult {
+        let target = &self.wans[idx].cfg;
+        let shared = self.wans.iter().enumerate().any(|(i, w)| {
+            i != idx && w.cfg.enabled
+                && wan_binding_device(&w.cfg.ifname) == wan_binding_device(&target.ifname)
+        });
+        let result = flush_wan_device(target.wan_id, (!shared).then_some(target.ifname.as_str()), active);
+        if result.flushed > 0 {
+            self.wans[idx].zcam_flushes = self.wans[idx].zcam_flushes.saturating_add(1);
+        }
+        result
     }
 
     /// Run one full concurrent active probe sweep across all enabled WANs (<500ms budget).
@@ -380,15 +395,13 @@ impl MultiWanController {
             if carrier == Some(false) {
                 let changed = self.wans[idx].force_link_down(now);
                 if changed && allow_hw_flush {
-                    let wan_id = self.wans[idx].cfg.wan_id;
                     let active: Vec<String> = self
                         .wans
                         .iter()
                         .filter(|w| w.cfg.enabled && w.state.is_healthy())
                         .map(|w| w.cfg.ifname.clone())
                         .collect();
-                    let res = flush_wanid_zcam(wan_id, &active);
-                    self.wans[idx].zcam_flushes = self.wans[idx].zcam_flushes.saturating_add(1);
+                    let res = self.flush_binding(idx, &active);
                     self.last_flush = Some(res);
                 }
                 results.push((
@@ -678,88 +691,85 @@ impl MultiWanController {
 }
 
 // ============================================================================
-// Per-`wanid` ZCAM Flush Hook (debugfs + /dev/zx279133-ctl fallback)
+// Logical interfaces and dynamically allocated hardware profile slots are
+// different namespaces. No numeric or global debugfs fallback is safe.
 // ============================================================================
 
+/// Compatibility for callers that only have a logical number: sync roles only.
 pub fn flush_wanid_zcam(wan_id: u32, active_wan_ifnames: &[String]) -> ZcamFlushResult {
-    let mut debugfs_flushed = false;
-    let mut debugfs_path = None;
-    let mut msgs = Vec::new();
+    flush_wan_device(wan_id, None, active_wan_ifnames)
+}
 
-    // Primary hook: /sys/kernel/debug/zx279133-np/flush_wanid
-    let primary = resolve_path(FLUSH_WANID_DBG_PATH);
-    let payload = format!("{wan_id}\n");
-    if primary.exists() {
-        match fs::write(&primary, &payload) {
-            Ok(()) => {
-                debugfs_flushed = true;
-                debugfs_path = Some(primary.to_string_lossy().into_owned());
-                msgs.push(format!("flushed wan_id={wan_id} via {}", primary.display()));
-            }
-            Err(e) => {
-                msgs.push(format!("debugfs write failed ({}): {e}", primary.display()));
-            }
-        }
-    } else {
-        // Alternate flows debugfs control file if present
-        let alt = resolve_path(FLOWS_DBG_ALT_PATH);
-        if alt.exists() {
-            let cmd = format!("flush_wanid {wan_id}\n");
-            if fs::write(&alt, &cmd).is_ok() {
-                debugfs_flushed = true;
-                debugfs_path = Some(alt.to_string_lossy().into_owned());
-                msgs.push(format!("flushed wan_id={wan_id} via {}", alt.display()));
-            }
-        }
-    }
-
-    // Also synchronize active healthy WAN ports via /dev/zx279133-ctl ioctl
-    let mut ioctl_synced = false;
-    let dev_path = resolve_path(ZTE_NPU_CTL_DEV_PATH);
-    if dev_path.exists() {
-        let dev_str = dev_path.to_string_lossy();
-        if let Ok(fd) = open_path(&dev_str, O_RDWR, 0) {
-            let mut req = zte_npu_wan_ports_req {
-                version: ZTE_NPU_CTL_VERSION,
-                op: ZTE_NPU_WAN_OP_SYNC,
-                wan_enable: u32::from(!active_wan_ifnames.is_empty()),
-                ..Default::default()
-            };
-            let mut count = 0usize;
-            for name in active_wan_ifnames.iter().take(ZTE_NPU_WAN_MAX_PORTS) {
-                copy_str_to_buf(&mut req.ifnames[count], name);
-                count += 1;
-            }
-            req.count = count as u32;
-            match ioctl_ptr(fd, ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS, &mut req) {
-                Ok(_) => {
-                    ioctl_synced = true;
-                    msgs.push(format!(
-                        "synced {} active WAN port(s) via ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS",
-                        count
-                    ));
-                }
-                Err(e) => {
-                    msgs.push(format!("ctl ioctl sync failed: {e}"));
-                }
-            }
-            unsafe { close(fd) };
-        }
-    }
-
-    if msgs.is_empty() {
-        msgs.push(format!(
-            "no ZX279133 flush hook present in current environment for wan_id={wan_id}"
-        ));
-    }
-
-    ZcamFlushResult {
+pub fn flush_wan_device(
+    wan_id: u32,
+    device: Option<&str>,
+    active_wan_ifnames: &[String],
+) -> ZcamFlushResult {
+    let mut result = ZcamFlushResult {
         wan_id,
-        debugfs_flushed,
-        debugfs_path,
-        ioctl_synced,
-        message: msgs.join("; "),
+        debugfs_flushed: false,
+        debugfs_path: None,
+        ioctl_synced: false,
+        wanid_mask: 0,
+        flushed: 0,
+        message: "当前系统未提供线路加速控制".to_owned(),
+    };
+    let path = resolve_path(ZTE_NPU_CTL_DEV_PATH);
+    let Ok(fd) = open_path(&path.to_string_lossy(), O_RDWR, 0) else {
+        return result;
+    };
+    let binding = device.and_then(wan_binding_device).and_then(|(base, vlan_id)| {
+        let ifindex = read_trimmed(&format!("/sys/class/net/{base}/ifindex"))?
+            .parse::<u32>().ok()?;
+        (ifindex > 0 && ifindex <= i32::MAX as u32).then_some(zte_npu_wan_binding_req {
+            version: ZTE_NPU_CTL_VERSION,
+            flags: ZTE_NPU_WAN_BIND_F_FLUSH,
+            ifindex,
+            vlan_id,
+            ..Default::default()
+        })
+    });
+    if let Some(mut req) = binding {
+        result.message = match ioctl_ptr(fd, ZTE_NPU_CTL_IOC_WAN_BINDING, &mut req) {
+            Ok(_) => {
+                result.wanid_mask = req.wanid_mask;
+                result.flushed = req.flushed;
+                format!("已清理 {} 条加速记录", req.flushed)
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(zte_sys::libc_ffi::ENOTTY | zte_sys::libc_ffi::EOPNOTSUPP)) =>
+                "当前系统仅支持更新线路角色".to_owned(),
+            Err(_) => "线路加速记录未能全部清理".to_owned(),
+        };
+    } else {
+        result.message = "无法唯一确定线路，已跳过定向清理".to_owned();
     }
+
+    let mut req = zte_npu_wan_ports_req {
+        version: ZTE_NPU_CTL_VERSION,
+        op: ZTE_NPU_WAN_OP_SYNC,
+        ..Default::default()
+    };
+    let mut ports = Vec::new();
+    for name in active_wan_ifnames {
+        let Some((base, _)) = wan_binding_device(name) else {
+            // Do not send a partial topology which could demote a live port.
+            unsafe { close(fd) };
+            return result;
+        };
+        if !ports.contains(&base) {
+            ports.push(base);
+        }
+    }
+    if ports.len() <= ZTE_NPU_WAN_MAX_PORTS {
+        for (slot, name) in req.ifnames.iter_mut().zip(&ports) {
+            copy_str_to_buf(slot, name);
+        }
+        req.count = ports.len() as u32;
+        req.wan_enable = u32::from(!ports.is_empty());
+        result.ioctl_synced = ioctl_ptr(fd, ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS, &mut req).is_ok();
+    }
+    unsafe { close(fd) };
+    result
 }
 
 // ============================================================================

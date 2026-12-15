@@ -17,7 +17,7 @@ use crate::config::{
     load_config, BridgeCfg, ConfigWatcher, NetConfig, WanCfg, WanProto, DEFAULT_CONFIG_PATH,
     DEFAULT_STATE_PATH,
 };
-use crate::multiwan::{flush_wanid_zcam, probe_target, MultiWanController, WanHealthState};
+use crate::multiwan::{flush_wan_device, probe_target, MultiWanController, WanHealthState};
 use crate::netlink::{
     format_mac, ioctl_bridge_del_if, ioctl_ifindex, ipv4_broadcast, RtNetlinkSocket,
 };
@@ -651,7 +651,10 @@ fn cmd_flush_wan(
 
     let mut results = Vec::new();
     for id in wan_ids {
-        results.push(flush_wanid_zcam(id, &active_ifnames));
+        let target = cfg.wans.iter().find(|w| w.wan_id == id).filter(|target| {
+            !cfg.wans.iter().any(|w| w.enabled && w.wan_id != id && w.ifname == target.ifname)
+        });
+        results.push(flush_wan_device(id, target.map(|w| w.ifname.as_str()), &active_ifnames));
     }
 
     if json_mode {
@@ -663,6 +666,8 @@ fn cmd_flush_wan(
             w.kv_bool("debugfs_flushed", r.debugfs_flushed);
             w.kv_opt_str("debugfs_path", r.debugfs_path.as_deref());
             w.kv_bool("ioctl_synced", r.ioctl_synced);
+            w.kv_u64("wanid_mask", r.wanid_mask as u64);
+            w.kv_u64("flushed", r.flushed as u64);
             w.kv_str("message", &r.message);
             w.end_obj();
         }
@@ -672,8 +677,7 @@ fn cmd_flush_wan(
         for r in &results {
             let _ = writeln!(
                 out,
-                "flush-wan id={}: debugfs={} ioctl={} ({})",
-                r.wan_id, r.debugfs_flushed, r.ioctl_synced, r.message
+                "线路 {}：{}", r.wan_id, r.message
             );
         }
     }
@@ -1396,13 +1400,14 @@ mod tests {
         assert_eq!(ctrl.wans[1].state, WanHealthState::Up);
         assert_eq!(ctrl.active_primary.as_deref(), Some("wan0"));
 
-        // 3 consecutive probe failures on wan0 within 450ms -> switches to wan1 + flushes ZCAM wan_id=0!
+        // 3 consecutive probe failures on wan0 within 450ms -> switches to wan1 without guessing a hardware slot.
         assert!(ctrl.apply_probe_result(0, false, 0, 1150, true).is_none());
         assert!(ctrl.apply_probe_result(0, false, 0, 1300, true).is_none());
         let flush = ctrl.apply_probe_result(0, false, 0, 1450, true).unwrap();
         assert_eq!(flush.wan_id, 0);
-        assert!(flush.debugfs_flushed);
-        assert_eq!(fs::read_to_string(&flush_file).unwrap(), "0\n");
+        assert!(!flush.debugfs_flushed);
+        assert_eq!(flush.flushed, 0);
+        assert_eq!(fs::read_to_string(&flush_file).unwrap(), "");
         assert_eq!(ctrl.wans[0].state, WanHealthState::Down);
         assert_eq!(ctrl.active_primary.as_deref(), Some("wan1"));
         assert_eq!(ctrl.total_switches, 1);
@@ -1412,7 +1417,7 @@ mod tests {
         ctrl.write_state_atomic(&state_file).unwrap();
         let json = fs::read_to_string(&state_file).unwrap();
         assert!(json.contains("\"active_primary\":\"wan1\""));
-        assert!(json.contains("\"zcam_flushes\":1"));
+        assert!(json.contains("\"zcam_flushes\":0"));
 
         // Switch mode to Balanced and recover wan0 -> ECMP multipath plan
         ctrl.cfg.mode = MultiWanMode::Balanced;
@@ -1699,8 +1704,8 @@ fail_threshold = 3
             ),
             0
         );
-        assert!(String::from_utf8(out2).unwrap().contains("\"debugfs_flushed\":true"));
-        assert_eq!(fs::read_to_string(dbg_dir.join("flush_wanid")).unwrap(), "1\n");
+        assert!(String::from_utf8(out2).unwrap().contains("\"debugfs_flushed\":false"));
+        assert_eq!(fs::read_to_string(dbg_dir.join("flush_wanid")).unwrap(), "");
 
         // Live TCP probe via CLI wan-probe --target
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

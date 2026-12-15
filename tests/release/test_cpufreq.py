@@ -63,6 +63,27 @@ start
         self.assertEqual(self.invoke("userspace", "", "688128").returncode, 0)
         self.assertEqual((self.read("governor"), self.read("setspeed")), ("userspace", "688128"))
 
+    def test_readback_only_accepts_the_active_thermal_ceiling(self):
+        code = SERVICE.read_text().replace("/sys/class/thermal/", "./")
+        cdev = self.prefix / "cooling_device7"
+        cdev.mkdir()
+        (cdev / "type").write_text("cpufreq-cpu0")
+        (cdev / "max_state").write_text("5")
+        def verify(state, actual, desired="1200000"):
+            (cdev / "cur_state").write_text(str(state))
+            (self.policy / "scaling_max_freq").write_text(str(actual))
+            result = subprocess.run(
+                ["sh", "-c", code + '\nverify_freq ./policy0/scaling_max_freq "$1"', "sh", desired],
+                cwd=self.prefix, capture_output=True)
+            return result.returncode
+        for state, freq in ((1, 1100000), (3, 900000), (4, 688128), (5, 500000)):
+            self.assertEqual(verify(state, freq), 0)
+        for state, freq in ((0, 900000), (2, 1000000), (3, 500000), (5, 900000)):
+            self.assertNotEqual(verify(state, freq), 0)
+        self.assertNotEqual(verify(3, 900000, "688128"), 0)
+        (cdev / "type").write_text("fan")
+        self.assertNotEqual(verify(3, 900000), 0)
+
     def test_invalid_values_do_not_apply(self):
         for gov, mn, mx in (
             ("absent", "", "900000"),

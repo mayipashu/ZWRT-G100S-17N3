@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use zte_sys::libc_ffi::{ioctl_ptr, OwnedFd, O_CLOEXEC, O_RDONLY, O_RDWR};
 use zte_sys::uapi_npu::{
+    zte_npu_wan_binding_req, ZTE_NPU_CTL_IOC_WAN_BINDING, ZTE_NPU_WAN_BIND_F_FLUSH,
     zte_npu_client_req, zte_npu_clients_resp, zte_npu_qos_op_req, zte_npu_qos_status,
     zte_npu_tun_op_req, zte_npu_wan_ports_req, ZTE_NPU_CTL_DEV_PATH,
     ZTE_NPU_CTL_IOC_GET_CLIENTS, ZTE_NPU_CTL_IOC_GET_QOS_STATUS, ZTE_NPU_CTL_IOC_QOS_OP,
@@ -70,6 +71,9 @@ pub fn resolve_root_path(root: Option<&Path>, abs_path: &str) -> PathBuf {
 ///
 /// All error returns are positive POSIX `errno` values (e.g. `ENOENT`, `EOPNOTSUPP`).
 pub trait NpuCtl {
+    fn wan_binding(&self, _req: &mut zte_npu_wan_binding_req) -> Result<(), i32> {
+        Err(zte_sys::libc_ffi::ENOTTY)
+    }
     fn get_qos_status(&self, st: &mut zte_npu_qos_status) -> Result<(), i32>;
     fn qos_op(&self, req: &mut zte_npu_qos_op_req) -> Result<(), i32>;
     fn tun_op(&self, req: &mut zte_npu_tun_op_req, writable: bool) -> Result<(), i32>;
@@ -123,6 +127,11 @@ impl LinuxNpuCtl {
 }
 
 impl NpuCtl for LinuxNpuCtl {
+    fn wan_binding(&self, req: &mut zte_npu_wan_binding_req) -> Result<(), i32> {
+        let write = req.flags & ZTE_NPU_WAN_BIND_F_FLUSH != 0;
+        self.call(ZTE_NPU_CTL_IOC_WAN_BINDING, req, write)
+    }
+
     fn get_qos_status(&self, st: &mut zte_npu_qos_status) -> Result<(), i32> {
         self.call(ZTE_NPU_CTL_IOC_GET_QOS_STATUS, st, false)
     }

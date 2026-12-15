@@ -10,6 +10,27 @@ get_config() {
 	config_get maxfreq "$1" maxfreq
 }
 
+# cpufreq reports effective limits, not the saved user request. Only accept
+# a smaller readback if it is the exact current thermal ceiling of policy0.
+verify_freq() {
+	local actual expected="$2" cdev state
+	actual="$(cat "$1")" || return 1
+	[ "$actual" = "$expected" ] && return 0
+	case "$1" in */policy0/scaling_*_freq) ;; *) return 1;; esac
+	case "$actual" in ''|*[!0-9]*) return 1;; esac
+	[ "$actual" -lt "$expected" ] || return 1
+	for cdev in /sys/class/thermal/cooling_device*; do
+		[ -r "$cdev/type" ] || continue
+		[ "$(cat "$cdev/type")" = cpufreq-cpu0 ] || continue
+		[ "$(cat "$cdev/max_state")" = 5 ] || continue
+		state="$(cat "$cdev/cur_state")" || continue
+		case "$state:$actual" in
+			1:1100000|3:900000|4:688128|5:500000) return 0 ;;
+		esac
+	done
+	return 1
+}
+
 apply_policy() {
 	local policy="$1" available avail_freqs cur_min cur_max eff_min eff_max
 	[ -d "$policy" ] || return 1
@@ -45,19 +66,19 @@ apply_policy() {
 
 	if [ -n "$maxfreq" ] && [ "$maxfreq" -gt "$cur_max" ]; then
 		printf '%s\n' "$maxfreq" > "$policy/scaling_max_freq" || return 1
-		[ "$(cat "$policy/scaling_max_freq")" = "$maxfreq" ] || return 1
+		verify_freq "$policy/scaling_max_freq" "$maxfreq" || return 1
 		if [ -n "$minfreq" ]; then
 			printf '%s\n' "$minfreq" > "$policy/scaling_min_freq" || return 1
-			[ "$(cat "$policy/scaling_min_freq")" = "$minfreq" ] || return 1
+			verify_freq "$policy/scaling_min_freq" "$minfreq" || return 1
 		fi
 	else
 		if [ -n "$minfreq" ]; then
 			printf '%s\n' "$minfreq" > "$policy/scaling_min_freq" || return 1
-			[ "$(cat "$policy/scaling_min_freq")" = "$minfreq" ] || return 1
+			verify_freq "$policy/scaling_min_freq" "$minfreq" || return 1
 		fi
 		if [ -n "$maxfreq" ]; then
 			printf '%s\n' "$maxfreq" > "$policy/scaling_max_freq" || return 1
-			[ "$(cat "$policy/scaling_max_freq")" = "$maxfreq" ] || return 1
+			verify_freq "$policy/scaling_max_freq" "$maxfreq" || return 1
 		fi
 	fi
 

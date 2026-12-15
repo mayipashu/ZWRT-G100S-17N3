@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use zte_sys::libc_ffi::{copy_str_to_buf, cstr_from_buf};
 use zte_sys::uapi_npu::{
+    wan_binding_device, zte_npu_wan_binding_req, ZTE_NPU_WAN_BIND_F_FLUSH,
     zte_npu_wan_ports_req, ZTE_NPU_CTL_VERSION, ZTE_NPU_WAN_MAX_PORTS, ZTE_NPU_WAN_OP_GET,
     ZTE_NPU_WAN_OP_SYNC,
 };
@@ -509,19 +510,8 @@ fn collect_uci_network_devs(
     }
 }
 
-/// Resolves all physical WAN ports from UCI firewall/network + sysfs topology.
-pub fn collect_wan_phys_ports_with(fs_ops: &dyn TopologyFs) -> zte_npu_wan_ports_req {
+fn wan_networks(fs_ops: &dyn TopologyFs, cand_devs: &mut StrSet) -> StrSet {
     let mut wan_nets = StrSet::default();
-    let mut cand_devs = StrSet::default();
-    let mut phys_ports = StrSet::default();
-    let is_dsa = detect_dsa_topology_with(fs_ops);
-
-    let mut req = zte_npu_wan_ports_req {
-        version: ZTE_NPU_CTL_VERSION,
-        op: ZTE_NPU_WAN_OP_SYNC,
-        ..Default::default()
-    };
-
     if let Some(fw_doc) = uci_load_file(fs_ops, "/etc/config/firewall") {
         for s in &fw_doc.sections {
             if s.stype != "zone" {
@@ -542,6 +532,22 @@ pub fn collect_wan_phys_ports_with(fs_ops: &dyn TopologyFs) -> zte_npu_wan_ports
         wan_nets.add("wan6");
     }
 
+    wan_nets
+}
+
+/// Resolves all physical WAN ports from UCI firewall/network + sysfs topology.
+pub fn collect_wan_phys_ports_with(fs_ops: &dyn TopologyFs) -> zte_npu_wan_ports_req {
+    let mut cand_devs = StrSet::default();
+    let mut phys_ports = StrSet::default();
+    let is_dsa = detect_dsa_topology_with(fs_ops);
+
+    let mut req = zte_npu_wan_ports_req {
+        version: ZTE_NPU_CTL_VERSION,
+        op: ZTE_NPU_WAN_OP_SYNC,
+        ..Default::default()
+    };
+
+    let wan_nets = wan_networks(fs_ops, &mut cand_devs);
     if let Some(net_doc) = uci_load_file(fs_ops, "/etc/config/network") {
         for net_name in wan_nets.as_slice() {
             collect_uci_network_devs(fs_ops, &net_doc, net_name, &mut cand_devs);
@@ -591,6 +597,55 @@ pub fn collect_wan_phys_ports() -> zte_npu_wan_ports_req {
     collect_wan_phys_ports_with(&fs_ops)
 }
 
+/// Use the configured L2 name, which survives the disappearance of the
+/// PPP interface on ifdown. Never expand an ambiguous shared link to all
+/// of its sessions. The device index is always resolved at the event.
+fn logical_binding(fs_ops: &dyn TopologyFs, name: &str) -> Option<zte_npu_wan_binding_req> {
+    let networks = wan_networks(fs_ops, &mut StrSet::default());
+    if !networks.as_slice().iter().any(|n| n == name) {
+        return None;
+    }
+    let network = uci_load_file(fs_ops, "/etc/config/network")?;
+    let device = |logical: &str| -> Option<String> {
+        let section = network.sections.iter().find(|s| {
+            s.stype == "interface" && s.name.as_deref() == Some(logical)
+        })?;
+        let dev = uci_get_first(section, "device").or_else(|| uci_get_first(section, "ifname"))?;
+        // Named 802.1q devices need not follow the parent.VID convention.
+        if let Some(vlan) = network.sections.iter().find(|s| {
+            s.stype == "device" && uci_get_first(s, "name") == Some(dev)
+                && uci_get_first(s, "type") == Some("8021q")
+        }) {
+            return Some(format!("{}.{}", uci_get_first(vlan, "ifname")?, uci_get_first(vlan, "vid")?));
+        }
+        Some(dev.to_owned())
+    };
+    let is_dsa = detect_dsa_topology_with(fs_ops);
+    let resolve = |logical: &str| -> Option<(String, u16)> {
+        let dev = device(logical)?;
+        let (base, vlan_id) = wan_binding_device(&dev)?;
+        let mut ports = StrSet::default();
+        resolve_phys_ports_recursive(fs_ops, base, is_dsa, false, 0, &mut ports);
+        let [port] = ports.as_slice() else { return None };
+        Some((port.clone(), vlan_id))
+    };
+    let target = resolve(name)?;
+    if networks.as_slice().iter().any(|n| {
+        n != name && resolve(n).as_ref() == Some(&target)
+    }) {
+        return None;
+    }
+    let (base, vlan_id) = target;
+    let raw = fs_ops.read_bytes(&format!("/sys/class/net/{base}/ifindex"))?;
+    let ifindex = std::str::from_utf8(&raw).ok()?.trim().parse::<u32>().ok()?;
+    (ifindex > 0 && ifindex <= i32::MAX as u32).then_some(zte_npu_wan_binding_req {
+        version: ZTE_NPU_CTL_VERSION,
+        ifindex,
+        vlan_id,
+        ..Default::default()
+    })
+}
+
 /// Core testable `zx279133-wan-ports` runner (`args[0]` = applet name, `args[1..]` = options).
 pub fn run_wan_ports(
     args: &[String],
@@ -599,6 +654,42 @@ pub fn run_wan_ports(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
+    let command = args.get(1).map(String::as_str);
+    if command == Some("--binding") || command == Some("--hotplug") {
+        let event = command == Some("--hotplug");
+        let name = args.get(2).map(String::as_str).unwrap_or("");
+        let mut binding = logical_binding(fs_ops, name);
+        let down = event && args.get(3).map(String::as_str) == Some("ifdown");
+        if let Some(ref mut req) = binding {
+            if down {
+                req.flags = ZTE_NPU_WAN_BIND_F_FLUSH;
+            }
+            match ctl.wan_binding(req) {
+                Ok(()) if !event => {
+                    let _ = writeln!(stdout, "ifindex={} vlan={} wanid_mask={:#010x} matched={}",
+                                     req.ifindex, req.vlan_id, req.wanid_mask, req.matched);
+                    return 0;
+                }
+                Ok(()) => (),
+                Err(zte_sys::libc_ffi::ENOTTY | zte_sys::libc_ffi::EOPNOTSUPP) => {
+                    if !event {
+                        let _ = writeln!(stderr, "当前系统不支持按线路查询加速状态");
+                        return 1;
+                    }
+                }
+                Err(_) => {
+                    let _ = writeln!(stderr, "未能更新线路加速状态");
+                    if !event {
+                        return 1;
+                    }
+                }
+            }
+        } else if !event {
+            let _ = writeln!(stderr, "无法唯一确定外网线路");
+            return 1;
+        }
+        // Old drivers and unresolved links still get the existing role sync.
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--status") {
         let mut req = collect_wan_phys_ports_with(fs_ops);
         req.version = ZTE_NPU_CTL_VERSION;
@@ -713,12 +804,23 @@ mod tests {
 
     #[derive(Default)]
     struct MockCtl {
+        last_binding: RefCell<Option<zte_npu_wan_binding_req>>,
         last_req: RefCell<Option<(zte_npu_wan_ports_req, bool)>>,
         get_reply: RefCell<Option<zte_npu_wan_ports_req>>,
         fail_errno: Option<i32>,
     }
 
     impl NpuCtl for MockCtl {
+        fn wan_binding(&self, req: &mut zte_npu_wan_binding_req) -> Result<(), i32> {
+            *self.last_binding.borrow_mut() = Some(*req);
+            if let Some(errno) = self.fail_errno {
+                return Err(errno);
+            }
+            req.wanid_mask = (1 << 11) | (1 << 26);
+            req.matched = 2;
+            Ok(())
+        }
+
         fn get_qos_status(&self, _st: &mut zte_npu_qos_status) -> Result<(), i32> {
             Ok(())
         }
@@ -750,6 +852,37 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn logical_wan_uses_real_index_and_rejects_shared_aliases() {
+        let root = TempRoot::new("bindings");
+        root.mk_netdev("pon", Some("zx279133-pon"));
+        root.write("sys/class/net/pon/ifindex", b"17\n");
+        root.write("etc/config/network", b"config interface 'wan'\n option device 'pon.41'\n");
+        let fs_ops = root.fs();
+        let bind = logical_binding(&fs_ops, "wan").unwrap();
+        assert_eq!((bind.ifindex, bind.vlan_id, bind.wanid_mask), (17, 41, 0));
+        assert!(logical_binding(&fs_ops, "lan").is_none());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let ctl = MockCtl::default();
+        let query = svec(&["zx279133-wan-ports", "--binding", "wan"]);
+        assert_eq!(run_wan_ports(&query, &fs_ops, &ctl, &mut out, &mut err), 0);
+        assert!(String::from_utf8(out.clone()).unwrap().contains("wanid_mask=0x04000800"));
+        assert_eq!(ctl.last_binding.borrow().unwrap().flags, 0);
+        let down = svec(&["zx279133-wan-ports", "--hotplug", "wan", "ifdown"]);
+        assert_eq!(run_wan_ports(&down, &fs_ops, &ctl, &mut out, &mut err), 0);
+        assert_eq!(ctl.last_binding.borrow().unwrap().flags, ZTE_NPU_WAN_BIND_F_FLUSH);
+        let legacy = MockCtl { fail_errno: Some(zte_sys::libc_ffi::ENOTTY), ..Default::default() };
+        assert_eq!(run_wan_ports(&down, &fs_ops, &legacy, &mut out, &mut err), 0);
+        assert!(legacy.last_req.borrow().is_some());
+        assert!(err.is_empty());
+        for name in ["../pon", "pon.0", "pon.4095", "pon.2.3", "pon."] {
+            assert!(wan_binding_device(name).is_none());
+        }
+        root.write("etc/config/network", b"config interface 'wan'\n option device 'pon.41'\nconfig interface 'wan6'\n option device 'pon.41'\n");
+        assert!(logical_binding(&fs_ops, "wan").is_none());
     }
 
     #[test]

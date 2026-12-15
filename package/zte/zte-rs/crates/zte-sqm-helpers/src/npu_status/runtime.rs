@@ -691,7 +691,27 @@ fn write_and_verify_sysfs(abs_path: &str, val: &str) -> bool {
     if fs::write(&p, format!("{val}\n")).is_err() {
         return false;
     }
-    read_trimmed(abs_path).as_deref() == Some(val)
+    let Some(actual) = read_trimmed(abs_path) else {
+        return false;
+    };
+    if actual == val {
+        return true;
+    }
+    // A thermal QoS ceiling is reflected in both effective scaling limits.
+    // Never retry against it or persist the temporary limit as user policy.
+    if !abs_path.ends_with("_freq") {
+        return false;
+    }
+    let (Ok(got), Ok(requested)) = (actual.parse::<u32>(), val.parse::<u32>()) else {
+        return false;
+    };
+    got < requested && list_dir_prefixed("/sys/class/thermal", "cooling_device").iter().any(|dir| {
+        read_first_line(&dir.join("type")).as_deref() == Some("cpufreq-cpu0")
+            && read_first_line(&dir.join("max_state")).as_deref() == Some("5")
+            && matches!((read_first_line(&dir.join("cur_state")).as_deref(), got),
+                (Some("1"), 1_100_000) | (Some("3"), 900_000) |
+                (Some("4"), 688_128) | (Some("5"), 500_000))
+    })
 }
 
 pub fn cmd_set_cpufreq(gov: &str, max_arg: &str, min_arg: &str) -> i32 {

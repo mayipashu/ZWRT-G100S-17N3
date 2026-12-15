@@ -3,6 +3,6 @@
 # binds flowtable devices on ifup/ifupdate/ifdown.
 case "$ACTION" in
 ifup|ifdown|ifupdate)
-	/usr/libexec/zx279133-wan-ports
+	/usr/libexec/zx279133-wan-ports --hotplug "$INTERFACE" "$ACTION"
 	;;
 esac

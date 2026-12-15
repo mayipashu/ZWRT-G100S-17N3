@@ -477,6 +477,42 @@ impl Default for zte_npu_tun_op_req {
     }
 }
 
+pub const ZTE_NPU_WAN_BIND_F_FLUSH: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct zte_npu_wan_binding_req {
+    pub version: u32,
+    pub flags: u32,
+    pub ifindex: u32,
+    pub vlan_id: u16,
+    pub pppoe_sid: u16,
+    pub wanid_mask: u32,
+    pub matched: u32,
+    pub flushed: u32,
+    pub reserved: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<zte_npu_wan_binding_req>() == 32);
+
+/// Resolve an exact physical name or a single tagged child; never guess a
+/// hardware slot from the ordering of interfaces in the configuration file.
+pub fn wan_binding_device(name: &str) -> Option<(&str, u16)> {
+    if name.is_empty() || name.len() >= 16 || !name.bytes().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')
+    }) {
+        return None;
+    }
+    match name.split_once('.') {
+        Some((base, tag)) if !base.is_empty() => {
+            let vid = tag.parse::<u16>().ok()?;
+            (1..=4094).contains(&vid).then_some((base, vid))
+        }
+        Some(_) => None,
+        None => Some((name, 0)),
+    }
+}
+
 pub const ZTE_NPU_CTL_IOC_MAGIC: u8 = b'N';
 pub const ZTE_NPU_CTL_IOC_GET_CLIENTS: c_ulong = ior::<zte_npu_clients_resp>(ZTE_NPU_CTL_IOC_MAGIC, 0x01);
 pub const ZTE_NPU_CTL_IOC_SET_CLIENT: c_ulong = iow::<zte_npu_client_req>(ZTE_NPU_CTL_IOC_MAGIC, 0x02);
@@ -488,3 +524,4 @@ pub const ZTE_NPU_CTL_IOC_SQM_SNAP: c_ulong = iowr::<zte_npu_sqm_snap_req>(ZTE_N
 pub const ZTE_NPU_CTL_IOC_SQM_CMD: c_ulong = iow::<zte_npu_sqm_cmd_req>(ZTE_NPU_CTL_IOC_MAGIC, 0x08);
 pub const ZTE_NPU_CTL_IOC_SQM_MAC_SNAP: c_ulong = iowr::<zte_npu_sqm_mac_snap_req>(ZTE_NPU_CTL_IOC_MAGIC, 0x09);
 pub const ZTE_NPU_CTL_IOC_TUN_OP: c_ulong = iowr::<zte_npu_tun_op_req>(ZTE_NPU_CTL_IOC_MAGIC, 0x0a);
+pub const ZTE_NPU_CTL_IOC_WAN_BINDING: c_ulong = iowr::<zte_npu_wan_binding_req>(ZTE_NPU_CTL_IOC_MAGIC, 0x0b);
