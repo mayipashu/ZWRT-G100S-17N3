@@ -31,7 +31,7 @@ function fmtEventTime(ev) {
 
 function formatEventsText(list) {
 	if (!Array.isArray(list) || !list.length)
-		return '暂无 zte-pond 运行事件记录。';
+		return '暂无运行事件记录。';
 	return list.slice(-80).reverse().map(function(ev) {
 		var seq = (ev.sequence !== undefined) ? ('#' + ev.sequence) : (ev.seq !== undefined ? ('#' + ev.seq) : '');
 		var ts = fmtEventTime(ev);
@@ -87,13 +87,6 @@ function copyText(text) {
 			reject(e);
 		}
 	});
-}
-
-function kvRow(label, value) {
-	return E('div', { 'class': 'zont-kv-row' }, [
-		E('span', { 'class': 'zont-kv-k' }, label),
-		E('span', { 'class': 'zont-kv-v zont-mono' }, (value !== null && value !== undefined && value !== '') ? String(value) : '-')
-	]);
 }
 
 function actionRow(title, desc, btnEl) {
@@ -168,7 +161,7 @@ return view.extend({
 	runAction: function(btn, cmd, label) {
 		btn.disabled = true;
 		return api.runAction(cmd).then(function() {
-			api.notify('info', cmd === 'stop' ? '驱动已接受停用请求，物理发光状态未确认。' : label + ' 请求已处理，请刷新概览核对运行状态。');
+			api.notify('info', cmd === 'stop' ? '驱动已接受停用请求，物理发光状态未确认。' : label + ' 请求已处理，请返回网络总览核对运行状态。');
 		}).catch(function(err) {
 			api.notify('error', label + ' 失败：' + (err && err.message ? err.message : String(err)));
 		}).then(function() {
@@ -213,7 +206,7 @@ return view.extend({
 
 		if (!filtered.length) {
 			dom.content(this.eventsWrapEl, E('div', { 'class': 'zont-empty' },
-				list.length ? '当前筛选条件下无匹配运行事件。' : '暂无 zte-pond 运行事件记录。'));
+				list.length ? '当前筛选条件下无匹配运行事件。' : '暂无运行事件记录。'));
 			return;
 		}
 
@@ -222,8 +215,8 @@ return view.extend({
 				E('tr', {}, [
 					E('th', {}, '序号'),
 					E('th', {}, '时间'),
-					E('th', {}, '事件类型'),
-					E('th', {}, '运行详情')
+					E('th', {}, '类型'),
+					E('th', {}, '详情')
 				])
 			]),
 			E('tbody', {}, filtered.map(function(ev, idx) {
@@ -253,7 +246,7 @@ return view.extend({
 
 		if (!filtered.length) {
 			dom.content(this.omciWrapEl, E('div', { 'class': 'zont-empty' },
-				frames.length ? '当前筛选条件下无匹配报文。' : '内核环形缓冲区暂无报文记录。'));
+				frames.length ? '当前筛选条件下无匹配报文。' : '抓包缓冲区暂无报文记录。'));
 			return;
 		}
 
@@ -278,7 +271,7 @@ return view.extend({
 				E('td', {}, String(idx + 1)),
 				E('td', {}, ts),
 				E('td', {}, api.badge(dir === 'RX' ? 'info' : 'muted', dir, false)),
-				E('td', {}, api.badge(f.mic_ok === false ? 'err' : 'muted', f.mic_ok === false ? 'FAIL' : (dir === 'RX' && f.mic_ok === true ? '未报错' : '-'), false)),
+				E('td', {}, api.badge(f.mic_ok === false ? 'err' : 'muted', f.mic_ok === false ? '校验失败' : (dir === 'RX' && f.mic_ok === true ? '正常' : '-'), false)),
 				E('td', {}, tci),
 				E('td', {}, act),
 				E('td', {}, me + ' : ' + eid),
@@ -290,13 +283,13 @@ return view.extend({
 			E('thead', {}, [
 				E('tr', {}, [
 					E('th', {}, '#'),
-					E('th', {}, '单调时钟'),
+					E('th', {}, '时间'),
 					E('th', {}, '方向'),
-					E('th', {}, 'MIC'),
+					E('th', {}, '校验'),
 					E('th', {}, 'TCI'),
 					E('th', {}, '动作'),
-					E('th', {}, '管理实体 (Class : Entity)'),
-					E('th', {}, 'PDU 载荷摘要（点击行展开完整 Hex）')
+					E('th', {}, '管理实体'),
+					E('th', {}, '报文摘要（点击行展开详情）')
 				])
 			]),
 			E('tbody', {}, rows)
@@ -306,8 +299,8 @@ return view.extend({
 			var sel = filtered[this.selectedOmciIdx];
 			this.omciHexEl.style.display = '';
 			dom.content(this.omciHexEl, [
-				E('div', { 'style': 'margin-bottom:4px; font-weight:650;' },
-					'选中帧 #' + (this.selectedOmciIdx + 1) + ' · ' + (sel.me_name || 'ME') + ' (' + sel.class_id + ') · ' + (sel.action_name || sel.action || '-')),
+				E('div', { 'style': 'margin-bottom:4px; font-weight:620;' },
+					'帧 #' + (this.selectedOmciIdx + 1) + ' · ' + (sel.me_name || 'ME') + ' (' + sel.class_id + ') · ' + (sel.action_name || sel.action || '-')),
 				E('div', {}, String(sel.hex || '(空载荷)'))
 			]);
 		}
@@ -338,20 +331,17 @@ return view.extend({
 		return E('div', { 'class': 'zont-card' }, [
 			E('div', { 'class': 'zont-card-head' }, [
 				E('div', { 'class': 'zont-card-head-left' }, [
-					E('div', { 'class': 'zont-kicker' }, 'DOWNSTREAM FTTR MINI-OLT SAFETY CONTROL'),
 					E('h3', { 'class': 'zont-card-title' }, [
-						api.svgIcon('layers', 16),
-						E('span', {}, '下联 FTTR (Mini-OLT) 校准与激光安全控制')
+						api.svgIcon('layers', 18),
+						E('span', {}, '下联 FTTR (Mini-OLT) 安全控制')
 					])
-				]),
-				E('div', { 'class': 'zont-card-head-right' }, [
-					api.pillCta('在概览查看光路与激光状态', L.url('admin', 'ont', 'status'))
 				])
 			]),
+			E('p', { 'class': 'zont-card-sub' }, '管理下联光模块校准、服务启停与 1490nm 下联激光安全开关。'),
 			E('div', { 'class': 'zont-grid-2', 'style': 'margin-bottom:0;' }, [
-				E('div', {}, [
-					actionRow('校准下联 UX3326S 光模块',
-						'从只读 mtd3 分区加载原厂 LUT 校准表，全过程强制保持 1490nm tx_disable=1 关闭激光。',
+				E('div', { 'class': 'zont-action-list' }, [
+					actionRow('校准下联光模块',
+						'从原厂分区加载下联校准表，全过程保持 1490nm 激光关闭。',
 						E('button', {
 							'type': 'button',
 							'class': 'cbi-button cbi-button-neutral',
@@ -359,22 +349,22 @@ return view.extend({
 						}, '执行下联校准')),
 					actionRow('启用下联 Mini-OLT 服务',
 						oemReady
-							? '持久化启用 zte-miniolt 并将 fttr0 动态桥接至 br-lan，启动 1490nm 下联激光。'
-							: '需先通过 SSH 执行 zte-miniolt-ctl import-oem <目录> 导入原厂 ARM32hf 运行库。',
+							? '启用下联服务并将 fttr0 桥接至 br-lan，同时开启 1490nm 下联激光。'
+							: '需先通过命令行导入原厂运行库（zte-miniolt-ctl import-oem <目录>）。',
 						E('button', {
 							'type': 'button',
 							'class': 'cbi-button cbi-button-action',
 							'disabled': oemReady ? null : 'disabled',
 							'click': function(ev) {
 								confirmModal('启用下联 Mini-OLT 服务',
-									'确认开启下联 FTTR Mini-OLT？该操作将使能 1490nm 下联激光并将 fttr0 加入 br-lan 网桥。请确保已连接光纤或防尘帽到位。',
+									'确认开启下联 FTTR Mini-OLT？该操作将开启 1490nm 下联激光并将 fttr0 加入 br-lan 网桥，请确认已接好光纤或防尘帽。',
 									'确认启用', 'cbi-button-action', ev.currentTarget, 'enable');
 							}
 						}, '启用 Mini-OLT'))
 				]),
-				E('div', {}, [
+				E('div', { 'class': 'zont-action-list' }, [
 					actionRow('停用下联 Mini-OLT 服务',
-						'持久化关闭 zte-miniolt 服务、清空 fttr0 GEM 列表并强制拉高硬件 tx_disable=1。',
+						'停用下联服务、清空通道映射并强制关闭 1490nm 激光。',
 						E('button', {
 							'type': 'button',
 							'class': 'cbi-button cbi-button-neutral',
@@ -384,14 +374,14 @@ return view.extend({
 									'确认停用', 'cbi-button-negative', ev.currentTarget, 'disable');
 							}
 						}, '停用 Mini-OLT')),
-					actionRow('紧急关闭下联激光 (Laser-OFF)',
-						'立即向 ZX279201 硬件寄存器写入 tx_disable=1，切断 1490nm 下联发光。',
+					actionRow('紧急关闭下联激光',
+						'立即通过硬件寄存器切断 1490nm 下联激光发射。',
 						E('button', {
 							'type': 'button',
 							'class': 'cbi-button cbi-button-negative',
 							'click': function(ev) {
 								confirmModal('紧急关闭下联 1490nm 激光',
-									'立即硬件关闭下联 1490nm 激光发射器 (tx_disable=1)，确认继续？',
+									'立即硬件关闭下联 1490nm 激光发射器，确认继续？',
 									'立即关激光', 'cbi-button-negative', ev.currentTarget, 'laser-off');
 							}
 						}, '紧急关激光'))
@@ -405,7 +395,6 @@ return view.extend({
 		var status = (res && res[0]) || {};
 		var drv = status.driver || {};
 		var fac = status.factory || {};
-		var opt = status.optical || {};
 		var fttr = status.fttr || {};
 		var minioltCli = (res && res[2]) || null;
 		this.eventsList = parseEvents(res && res[1]);
@@ -416,107 +405,100 @@ return view.extend({
 			E('div', { 'class': 'zont-header-left' }, [
 				E('div', { 'class': 'zont-header-icon' }, [ api.svgIcon('wrench', 20) ]),
 				E('div', {}, [
-					E('div', { 'class': 'zont-kicker' }, 'DIAGNOSTICS · PACKET ANALYZER & MINI-OLT OPS'),
-					E('h2', { 'class': 'zont-header-title' }, '诊断维护与抓包分析'),
+					E('h2', { 'class': 'zont-header-title' }, '诊断维护'),
 					E('div', { 'class': 'zont-header-sub' },
-						'上联光路重注册与校准、原厂 MTD 分区备份、下联 Mini-OLT 安全控制、结构化事件流与报文分析。')
+						'光路控制与校准、原厂分区备份及按需抓包与运行事件排查。')
 				])
-			]),
-			E('div', { 'class': 'zont-header-right' }, [
-				api.pillCta('返回概览', L.url('admin', 'ont', 'status'), 'dark')
 			])
 		]);
 
 		var actionCard = E('div', { 'class': 'zont-card' }, [
 			E('div', { 'class': 'zont-card-head' }, [
 				E('div', { 'class': 'zont-card-head-left' }, [
-					E('div', { 'class': 'zont-kicker' }, 'OPTICAL LINK CONTROL'),
 					E('h3', { 'class': 'zont-card-title' }, [
-						api.svgIcon('fiber', 16),
-						E('span', {}, '上联光路控制与校准操作')
+						api.svgIcon('fiber', 18),
+						E('span', {}, '光路控制与校准')
 					])
-				]),
-				api.badge('info', '即时执行', false)
+				])
 			]),
-			actionRow('重新注册光猫', '请求重新注册，期间会中断光纤业务。',
-				E('button', {
-					'type': 'button',
-					'class': 'cbi-button cbi-button-action',
-					'click': function(ev) { self.runAction(ev.currentTarget, 'register', '重新注册光猫'); }
-				}, '重新注册')),
-			actionRow('重载光猫配置', '将 /etc/config/pon 参数同步至内核驱动与 zte-pond。',
-				E('button', {
-					'type': 'button',
-					'class': 'cbi-button cbi-button-neutral',
-					'click': function(ev) { self.runAction(ev.currentTarget, 'apply', '重载光猫配置'); }
-				}, '重载配置')),
-			actionRow('重新校准 BOSA 光模块', '从原厂校准分区读取校准数据并写入光模块。',
-				E('button', {
-					'type': 'button',
-					'class': 'cbi-button cbi-button-neutral',
-					'click': function(ev) { self.runAction(ev.currentTarget, 'calibrate', '光模块校准'); }
-				}, '执行校准')),
-			actionRow('临时停用光口', '请求停止光口和 zte-pond，可能断网。此操作不修改开机配置。',
-				E('button', {
-					'type': 'button',
-					'class': 'cbi-button cbi-button-negative',
-					'click': function(ev) {
-						var btn = ev.currentTarget;
-						ui.showModal('确认停用光口', [
-							E('p', {}, '请求停用光口可能中断宽带。驱动回执不能证明激光器已停止发光，确定继续？'),
-							E('div', { 'class': 'button-row right' }, [
-								E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-neutral', 'click': ui.hideModal }, '取消'),
-								' ',
-								E('button', {
-									'type': 'button',
-									'class': 'cbi-button cbi-button-negative',
-									'click': function() { ui.hideModal(); self.runAction(btn, 'stop', '停用光口'); }
-								}, '确认停用')
-							])
-						], 'cbi-modal');
-					}
-				}, '停用光口'))
+			E('div', { 'class': 'zont-action-list' }, [
+				actionRow('重新注册光猫', '向局端重新发起光口注册，期间会短暂中断宽带连接。',
+					E('button', {
+						'type': 'button',
+						'class': 'cbi-button cbi-button-action',
+						'click': function(ev) { self.runAction(ev.currentTarget, 'register', '重新注册光猫'); }
+					}, '重新注册')),
+				actionRow('重载配置', '将当前光猫配置重新同步至底层驱动与管理服务。',
+					E('button', {
+						'type': 'button',
+						'class': 'cbi-button cbi-button-neutral',
+						'click': function(ev) { self.runAction(ev.currentTarget, 'apply', '重载光猫配置'); }
+					}, '重载配置')),
+				actionRow('重新校准光模块', '从原厂校准分区重新加载光功率校准参数。',
+					E('button', {
+						'type': 'button',
+						'class': 'cbi-button cbi-button-neutral',
+						'click': function(ev) { self.runAction(ev.currentTarget, 'calibrate', '光模块校准'); }
+					}, '执行校准')),
+				actionRow('临时停用光口', '临时停止光口与拨号服务（不修改开机配置，可能断网）。',
+					E('button', {
+						'type': 'button',
+						'class': 'cbi-button cbi-button-negative',
+						'click': function(ev) {
+							var btn = ev.currentTarget;
+							ui.showModal('确认停用光口', [
+								E('p', {}, '请求停用光口可能中断宽带。驱动回执不能证明激光器已停止发光，确定继续？'),
+								E('div', { 'class': 'button-row right' }, [
+									E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-neutral', 'click': ui.hideModal }, '取消'),
+									' ',
+									E('button', {
+										'type': 'button',
+										'class': 'cbi-button cbi-button-negative',
+										'click': function() { ui.hideModal(); self.runAction(btn, 'stop', '停用光口'); }
+									}, '确认停用')
+								])
+							], 'cbi-modal');
+						}
+					}, '停用光口'))
+			])
 		]);
 
 		var backupCard = E('div', { 'class': 'zont-card' }, [
 			E('div', { 'class': 'zont-card-head' }, [
 				E('div', { 'class': 'zont-card-head-left' }, [
-					E('div', { 'class': 'zont-kicker' }, 'FACTORY MTD PARTITIONS'),
 					E('h3', { 'class': 'zont-card-title' }, [
-						api.svgIcon('shield', 16),
-						E('span', {}, '原厂分区身份与二进制备份')
+						api.svgIcon('shield', 18),
+						E('span', {}, '原厂分区备份与诊断导出')
 					])
-				]),
-				api.badge('muted', fac.param_partition || '分区未上报', false)
+				])
 			]),
-			E('div', { 'class': 'zont-kv-list', 'style': 'margin-bottom: 10px;' }, [
-				kvRow('设备型号', fac.model || '-'),
-				kvRow('出厂 SN', fac.sn || '-'),
-				kvRow('出厂 MAC', fac.mac || '-'),
-				kvRow('关键 MTD 分区', '参数 ' + (fac.param_partition || '-') + ' · 校准 ' + (opt.calib_partition || '-'))
+			E('div', { 'class': 'zont-context-bar' }, [
+				E('span', {}, [ '出厂 SN ', E('strong', { 'class': 'zont-mono' }, fac.sn || '-') ]),
+				E('span', {}, [ '出厂 MAC ', E('strong', { 'class': 'zont-mono' }, fac.mac || '-') ])
 			]),
-			actionRow('备份原厂参数与校准分区', '下载保存原始 parameter tags 与 BOSA 校准二进制镜像。',
-				E('div', { 'style': 'display:flex; flex-wrap:wrap; gap:6px;' }, [
+			E('div', { 'class': 'zont-action-list' }, [
+				actionRow('备份参数分区', '下载设备原始参数分区镜像，刷机或迁移前建议妥善留存。',
 					E('button', {
 						'type': 'button',
 						'class': 'cbi-button cbi-button-neutral',
 						'click': function(ev) { self.runBackupDownload(ev.currentTarget, 'backup-param', 'zte-pon-mtd-param.bin', '参数分区备份'); }
-					}, '参数分区 (.bin)'),
+					}, '参数分区 (.bin)')),
+				actionRow('备份校准分区', '下载光模块出厂光功率校准镜像，用于异常恢复。',
 					E('button', {
 						'type': 'button',
 						'class': 'cbi-button cbi-button-neutral',
 						'click': function(ev) { self.runBackupDownload(ev.currentTarget, 'backup-calib', 'zte-pon-mtd-calib.bin', '校准分区备份'); }
-					}, '校准分区 (.bin)')
-				])),
-			actionRow('导出诊断压缩包', '含光路快照、事件和报文，可能包含身份与认证信息，请妥善保管。',
-				E('button', {
-					'type': 'button',
-					'class': 'cbi-button cbi-button-action',
-					'click': function(ev) { self.runBackupDownload(ev.currentTarget, 'collect-debug', 'zte-pon-debug.tar.gz', '诊断包'); }
-				}, '导出 .tar.gz'))
+					}, '校准分区 (.bin)')),
+				actionRow('导出诊断压缩包', '打包光路快照、运行事件与报文供排障分析（含身份信息，请妥善保管）。',
+					E('button', {
+						'type': 'button',
+						'class': 'cbi-button cbi-button-action',
+						'click': function(ev) { self.runBackupDownload(ev.currentTarget, 'collect-debug', 'zte-pon-debug.tar.gz', '诊断包'); }
+					}, '导出 .tar.gz'))
+			])
 		]);
 
-		var consoleTagEl = E('span', {}, 'zte-pon-mgr events');
+		var consoleTagEl = E('span', {}, '运行事件');
 		this.outputEl = E('textarea', {
 			'class': 'zont-textarea',
 			'readonly': 'readonly',
@@ -525,7 +507,7 @@ return view.extend({
 		}, formatEventsText(this.eventsList));
 
 		this.consoleWrapEl = E('div', { 'class': 'zont-console-tray', 'style': 'display:none;' }, [
-			E('div', { 'class': 'zont-console-bar' }, [ consoleTagEl, E('span', {}, 'READ-ONLY SNAPSHOT') ]),
+			E('div', { 'class': 'zont-console-bar' }, [ consoleTagEl, E('span', {}, '只读输出') ]),
 			this.outputEl
 		]);
 
@@ -551,7 +533,7 @@ return view.extend({
 			'class': 'zont-btn-outline',
 			'click': function() {
 				self.eventRawMode = !self.eventRawMode;
-				evRawBtn.textContent = self.eventRawMode ? '切换结构化列表' : '切换原始文本';
+				evRawBtn.textContent = self.eventRawMode ? '切换列表视图' : '切换原始文本';
 				self.eventsWrapEl.style.display = self.eventRawMode ? 'none' : '';
 				self.consoleWrapEl.style.display = self.eventRawMode ? '' : 'none';
 			}
@@ -582,16 +564,16 @@ return view.extend({
 
 		/* OMCI Packet Filter & Search Bar */
 		var filters = [
-			{ key: 'all', label: '全部帧' },
-			{ key: 'err', label: '仅异常 / MIC 失败' },
-			{ key: 'sec', label: 'ME 332 / 131 安全认证' },
-			{ key: 'flow', label: 'VLAN & GEM 业务流' }
+			{ key: 'all', label: '全部报文' },
+			{ key: 'err', label: '仅异常帧' },
+			{ key: 'sec', label: '安全认证' },
+			{ key: 'flow', label: '业务流映射' }
 		];
 		this.filterChipEls = [];
 		var omciSearchInput = E('input', {
 			'type': 'search',
 			'class': 'zont-search-input',
-			'placeholder': '按 ME / Class ID / Hex 筛选…',
+			'placeholder': '按管理实体或载荷筛选…',
 			'input': function(ev) {
 				self.omciQuery = ev.currentTarget.value || '';
 				self.selectedOmciIdx = null;
@@ -638,14 +620,16 @@ return view.extend({
 		var diagCard = E('div', { 'class': 'zont-card' }, [
 			E('div', { 'class': 'zont-card-head' }, [
 				E('div', { 'class': 'zont-card-head-left' }, [
-					E('div', { 'class': 'zont-kicker' }, 'STRUCTURED PACKET & EVENT INSPECTOR'),
 					E('h3', { 'class': 'zont-card-title' }, [
-						api.svgIcon('terminal', 16),
-						E('span', {}, epon ? 'EPON 运行事件与硬件控制台' : '结构化抓包分析与底层运行事件台')
+						api.svgIcon('terminal', 18),
+						E('span', {}, '按需抓包与事件分析')
 					])
-				]),
-				api.badge('muted', '只读快照', false)
+				])
 			]),
+			E('p', { 'class': 'zont-card-sub' },
+				epon
+					? '按需刷新运行事件或读取底层硬件快照，支持关键字检索与一键复制。'
+					: '按需抓取结构化 OMCI 报文、刷新运行事件或读取底层快照，支持筛选检索与一键复制。'),
 			E('div', { 'class': 'zont-toolbar' }, [
 				epon ? '' : E('button', {
 					'type': 'button',
@@ -656,7 +640,7 @@ return view.extend({
 						self.omciData = null;
 						self.selectedOmciIdx = null;
 						switchInspectorMode('omci');
-						dom.content(self.omciWrapEl, E('div', { 'class': 'zont-empty' }, '正在读取内核环形抓包缓冲区...'));
+						dom.content(self.omciWrapEl, E('div', { 'class': 'zont-empty' }, '正在读取抓包缓冲区…'));
 						api.execMgrJson('capture-omci-json').then(function(d) {
 							if (!d || !Array.isArray(d.frames)) throw new Error('报文格式异常');
 							self.omciData = d;
@@ -666,7 +650,7 @@ return view.extend({
 								'抓取失败：' + (err && err.message ? err.message : String(err))));
 						}).then(function() { b.disabled = false; });
 					}
-				}, '结构化 OMCI 抓包分析'),
+				}, 'OMCI 抓包分析'),
 				E('button', {
 					'type': 'button',
 					'class': 'cbi-button cbi-button-neutral',
@@ -674,7 +658,7 @@ return view.extend({
 						var b = ev.currentTarget;
 						b.disabled = true;
 						switchInspectorMode('events');
-						consoleTagEl.textContent = 'zte-pon-mgr events';
+						consoleTagEl.textContent = '运行事件';
 						api.execMgr('events').then(function(raw) {
 							self.eventsList = parseEvents(raw);
 							self.outputEl.value = formatEventsText(self.eventsList);
@@ -685,7 +669,7 @@ return view.extend({
 							self.renderEventsTable();
 						}).then(function() { b.disabled = false; });
 					}
-				}, '运行事件流 (zte-pond)'),
+				}, '运行事件'),
 				E('button', {
 					'type': 'button',
 					'class': 'cbi-button cbi-button-neutral',
@@ -693,15 +677,15 @@ return view.extend({
 						var b = ev.currentTarget;
 						b.disabled = true;
 						switchInspectorMode('console');
-						consoleTagEl.textContent = 'zte-pon-mgr hw-regs';
-						self.outputEl.value = '正在读取 ZX279133 PON / NPU 硬件寄存器...';
+						consoleTagEl.textContent = '底层快照';
+						self.outputEl.value = '正在读取光口与网络底层快照…';
 						api.execMgr('hw-regs').then(function(txt) {
 							self.outputEl.value = txt || '(无输出)';
 						}).catch(function(err) {
 							self.outputEl.value = '读取失败：' + (err && err.message ? err.message : String(err));
 						}).then(function() { b.disabled = false; });
 					}
-				}, 'PON / NPU 寄存器快照'),
+				}, '底层快照'),
 				hasFttr ? E('button', {
 					'type': 'button',
 					'class': 'cbi-button cbi-button-neutral',
@@ -709,15 +693,15 @@ return view.extend({
 						var b = ev.currentTarget;
 						b.disabled = true;
 						switchInspectorMode('console');
-						consoleTagEl.textContent = 'zte-miniolt-ctl counters';
-						self.outputEl.value = '正在读取 ZX279201 Mini-OLT 硬件计数器快照...';
+						consoleTagEl.textContent = '下联计数器';
+						self.outputEl.value = '正在读取下联光口计数器快照…';
 						api.execMiniOltCounters().then(function(txt) {
 							self.outputEl.value = txt || '(无输出)';
 						}).catch(function(err) {
 							self.outputEl.value = '计数器读取失败：' + (err && err.message ? err.message : String(err));
 						}).then(function() { b.disabled = false; });
 					}
-				}, 'Mini-OLT 硬件计数器快照') : '',
+				}, '下联计数器') : '',
 				E('span', { 'class': 'zont-toolbar-spacer' }),
 				E('button', {
 					'type': 'button',
@@ -732,7 +716,7 @@ return view.extend({
 							api.notify('error', '复制失败：' + (err && err.message ? err.message : String(err)));
 						});
 					}
-				}, '复制当前输出')
+				}, '复制输出')
 			]),
 			filterBarEl,
 			eventBarEl,
@@ -744,7 +728,7 @@ return view.extend({
 
 		return E('div', { 'class': 'zont-page' }, [
 			headerEl,
-			this.loadError ? E('div', { 'class': 'alert-message error' }, '状态读取异常：' + this.loadError) : '',
+			this.loadError ? E('div', { 'class': 'alert-message error' }, '设备信息读取异常：' + this.loadError) : '',
 			E('div', { 'class': 'zont-grid-2' }, [ actionCard, backupCard ]),
 			this.renderMiniOltControlCard(fttr, minioltCli),
 			diagCard

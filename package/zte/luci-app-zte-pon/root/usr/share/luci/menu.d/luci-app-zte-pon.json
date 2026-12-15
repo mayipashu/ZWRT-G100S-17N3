@@ -1,26 +1,15 @@
 {
 	"admin/ont": {
-		"title": "光猫模块",
+		"title": "光猫管理",
 		"order": 75,
 		"action": {
 			"type": "firstchild",
 			"recurse": true
 		}
 	},
-	"admin/ont/status": {
-		"title": "概览状态",
-		"order": 10,
-		"action": {
-			"type": "view",
-			"path": "zte-pon/status"
-		},
-		"depends": {
-			"acl": [ "luci-app-zte-pon" ]
-		}
-	},
 	"admin/ont/config": {
 		"title": "光猫配置",
-		"order": 20,
+		"order": 10,
 		"action": {
 			"type": "view",
 			"path": "zte-pon/config"

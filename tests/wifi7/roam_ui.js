@@ -287,83 +287,21 @@ const page = Function(...Object.keys(env), src)(...Object.values(env));
 
 	const root = await page.render(loaded);
 	assert.equal(root.className, 'zont-page zont-roam-page');
-	assert.equal(pollCallbacks.length, 1);
-	assert.equal(pollCallbacks[0][1], 5);
+	assert.equal(pollCallbacks.length, 0, 'pure config page must not register live telemetry polling');
 
 	// Single-Entry navigation: sidebar menu is sole nav entry (zero duplicate in-page subnav)
 	const navLinks = walk(root).filter(n => String(n.className || '').includes('zont-subnav'));
 	assert.equal(navLinks.length, 0, 'must not render duplicate in-page subnav strip');
 
-	// 6 KPI tiles + header badges
+	// Pure-config page invariant: zero redundant status KPI boards, tables, or top status pills
 	const r = page.refs;
-	assert.match(textOf(r.hdrEngine), /FTTR 智能漫游已启用/);
-	assert.match(textOf(r.pillFdb), /FDB 零黑洞清旧站：开/);
-	assert.match(textOf(r.pillBackhaul), /fttr0：已桥接 UP/);
-	assert.equal(r.kpiNodes.textContent, '2 / 1');
-	assert.match(r.kpiNodesSub.textContent, /4 台/);
-	assert.equal(r.kpiBand.textContent, '4 / 1');
-	assert.equal(r.kpiCross.textContent, '2 / 1');
-	assert.equal(r.kpi11k.textContent, '10 / 8');
-	assert.match(r.kpi11kSub.textContent, /80%/);
-	assert.equal(r.kpiFdb.textContent, '3 / 1');
-	assert.equal(r.kpiBounce.textContent, '2 / 1');
-
-	// Nodes table (3 rows + literal XSS-safe SSID text, zero <img> created)
-	const nodeRows = walk(r.nodesWrap).find(n => n.tag === 'tbody').children;
-	assert.equal(nodeRows.length, 3);
-	assert.equal(walk(r.nodesWrap).some(n => n.tag === 'img'), false, 'SSID HTML must stay escaped text');
-	assert.match(textOf(r.nodesWrap), /HomeFTTR-<img src=x onerror=alert\(1\)>/);
-
-	// Clients table filters & search persistence across poll patchRuntime()
-	const clientRows = () => {
-		const tb = walk(r.clientsWrap).find(n => n.tag === 'tbody');
-		return tb ? tb.children : [];
-	};
-	assert.equal(clientRows().length, 4);
-	assert.equal(r.clientsCount.textContent, '共 4 台');
-
-	const chips = walk(root).filter(n => n.tag === 'button' && String(n.className).includes('zont-filter-chip'));
-	const chipByText = label => chips.find(c => textOf(c) === label);
-	const searchInput = walk(root).find(n => n.tag === 'input' && String(n.className).includes('zont-search-input'));
-
-	chipByText('5 GHz').listeners.click();
-	assert.equal(clientRows().length, 2);
-	assert.equal(r.clientsCount.textContent, '显示 2 / 4 台');
-
-	chipByText('MLO 终端').listeners.click();
-	assert.equal(clientRows().length, 1);
-	assert.match(textOf(clientRows()[0]), /11:22:33:44:55:01/);
-	assert.match(textOf(clientRows()[0]), /remote-5g: -64 dBm/);
-
-	chipByText('防乒乓冷却中').listeners.click();
-	assert.equal(clientRows().length, 1);
-	assert.match(textOf(clientRows()[0]), /11:22:33:44:55:03/);
-
-	chipByText('全部终端').listeners.click();
-	searchInput.listeners.input({ currentTarget: { value: '55:04' } });
-	assert.equal(clientRows().length, 1);
-
-	// Simulate 5s poll update — search query must survive without being wiped
-	page.patchRuntime(loaded[1]);
-	assert.equal(clientRows().length, 1);
-	assert.match(textOf(clientRows()[0]), /11:22:33:44:55:04/);
-
-	// Events table + RSSI delta + filter chips
-	const eventRows = () => {
-		const tb = walk(r.eventsWrap).find(n => n.tag === 'tbody');
-		return tb ? tb.children : [];
-	};
-	assert.equal(eventRows().length, 4);
-	assert.match(textOf(r.eventsWrap), /\+14 dB/);
-	assert.match(textOf(r.eventsWrap), /强切/);
-
-	chipByText('FDB 清旧站').listeners.click();
-	assert.equal(eventRows().length, 1);
-	assert.match(textOf(eventRows()[0]), /FDB 静默清旧站/);
-
-	chipByText('跨 AP / 强切').listeners.click();
-	assert.equal(eventRows().length, 1);
-	assert.match(textOf(eventRows()[0]), /跨 AP 漫游/);
+	assert.equal(walk(root).filter(n => n.tag === 'table').length, 0, 'pure config page must not render status tables');
+	assert.equal(r.kpiNodes, undefined, 'removed status KPI tiles must not be recreated');
+	assert.equal(r.nodesWrap, undefined, 'removed topology table must not be recreated');
+	assert.equal(r.clientsWrap, undefined, 'removed clients table must not be recreated');
+	assert.equal(r.eventsWrap, undefined, 'removed events table must not be recreated');
+	assert.equal(page.formMap.cfg, 'zte_roam', 'form.Map must strictly bind to zte_roam only');
+	assert.deepEqual(Object.keys(r.presetCards), ['balanced', 'aggressive', 'conservative']);
 
 	// Preset card sync invariant: MUST update profile + placeholders ONLY; NEVER write shadow defaults to rmempty=true threshold fields!
 	const thresholdKeys = [

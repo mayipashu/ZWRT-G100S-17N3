@@ -1,7 +1,6 @@
 'use strict';
 'require view';
 'require dom';
-'require poll';
 'require fs';
 'require ui';
 'require uci';
@@ -26,7 +25,7 @@ function makeIcon(name, size) {
 	if (typeof document === 'undefined' || typeof document.createElementNS !== 'function')
 		return '';
 	var ns = 'http://www.w3.org/2000/svg';
-	var px = size || 16;
+	var px = size || 18;
 	var svg = document.createElementNS(ns, 'svg');
 	svg.setAttribute('viewBox', '0 0 24 24');
 	svg.setAttribute('width', String(px));
@@ -38,27 +37,16 @@ function makeIcon(name, size) {
 	svg.setAttribute('stroke-linejoin', 'round');
 	svg.setAttribute('aria-hidden', 'true');
 	var shapes = [];
-	if (name === 'cpu') {
+	if (name === 'bolt') {
 		shapes = [
-			['rect', { x: 6, y: 6, width: 12, height: 12, rx: 2 }],
-			['rect', { x: 9.5, y: 9.5, width: 5, height: 5, rx: 0.8 }],
-			['path', { d: 'M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4' }]
+			['path', { d: 'M14 2 4 13h7l-1 9 10-12h-7z' }]
 		];
 	} else if (name === 'wifi') {
 		shapes = [
-			['path', { d: 'M5 12.55a11 11 0 0 1 14.08 0' }],
-			['path', { d: 'M1.42 9a16 16 0 0 1 21.16 0' }],
-			['path', { d: 'M8.53 16.11a6 6 0 0 1 6.95 0' }],
-			['circle', { cx: 12, cy: 20, r: 0.8 }]
-		];
-	} else if (name === 'network') {
-		shapes = [
-			['rect', { x: 2.5, y: 4, width: 19, height: 12, rx: 2 }],
-			['path', { d: 'M8 20h8M12 16v4' }]
-		];
-	} else if (name === 'activity') {
-		shapes = [
-			['polyline', { points: '3 12 7.5 12 10.5 5 13.5 19 16.5 12 21 12' }]
+			['path', { d: 'M2 8a16 16 0 0 1 20 0' }],
+			['path', { d: 'M5.4 12a10.4 10.4 0 0 1 13.2 0' }],
+			['path', { d: 'M9 16a5 5 0 0 1 6 0' }],
+			['circle', { cx: 12, cy: 19.5, r: 0.9, fill: 'currentColor', stroke: 'none' }]
 		];
 	}
 	shapes.forEach(function(item) {
@@ -68,26 +56,6 @@ function makeIcon(name, size) {
 	});
 	return svg;
 }
-
-function badge(tone, text, showDot) {
-	var cls = 'zont-pill' + (tone && tone !== 'muted' ? (' is-' + tone) : '');
-	var children = [];
-	if (showDot !== false)
-		children.push(E('span', { 'class': 'zont-dot' }));
-	children.push(E('span', {}, String(text || '-')));
-	return E('span', { 'class': cls }, children);
-}
-
-var QUEUE_NAMES = [
-	'Q0 · 控制信令与实时通话',
-	'Q1 · 游戏对战与实时会议',
-	'Q2 · 即时通讯与社交',
-	'Q3 · 直播与优先网页',
-	'Q4 · 影音流媒体与常规流量',
-	'Q5 · 长视频缓冲流',
-	'Q6 · 云盘与高速下载',
-	'Q7 · BT / P2P 后台让路'
-];
 
 var WEIGHT_PRESETS = {
 	smart:   '245760 65536 65536 16384 16384 16384 4096 1536',
@@ -156,14 +124,6 @@ function parseJsonSafe(raw, fallback) {
 	} catch (e) {
 		return fallback;
 	}
-}
-
-function fmtBytes(b) {
-	var n = Number(b) || 0;
-	if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GB';
-	if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
-	if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
-	return n + ' B';
 }
 
 function notify(type, msg) {
@@ -253,164 +213,25 @@ function wifi7Label(key, state) {
 	return label;
 }
 
-function bridgeLabel(off) {
-	if (off.zx279201_ready !== true)
-		return off.zx279201_ready === false ? 'ZX279201 未就绪' : 'ZX279201 状态不可用';
-	function state(link) {
-		return link === true ? '已连接' : link === false ? '未连接' : '未知';
-	}
-	var port = state(off.zx279201_phy_link);
-	if (off.zx279201_phy_link && Number.isInteger(off.zx279201_speed_mbps) && off.zx279201_speed_mbps > 0) {
-		port = off.zx279201_speed_mbps + ' Mbps';
-		if (off.zx279201_duplex === 'full') port += ' 全双工';
-		if (off.zx279201_duplex === 'half') port += ' 半双工';
-	}
-	return 'ZX279201 已就绪 · 10G 主干' + state(off.zx279201_10g_link) +
-		(off.zx279201_2500basex_link == null ? '' : ' · 2.5G 内部链路' + state(off.zx279201_2500basex_link)) +
-		' · LAN1 ' + port;
-}
-
-function wifiLabel(wifi) {
-	if (wifi && wifi.mode === 'woe-hw-d16' && wifi.woe_enabled === true) {
-		return 'D-16 · WOE 引擎已启用 · 站点记录 ' + counterText(wifi.stas) + ' · ZCAM 标记 ' + counterText(wifi.zcam);
-	}
-	if (wifi && wifi.woe_enabled === false) {
-		if (wifi.mode === 'idm-direct-d15') return 'D-15 · IDM 直连，WOE 关闭';
-		if (wifi.mode === 'linux-sw-only') return '纯软件转发，WOE 关闭';
-	}
-	return '状态不可用';
-}
-
-function radioDetails(band) {
-	var states = { ENABLED: '运行中', DISABLED: '已停用', DFS: 'DFS 信道检查中', ACS: '自动选频中',
-		HT_SCAN: '扫描中', COUNTRY_UPDATE: '更新区域中', UNINITIALIZED: '未初始化', NO_IR: '禁止发射' };
-	function rate(value) {
-		return Number.isFinite(value) && value > 0 ? value + ' Mbps' : '未知';
-	}
-	var channel = Number.isInteger(band.channel) && band.channel > 0 ? band.channel : '未知';
-	var width = Number.isInteger(band.width_mhz) && band.width_mhz > 0 ? band.width_mhz + ' MHz' : '未知';
-	var status = '主信道 ' + channel + ' · 带宽 ' + width + ' · AP ' + (states[band.ap_state] || '状态未知');
-	var stationInfo = '授权站点与 PHY 速率未知';
-	if (band.mld === true) {
-		stationInfo = 'MLO 接入点 · 共享接口的终端速率不按单频段统计';
-	} else if (band.mld === false && band.ap_state === 'ENABLED' && Number.isInteger(band.authorized) && band.authorized >= 0) {
-		stationInfo = '已授权 ' + band.authorized + ' 台';
-		if (band.authorized > 0)
-			stationInfo += ' · 上行最高 ' + rate(band.up_mbps) + ' · 下行最高 ' + rate(band.down_mbps);
-	}
-	return [E('p', {}, status), E('p', {}, stationInfo)];
-}
-
-function counterText(value) {
-	return Number.isSafeInteger(value) && value >= 0 ? String(value) : '—';
-}
-
-function woePeerSummary(wifi) {
-	var groups = wifi.peers;
-	if (!groups) {
-		return E('div', { 'class': 'zont-peer-list' }, [
-			E('div', { 'class': 'zont-empty' }, '终端绑定与 TX_FREE 增量未上报，无法确认各类终端是否使用硬件发送。')
-		]);
-	}
-	var labels = { mlo: 'MLO 终端', mld_single: 'MLO 接入点下的普通终端', ordinary: '普通接入点终端' };
-	return E('div', { 'class': 'zont-peer-list' }, Object.keys(labels).map(function(key) {
-		var group = groups[key] || {};
-		var tone = 'muted';
-		var tag = '待确认';
-		var label = labels[key] + ' · ';
-		if (counterText(group.seen) === '—' || counterText(group.requested) === '—' || group.requested > group.seen) {
-			tone = 'warn';
-			tag = '状态未知';
-			label += '绑定状态未知';
-		} else if (!group.seen) {
-			tone = 'muted';
-			tag = '0 台';
-			label += '无站点记录';
-		} else {
-			label += group.seen + ' 台 · ';
-			if (wifi.woe_enabled === false) {
-				tone = 'muted';
-				tag = 'WOE 关闭';
-				label += 'WOE 关闭';
-			} else if (!group.requested) {
-				tone = 'info';
-				tag = '未见绑定';
-				label += '未见绑定';
-			} else {
-				tone = 'ok';
-				tag = '绑定 ' + group.requested + ' 台';
-				label += '有绑定记录 ' + group.requested + ' 台，映射未确认';
-			}
-			label += ' · 硬件 TX_FREE 累计 ' + counterText(group.hw_free);
-			if (counterText(group.hw_delta) === '—' || counterText(group.host_delta) === '—')
-				label += ' · 增量不可比';
-			else
-				label += ' · 本次采样新增 ' + group.hw_delta + '，主机回收新增 ' + group.host_delta;
-		}
-		return E('div', { 'class': 'zont-peer-row' }, [
-			E('span', { 'class': 'zont-mono' }, label),
-			badge(tone, tag, false)
-		]);
-	}));
-}
-
 return view.extend({
 	npuData: null,
 	sqmData: null,
+	wifi7Data: null,
 	formMap: null,
 	pendingSys: null,
-	liveContainer: null,
-	headerRightEl: null,
-	hitFilter: 'all',
-
-	buildHeaderBadges: function() {
-		var off = (this.npuData && this.npuData.offload) || {};
-		var sys = (this.npuData && this.npuData.system) || {};
-
-		if (typeof off.flow_offloading !== 'boolean' || typeof off.flow_offloading_hw !== 'boolean')
-			return [badge('warn', '硬件状态不可用，请检查状态助手及访问权限')];
-		var hw = off.flow_offloading && off.flow_offloading_hw;
-		var offTone = hw ? (off.ready ? 'ok' : 'warn') : (off.flow_offloading ? 'info' : 'muted');
-		var offLabel = hw ? (off.ready ? '硬件卸载已配置 · NPU 就绪' : '硬件卸载已配置 · 就绪状态未确认')
-			: (off.flow_offloading ? '软件卸载已配置' : '流卸载关闭');
-
-		var fcTone = off.fullcone_active ? 'ok' : (off.fullcone > 0 ? 'warn' : 'muted');
-		var fcLabel = off.fullcone_active === true ? '全锥型 NAT 规则已加载' :
-			off.fullcone_active === false ? '未检测到全锥型 NAT 规则' : 'NAT 规则读取失败';
-
-		if (hw && off.ready && off.flowtable_hw === true) {
-			offLabel = 'NPU 就绪 · 已加载硬件流表';
-		} else if (hw && off.flowtable_hw !== true) {
-			offTone = 'warn';
-			offLabel += off.flowtable_hw === false ? ' · 流表未开启硬件卸载' : ' · 流表状态未知';
-		}
-		var ccLabel = off.tcp_cc ? 'TCP ' + String(off.tcp_cc).toUpperCase() : 'TCP 状态未知';
-		var cpuMhz = sys.cpu_cur_khz ? (Math.round(sys.cpu_cur_khz / 1000) + ' MHz') : '-';
-		if (sys.cpu_gov) cpuMhz = sys.cpu_gov + ' · ' + cpuMhz;
-		var cpuTemp = (sys.temp_cpu_c != null) ? (' · ' + Number(sys.temp_cpu_c).toFixed(1) + ' °C') : '';
-
-		return [
-			badge(offTone, offLabel),
-			badge(fcTone, fcLabel),
-			badge('accent', ccLabel, false),
-			badge('info', cpuMhz + cpuTemp, false)
-		];
-	},
 
 	load: function() {
 		ensureCss();
 		return Promise.all([
 			uci.load('sqm-npu'),
 			fetchNpuStatus(),
-			fetchSqmStatus(),
 			fetchWifi7()
 		]).then(function(res) {
 			if (!uci.get('sqm-npu', 'wan'))
 				uci.add('sqm-npu', 'wan', 'wan');
 			return {
 				npu: res[1] || {},
-				sqm: res[2] || {},
-				wifi7: res[3]
+				wifi7: res[2]
 			};
 		});
 	},
@@ -444,16 +265,32 @@ return view.extend({
 				label = '存在未恢复的配置';
 				switchText = '恢复';
 			}
-			var stateTone = !known ? 'muted' : (state.pending ? 'warn' : (state.active === true ? 'ok' : 'info'));
+			var statusColor = !known ? 'var(--zp-muted)'
+				: (state.pending ? 'var(--zp-warn)'
+				: (state.active === true ? 'var(--zp-ok)' : 'var(--zp-muted)'));
 			var parts = [
-				E('div', { 'class': 'zont-toolbar', 'style': 'margin-bottom:4px;' }, [
-					E('strong', { 'style': 'font-size:13.5px;' }, spec.title),
-					badge(stateTone, label + ' · ' + wifi7Label(key, state)),
-					E('span', { 'class': 'zont-toolbar-spacer' }),
+				E('div', {
+					'style': 'display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:6px;'
+				}, [
+					E('div', { 'style': 'min-width:0;' }, [
+						E('div', {
+							'style': 'font-size:14.5px;font-weight:650;color:var(--zp-ink);line-height:1.35;'
+						}, spec.title),
+						E('div', {
+							'style': 'display:inline-flex;align-items:center;gap:6px;margin-top:4px;font-size:12px;font-weight:500;color:' + statusColor + ';'
+						}, [
+							E('span', {
+								'aria-hidden': 'true',
+								'style': 'width:6px;height:6px;border-radius:50%;background:currentColor;flex:none;'
+							}),
+							E('span', {}, label + ' · ' + wifi7Label(key, state))
+						])
+					]),
 					E('button', {
 						'type': 'button', 'role': 'switch', 'aria-checked': String(on),
 						'aria-label': spec.title + '，' + label, 'disabled': available ? null : 'disabled',
 						'class': 'zont-switch-btn',
+						'style': 'flex:none;',
 						'click': function() { return self.changeWifi7(key); }
 					}, [
 						E('span', { 'aria-hidden': 'true', 'class': 'zont-switch-track' }, [
@@ -471,7 +308,10 @@ return view.extend({
 					parts.push(E('p', { 'class': 'alert-message warning' }, state.managed
 						? '检测到旧版配置，仅可关闭。' : '请先升级无线助手，当前版本不能原位合并。'));
 				else if (state.ssid)
-					parts.push(E('p', { 'class': 'zont-mono' }, [document.createTextNode('原热点名称 ' + state.ssid)]));
+					parts.push(E('p', {
+						'class': 'zont-mono',
+						'style': 'font-size:12px;color:var(--zp-ink-2);'
+					}, [document.createTextNode('原热点名称 ' + state.ssid)]));
 				if (state.active === true)
 					parts.push(E('p', { 'class': 'zont-muted' }, '链路数来自接入点，尚未确认有终端同时接入两条链路。'));
 			}
@@ -484,17 +324,20 @@ return view.extend({
 		return E('div', { 'class': 'zont-card' }, [
 			E('div', { 'class': 'zont-card-head' }, [
 				E('div', { 'class': 'zont-card-head-left' }, [
-					E('div', { 'class': 'zont-kicker' }, 'WIFI 7 · 802.11BE FEATURE CONTROLS'),
 					E('h3', { 'class': 'zont-card-title' }, [
-						makeIcon('wifi', 16),
-						E('span', {}, 'Wi-Fi 7 · 5 GHz')
+						makeIcon('wifi', 18),
+						E('span', {}, 'Wi-Fi 7 特性开关')
 					])
 				]),
-				E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-action',
+				E('button', {
+					'type': 'button',
+					'class': 'zont-btn-outline',
 					'disabled': self.wifi7Busy ? 'disabled' : null,
-					'click': ui.createHandlerFn(self, 'refreshWifi7') }, '刷新 Wi-Fi 7 状态')
+					'click': ui.createHandlerFn(self, 'refreshWifi7')
+				}, '刷新状态')
 			]),
-			E('p', { 'class': 'zont-card-sub' }, self.wifi7Busy || '两个开关分别确认并提交，无需点击页底「保存并应用」。切换 MLO 会重载无线，建议通过网线操作。'),
+			E('p', { 'class': 'zont-card-sub' },
+				self.wifi7Busy || '以下开关独立确认并即时生效，无需点击页底「保存并应用」。切换 MLO 会重载无线，建议通过有线连接操作。'),
 			E('div', { 'class': 'zont-grid-2', 'style': 'margin-bottom:0;' }, cards)
 		]);
 	},
@@ -558,141 +401,6 @@ return view.extend({
 		});
 	},
 
-	buildLinkStatus: function() {
-		var off = this.npuData.offload || {};
-		var count = function(value) { return Number.isInteger(value) && value >= 0 ? String(value) : '未知'; };
-		var hasHw = typeof off.conntrack_hw === 'number' && off.conntrack_hw > 0;
-		var state = hasHw ? '当前有硬件卸载连接' : off.conntrack_hw === 0 ? '当前没有硬件卸载连接' : '连接统计不可用';
-		var hwPct = (Number.isInteger(off.conntrack_total) && off.conntrack_total > 0 && Number.isInteger(off.conntrack_hw))
-			? Math.min(100, Math.round((off.conntrack_hw / off.conntrack_total) * 100)) : 0;
-
-		var hopNode = function(k, v, tone) {
-			return E('div', { 'class': 'zont-hop-node' + (tone ? (' is-' + tone) : '') }, [
-				E('span', { 'class': 'zont-hop-k' }, k),
-				E('span', { 'class': 'zont-hop-v' }, v)
-			]);
-		};
-		var brReady = off.zx279201_ready === true;
-		var br10g = off.zx279201_10g_link === true;
-		var br25 = off.zx279201_2500basex_link === true;
-		var brPhy = off.zx279201_phy_link === true;
-		var phyText = brPhy
-			? (off.zx279201_speed_mbps > 0 ? (off.zx279201_speed_mbps + 'M' + (off.zx279201_duplex === 'full' ? ' FD' : '')) : 'UP')
-			: (off.zx279201_phy_link === false ? '未连接' : '未知');
-
-		var npuBoard = E('div', { 'class': 'zont-card' }, [
-			E('div', { 'class': 'zont-card-head' }, [
-				E('div', { 'class': 'zont-card-head-left' }, [
-					E('div', { 'class': 'zont-kicker' }, 'NPU HARDWARE FLOWTABLE'),
-					E('h3', { 'class': 'zont-card-title' }, [
-						makeIcon('activity', 16),
-						E('span', {}, 'NPU 实时转发')
-					])
-				]),
-				badge(hasHw ? 'ok' : (off.conntrack_hw === 0 ? 'info' : 'muted'), state)
-			]),
-			E('div', { 'class': 'zont-kpi-grid cols-3', 'style': 'margin-bottom:10px;' }, [
-				E('div', { 'class': 'zont-kpi' }, [
-					E('div', { 'class': 'zont-kpi-label' }, '硬件卸载连接'),
-					E('div', { 'class': 'zont-kpi-val ' + (hasHw ? 'zont-ok' : '') }, count(off.conntrack_hw))
-				]),
-				E('div', { 'class': 'zont-kpi' }, [
-					E('div', { 'class': 'zont-kpi-label' }, '软硬卸载合计'),
-					E('div', { 'class': 'zont-kpi-val zont-info' }, count(off.conntrack_offload))
-				]),
-				E('div', { 'class': 'zont-kpi' }, [
-					E('div', { 'class': 'zont-kpi-label' }, '内核跟踪连接'),
-					E('div', { 'class': 'zont-kpi-val' }, count(off.conntrack_total))
-				])
-			]),
-			E('div', { 'class': 'zont-meter-row' }, [
-				E('div', { 'class': 'zont-meter-head' }, [
-					E('span', { 'class': 'zont-meter-label' }, '硬件卸载占比'),
-					E('span', { 'class': 'zont-meter-val' }, hwPct + '%')
-				]),
-				E('div', { 'class': 'zont-meter-track' }, [
-					E('div', { 'class': 'zont-meter-fill ' + (hasHw ? 'is-ok' : 'is-blue'), 'style': 'width:' + hwPct + '%;' })
-				])
-			]),
-			E('p', { 'class': 'zont-card-sub', 'style': 'margin:10px 0 2px;' },
-				state + ' · 硬件卸载 ' + count(off.conntrack_hw) + ' · 软件与硬件卸载合计 ' +
-				count(off.conntrack_offload) + ' · 跟踪连接 ' + count(off.conntrack_total)),
-			E('p', { 'class': 'cbi-section-descr', 'style': 'margin:0;' }, '读取内核连接跟踪表，Wi-Fi 硬件转发单独统计。')
-		]);
-
-		var bridgeBoard = E('div', { 'class': 'zont-card' }, [
-			E('div', { 'class': 'zont-card-head' }, [
-				E('div', { 'class': 'zont-card-head-left' }, [
-					E('div', { 'class': 'zont-kicker' }, 'ZX279201 2.5GBE CONDUIT'),
-					E('h3', { 'class': 'zont-card-title' }, [
-						makeIcon('network', 16),
-						E('span', {}, 'LAN1 网口与桥接芯片')
-					])
-				]),
-				badge(brReady && br10g ? 'ok' : (brReady ? 'warn' : 'muted'), brReady ? 'ZX279201 就绪' : '待检测')
-			]),
-			E('div', { 'class': 'zont-hop-chain' }, [
-				hopNode('桥接芯片', brReady ? 'ZX279201' : '未就绪', brReady ? 'ok' : ''),
-				E('span', { 'class': 'zont-hop-arrow' }, '→'),
-				hopNode('10G 主干', br10g ? '已连接' : (off.zx279201_10g_link === false ? '未连接' : '未知'), br10g ? 'ok' : ''),
-				E('span', { 'class': 'zont-hop-arrow' }, '→'),
-				hopNode('2.5G 内部', br25 ? '已连接' : (off.zx279201_2500basex_link === false ? '未连接' : '未知'), br25 ? 'info' : ''),
-				E('span', { 'class': 'zont-hop-arrow' }, '→'),
-				hopNode('LAN1 物理口', phyText, brPhy ? 'ok' : '')
-			]),
-			E('p', { 'class': 'zont-mono', 'style': 'font-size:12px; margin:8px 0 0; color:var(--zp-ink-2);' }, bridgeLabel(off))
-		]);
-
-		return E('div', {}, [
-			E('div', { 'class': 'zont-grid-2' }, [ npuBoard, bridgeBoard ]),
-			this.buildWifiStatus()
-		]);
-	},
-
-	buildWifiStatus: function() {
-		var self = this;
-		var wifi = this.npuData.wifi || {};
-		var bands = Array.isArray(wifi.bands) ? wifi.bands : [];
-		var facts = ['2.4 GHz', '5 GHz'].map(function(name, index) {
-			var band = bands[index] || {};
-			var state = band.en === true ? '已启用' : band.en === false ? '关闭' : '未知';
-			var bandTone = band.en === true ? 'ok' : (band.en === false ? 'muted' : 'warn');
-			return E('div', { 'class': 'zont-fact' }, [
-				E('div', { 'class': 'zont-fact-label' }, [
-					E('span', {}, name + ' · WOE 引擎' + state),
-					badge(bandTone, band.ap_state || state, false)
-				]),
-				E('div', {}, radioDetails(band)),
-				E('div', { 'class': 'zont-fact-val', 'style': 'padding-top:6px; border-top:1px dashed var(--zp-border);' },
-					'回收批次 ' + counterText(band.batches) + ' · 硬件完成令牌 ' + counterText(band.hw_free))
-			]);
-		});
-		var wLabel = wifiLabel(wifi);
-		return E('div', { 'class': 'zont-card' }, [
-			E('div', { 'class': 'zont-card-head' }, [
-				E('div', { 'class': 'zont-card-head-left' }, [
-					E('div', { 'class': 'zont-kicker' }, 'WIFI OFFLOAD ENGINE · MT7996E + ZX279133'),
-					E('h3', { 'class': 'zont-card-title' }, [
-						makeIcon('wifi', 16),
-						E('span', {}, 'Wi-Fi 硬件加速')
-					])
-				]),
-				E('div', { 'class': 'zont-card-head-right' }, [
-					badge(wLabel === '状态不可用' || (wifi.woe_enabled && !wifi.stas) ? 'warn' : 'info', wLabel),
-					E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-action',
-						'click': ui.createHandlerFn(self, 'refreshStatus') }, '刷新状态')
-				])
-			]),
-			E('div', { 'class': 'zont-grid-2', 'style': 'margin-bottom:10px;' }, facts),
-			E('div', { 'class': 'zont-kicker', 'style': 'margin:4px 0 6px;' }, '终端类别硬件发送与 TX_FREE 增量列表'),
-			woePeerSummary(wifi),
-			E('p', { 'class': 'cbi-section-descr', 'style': 'margin:10px 0 2px;' },
-				'上下行分别取普通 AP 已授权终端最近报告的最高 PHY 速率，可能来自不同终端，不代表实收吞吐。'),
-			E('p', { 'class': 'cbi-section-descr', 'style': 'margin:0;' },
-				'绑定记录包含已申请或待撤销的端口。ZCAM 仅为全局表项标记。TX_FREE 统计当前站点的发送令牌回收，增量取本次刷新开始和结束的差值。零增量可能是空闲，终端实收需在接收端验证。')
-		]);
-	},
-
 	refreshStatus: function() {
 		var self = this;
 		var seq = self.statusSeq = (self.statusSeq || 0) + 1;
@@ -700,238 +408,8 @@ return view.extend({
 			if (seq !== self.statusSeq) return;
 			self.npuData = r[0];
 			self.sqmData = r[1];
-			if (self.hwSummaryEl) self.hwSummaryEl.textContent = self.hwSummaryText();
 			if (self.autorateStandbyEl) self.updateAutorateStandbyBanner();
-			if (self.headerRightEl) dom.content(self.headerRightEl, self.buildHeaderBadges());
-			if (self.linkContainer) dom.content(self.linkContainer, self.buildLinkStatus());
-			if (self.liveContainer) dom.content(self.liveContainer, self.buildLiveStatusNode());
 		});
-	},
-
-	buildLiveStatusNode: function() {
-		var self = this;
-		var sqm = this.sqmData || {};
-		var queues = Array.isArray(sqm.queues) ? sqm.queues.filter(Boolean) : [];
-		var appHits = Array.isArray(sqm.app_hits) ? sqm.app_hits : [];
-		var ruleHits = Array.isArray(sqm.rule_hits) ? sqm.rule_hits : [];
-		var ar = sqm.autorate || {};
-		var cfg = sqm.config || {};
-
-		var maxWeight = 1;
-		var totalBytes = 0;
-		queues.forEach(function(q) {
-			var w = Number(q.weight) || 0;
-			if (w > maxWeight) maxWeight = w;
-			totalBytes += Number(q.bytes) || 0;
-		});
-
-		var qRows = [];
-		if (queues.length) {
-			queues.forEach(function(q) {
-				var idx = Number(q.id);
-				var wPct = Math.max(4, Math.min(100, Math.round(((Number(q.weight) || 0) / maxWeight) * 100)));
-				var bPct = totalBytes > 0 ? Math.min(100, Math.round(((Number(q.bytes) || 0) / totalBytes) * 100)) : 0;
-				qRows.push(E('tr', {}, [
-					E('td', {}, [
-						E('span', { 'class': 'zont-q-tag q' + (isFinite(idx) ? idx : 0) }, 'Q' + (isFinite(idx) ? idx : '-')),
-						E('span', {}, QUEUE_NAMES[idx] ? QUEUE_NAMES[idx].replace(/^Q\d\s*·\s*/, '') : ('队列 ' + idx))
-					]),
-					E('td', {}, E('div', { 'class': 'zont-bar-cell' }, [
-						E('div', { 'class': 'zont-mini-bar' }, [
-							E('div', { 'class': 'zont-mini-bar-fill is-violet', 'style': 'width:' + wPct + '%;' })
-						]),
-						E('span', { 'class': 'zont-mono' }, counterText(q.weight))
-					])),
-					E('td', { 'class': 'zont-mono' }, counterText(q.flows)),
-					E('td', { 'class': 'zont-mono' }, counterText(q.pkts)),
-					E('td', {}, E('div', { 'class': 'zont-bar-cell' }, [
-						E('div', { 'class': 'zont-mini-bar' }, [
-							E('div', { 'class': 'zont-mini-bar-fill is-ok', 'style': 'width:' + bPct + '%;' })
-						]),
-						E('span', { 'class': 'zont-mono' }, q.bytes == null ? '—' : fmtBytes(q.bytes))
-					]))
-				]));
-			});
-		} else {
-			qRows.push(E('tr', {}, [
-				E('td', { 'colspan': '5', 'class': 'zont-empty' }, '暂无硬件队列数据（请确认 SQM 已启用）')
-			]));
-		}
-
-		var hitRows = [];
-		if (self.hitFilter === 'all' || self.hitFilter === 'dpi') {
-			appHits.filter(Boolean).slice(0, 20).forEach(function(a) {
-				var qid = a.queue !== undefined ? Number(a.queue) : -1;
-				hitRows.push(E('tr', {}, [
-					E('td', {}, a.name || '-'),
-					E('td', {}, E('span', { 'class': 'zont-q-tag q' + (qid >= 0 && qid <= 7 ? qid : 4) }, 'Q' + (a.queue !== undefined ? a.queue : '-'))),
-					E('td', {}, badge(a.kind === 'hw_dpi' ? 'ok' : 'info', String(a.kind || '-').toUpperCase(), false)),
-					E('td', { 'class': 'zont-mono' }, counterText(a.hits))
-				]));
-			});
-		}
-		if (self.hitFilter === 'all' || self.hitFilter === 'nft') {
-			ruleHits.filter(Boolean).forEach(function(r) {
-				if (Number(r.pkts || 0) > 0) {
-					hitRows.push(E('tr', {}, [
-						E('td', {}, r.name || '-'),
-						E('td', {}, badge('accent', '策略规则', false)),
-						E('td', {}, badge('muted', 'NFT', false)),
-						E('td', { 'class': 'zont-mono' }, String(r.pkts || 0) + ' 包 (' + fmtBytes(r.bytes || 0) + ')')
-					]));
-				}
-			});
-		}
-
-		if (!hitRows.length) {
-			hitRows.push(E('tr', {}, [
-				E('td', { 'colspan': '4', 'class': 'zont-empty' }, sqm.available ? '当前尚未命中 DPI 识别应用。' : '应用识别状态不可用。')
-			]));
-		}
-
-		var arZoneMap = {
-			idle: '空闲恢复',
-			hold: '保持',
-			safe: '安全提速',
-			alarm: '拥塞降速',
-			alarm_ul: '上行拥塞',
-			alarm_dl: '下行拥塞',
-			alarm_loss: '丢包降速'
-		};
-		var arZone = ar.state ? (arZoneMap[ar.state] || ar.state) : '-';
-		var arIsAlarm = typeof ar.state === 'string' && ar.state.indexOf('alarm') === 0;
-		var arStandby = ar.running ? '' : autorateStandbyReason();
-		var arText = ar.running
-			? (arZone + ' · ' + (ar.rtt_ms == null ? '—' : ar.rtt_ms) + ' ms')
-			: (arStandby ? '待机（未满足条件）' : '待机');
-		var arRates = [];
-		if (ar.running && Number(ar.ul_kbps) > 0) arRates.push('↑' + (Number(ar.ul_kbps) / 1000).toFixed(1) + 'M');
-		if (ar.running && Number(ar.dl_kbps) > 0) arRates.push('↓' + (Number(ar.dl_kbps) / 1000).toFixed(1) + 'M');
-		var arSub = ar.running
-			? ('基线 ' + (ar.base_ms != null ? ar.base_ms : '—') + ' ms · Δ ' + (ar.delta_ms != null ? ar.delta_ms : '—') + ' ms' +
-				(arRates.length ? (' · ' + arRates.join(' / ')) : ''))
-			: (arStandby || '启用 Autorate 且设定限速后生效');
-
-		var hitFilterDefs = [
-			{ key: 'all', label: '全部命中' },
-			{ key: 'dpi', label: '仅 DPI 应用' },
-			{ key: 'nft', label: '仅 NFT 策略' }
-		];
-
-		return E('div', { 'style': 'width:100%;' }, [
-			sqm.available ? E('div', { 'class': 'zont-kpi-grid', 'style': 'margin-bottom: 12px;' }, [
-				E('div', { 'class': 'zont-kpi' }, [
-					E('div', { 'class': 'zont-kpi-label' }, '策略代次'),
-					E('div', { 'class': 'zont-kpi-val is-md' }, '#' + (cfg.policy_gen || 0)),
-					E('div', { 'class': 'zont-kpi-sub' }, cfg.strict_q0 ? 'Q0 严格优先：开' : 'DWRR 权重调度')
-				]),
-				E('div', { 'class': 'zont-kpi' }, [
-					E('div', { 'class': 'zont-kpi-label' }, 'WAN 出口设备'),
-					E('div', { 'class': 'zont-kpi-val is-md' }, cfg.wan_dev || '-'),
-					E('div', { 'class': 'zont-kpi-sub' }, 'SE-DDR ' + (cfg.seddr_mb || 0) + ' MB')
-				]),
-				E('div', { 'class': 'zont-kpi' }, [
-					E('div', { 'class': 'zont-kpi-label' }, 'DPI 识别规则库'),
-					E('div', { 'class': 'zont-kpi-val is-md' }, '域名 ' + (cfg.domain_rules || 0) + ' / 特征 ' + (cfg.sig_rules || 0)),
-					E('div', { 'class': 'zont-kpi-sub' }, '白名单 ' + (cfg.whitelist_count || 0) + ' · 学习端口 ' + (cfg.learned_ports || 0))
-				]),
-				E('div', { 'class': 'zont-kpi' }, [
-					E('div', { 'class': 'zont-kpi-label' }, '动态调速 (Autorate)'),
-					E('div', { 'class': 'zont-kpi-val is-md ' + (ar.running ? (arIsAlarm ? 'zont-warn' : 'zont-ok') : (arStandby ? 'zont-warn' : 'zont-muted')) }, arText),
-					E('div', { 'class': 'zont-kpi-sub' }, arSub)
-				])
-			]) : E('div', { 'class': 'zont-empty' }, 'SQM 状态不可用，请检查流控服务和访问权限。'),
-			E('div', { 'class': 'zont-toolbar' }, [
-				E('button', {
-					'type': 'button',
-					'class': 'cbi-button cbi-button-action',
-					'click': ui.createHandlerFn(self, 'refreshStatus')
-				}, '刷新实时状态'),
-				E('button', {
-					'type': 'button',
-					'class': 'cbi-button cbi-button-neutral',
-					'disabled': self.formMap.readonly || null,
-					'click': function(ev) {
-						var b = ev.currentTarget;
-						b.disabled = true;
-						runChecked(SQM, ['apply']).then(function() {
-							return fetchSqmStatus();
-						}).then(function(s) {
-							self.sqmData = s || {};
-							checkSqm(self.sqmData);
-							notify('info', '已请求重载并核对流控启用状态。');
-							if (self.liveContainer)
-								dom.content(self.liveContainer, self.buildLiveStatusNode());
-						}).catch(function(err) {
-							notify('error', '下发流控规则失败：' + (err && err.message ? err.message : String(err)));
-						}).then(function() { b.disabled = false; });
-					}
-				}, '立即重载流控规则'),
-				E('button', {
-					'type': 'button',
-					'class': 'cbi-button cbi-button-neutral',
-					'disabled': self.formMap.readonly || null,
-					'click': function(ev) {
-						var b = ev.currentTarget;
-						b.disabled = true;
-						runChecked(SQM, ['flow-limit', 'clear']).then(function() {
-							return runChecked(SQM, ['app-limit', 'clear']);
-						}).then(function() {
-							notify('info', '已清空所有临时单流与单应用限速规则。');
-							return fetchSqmStatus();
-						}).then(function(s) {
-							self.sqmData = s || {};
-							if (self.liveContainer)
-								dom.content(self.liveContainer, self.buildLiveStatusNode());
-						}).catch(function(err) {
-							notify('error', '临时限速未全部清空。' + err.message);
-						}).then(function() { b.disabled = false; });
-					}
-				}, '清空临时限速')
-			]),
-			E('div', { 'class': 'zont-kicker', 'style': 'margin:10px 0 6px;' }, '8 级硬件优先级队列分布 (Q0 → Q7)'),
-			E('div', { 'class': 'zont-table-wrap no-max', 'style': 'margin-bottom:14px;' }, [
-				E('table', { 'class': 'zont-table' }, [
-					E('thead', {}, [
-						E('tr', {}, [
-							E('th', {}, '优先级队列'),
-							E('th', {}, 'DWRR 权重（无调度快照时取配置）'),
-							E('th', {}, '活跃流'),
-							E('th', {}, '数据包'),
-							E('th', {}, '累计流量与占比')
-						])
-					]),
-					E('tbody', {}, qRows)
-				])
-			]),
-			E('div', { 'class': 'zont-toolbar' }, [
-				E('span', { 'class': 'zont-kicker', 'style': 'margin:0;' }, '实时识别应用与策略命中列表'),
-				E('span', { 'class': 'zont-toolbar-spacer' })
-			].concat(hitFilterDefs.map(function(fd) {
-				return E('button', {
-					'type': 'button',
-					'class': 'zont-filter-chip' + (self.hitFilter === fd.key ? ' is-active' : ''),
-					'click': function() {
-						self.hitFilter = fd.key;
-						if (self.liveContainer)
-							dom.content(self.liveContainer, self.buildLiveStatusNode());
-					}
-				}, fd.label);
-			}))),
-			E('div', { 'class': 'zont-table-wrap' }, [
-				E('table', { 'class': 'zont-table' }, [
-					E('thead', {}, [
-						E('tr', {}, [
-							E('th', {}, '识别应用 / 规则'),
-							E('th', {}, '分配队列'),
-							E('th', {}, '识别方式'),
-							E('th', {}, '命中次数')
-						])
-					]),
-					E('tbody', {}, hitRows)
-				])
-			])
-		]);
 	},
 
 	render: function(data) {
@@ -940,60 +418,33 @@ return view.extend({
 		this.sqmData = (data && data.sqm) || {};
 		this.wifi7Data = (data && data.wifi7) || {};
 		this.pendingSys = {};
-		// Refresh telemetry without changing the baseline of unsaved edits.
+		// Keep a clean baseline of loaded system settings for unsaved edit diffs.
 		this.formStatus = this.npuData;
 
 		var off = this.npuData.offload || {};
 		var sys = this.npuData.system || {};
 
-		var m = new form.Map('sqm-npu', '硬件加速与流控',
-			'统一管理 ZX279133 NPU 硬件流卸载、全锥型 NAT、TCP/CPU 性能调优以及 8 级硬件队列智能流控 (SQM)。修改参数后点击底部「保存并应用」生效。');
+		var m = new form.Map('sqm-npu', '硬件加速',
+			'配置网络硬件转发、CPU 调频策略与智能流控参数。修改后点击底部「保存并应用」生效。');
 		this.formMap = m;
 
 		var s = m.section(form.NamedSection, 'wan', 'wan');
 		s.anonymous = true;
 		s.addremove = false;
 
-		s.tab('accel', '硬件加速与系统');
+		s.tab('accel', '硬件加速与调频');
 		s.tab('basic', '智能流控 (SQM)');
-		s.tab('autorate', '动态调速 (Autorate)');
-		s.tab('advanced', '高级流控参数');
-		s.tab('live', '队列与实时状态');
+		s.tab('autorate', '动态调速');
+		s.tab('advanced', '高级参数');
 
 		var o;
 
 		/* =====================================================================
-		 * Tab 1: 硬件加速与系统 (NPU Offload / FullCone NAT / TCP CC / CPU)
+		 * Tab 1: 硬件加速与调频 (流卸载 / 全锥型 NAT / TCP 拥塞控制 / CPU 调频)
 		 * ===================================================================== */
-		o = s.taboption('accel', form.DummyValue, '_hw_summary', '硬件引擎摘要');
-		o.rawhtml = false;
-		self.hwSummaryText = function() {
-			var curOff = (self.npuData && self.npuData.offload) || {};
-			if (typeof curOff.flow_offloading !== 'boolean')
-				return '状态不可用。请检查助手执行权限和 RPC 权限后重新加载页面。';
-			var parts = [];
-			var details = [];
-			if (curOff.api > 0) details.push('API v' + curOff.api);
-			if (curOff.seddr_mb > 0) details.push('SE-DDR ' + curOff.seddr_mb + ' MB');
-			parts.push('NPU 卸载：' + (curOff.ready ? '就绪' + (details.length ? ' (' + details.join(', ') + ')' : '')
-				: curOff.ready === false ? '未就绪' : '状态不可用'));
-			parts.push('全锥型 NAT ' + (curOff.fullcone_active === true ? '规则已加载' :
-				curOff.fullcone_active === false ? '未检测到规则' : '状态未知'));
-			var currentSys = self.npuData.system || {};
-			if (!curOff.tcp_available) parts.push('TCP 算法列表或保存位置不可用');
-			if (!currentSys.cpu_configurable) parts.push('CPU 调频配置不可用');
-			parts.push(bridgeLabel(curOff));
-			return parts.join(' · ');
-		};
-		o.cfgvalue = self.hwSummaryText;
-		o.renderWidget = function() {
-			self.hwSummaryEl = E('span', {}, self.hwSummaryText());
-			return self.hwSummaryEl;
-		};
-
 		if (typeof off.flow_offloading === 'boolean' && typeof off.flow_offloading_hw === 'boolean' && Number.isInteger(off.fullcone)) {
-			o = s.taboption('accel', form.Flag, '_npu_offload', '启用 NPU 硬件流量卸载',
-				'开启后允许符合条件的连接使用硬件流表。关闭时同时关闭软件流卸载。');
+			o = s.taboption('accel', form.Flag, '_npu_offload', '启用硬件流量卸载',
+				'开启后允许符合条件的连接使用硬件流表加速转发；关闭时同时关闭软件流卸载。');
 			o.default = '1';
 			o.rmempty = false;
 			o.cfgvalue = function() {
@@ -1026,7 +477,7 @@ return view.extend({
 		var algorithms = String(off.tcp_available || '').split(/\s+/).filter(Boolean);
 		if (off.tcp_cc && algorithms.indexOf(off.tcp_cc) !== -1) {
 			o = s.taboption('accel', form.ListValue, '_npu_tcp_cc', 'TCP 拥塞控制算法',
-				'只列出内核当前支持的算法。影响光猫本机建立的 TCP 连接。');
+				'仅列出内核当前支持的算法，影响设备本机建立的 TCP 连接。');
 			algorithms.forEach(function(cc) { o.value(cc, cc.toUpperCase()); });
 			o.rmempty = false;
 			o.cfgvalue = function() { return self.formStatus.offload.tcp_cc; };
@@ -1044,7 +495,7 @@ return view.extend({
 				userspace: 'userspace — 手动频率'
 			};
 			o = s.taboption('accel', form.ListValue, '_npu_cpu_gov', 'CPU 调频策略',
-				'选择框优先显示已保存的策略，当前运行策略和频率见页首。');
+				'显示已保存的 CPU 调频策略，保存并应用后即时生效。');
 			availGovs.forEach(function(g) {
 				o.value(g, govLabels[g] || g);
 			});
@@ -1075,7 +526,7 @@ return view.extend({
 
 			if (curMinFreq && Number(curMinFreq) > 0) {
 				cpuMinOpt = s.taboption('accel', form.ListValue, '_npu_cpu_min', 'CPU 最低频率下限',
-					'限制空闲时的最低降频挡位（推荐 688 MHz 兼顾响应与低温）。只修改此项不会改变调频策略。');
+					'限制空闲时的最低降频挡位（推荐 688 MHz 兼顾响应与低温）。仅修改此项不会改变调频策略。');
 				availFreqs.forEach(function(f) {
 					cpuMinOpt.value(f, Math.round(Number(f) / 1000) + ' MHz');
 				});
@@ -1095,7 +546,7 @@ return view.extend({
 			}
 
 			cpuMaxOpt = s.taboption('accel', form.ListValue, '_npu_cpu_max', 'CPU 最高频率上限',
-				'显示保存的频率上限（最高支持 1200 MHz）。只修改此项不会改变调频策略。');
+				'设置保存的最高频率上限（最高支持 1200 MHz）。仅修改此项不会改变调频策略。');
 			availFreqs.forEach(function(f) {
 				cpuMaxOpt.value(f, Math.round(Number(f) / 1000) + ' MHz');
 			});
@@ -1117,8 +568,8 @@ return view.extend({
 		/* =====================================================================
 		 * Tab 2: 智能流控 (SQM)
 		 * ===================================================================== */
-		o = s.taboption('basic', form.Flag, 'enabled', '启用 NPU 硬件智能流控 (SQM)',
-			'使用 ZX279133 的八级队列管理带宽和优先级。');
+		o = s.taboption('basic', form.Flag, 'enabled', '启用硬件智能流控 (SQM)',
+			'使用八级硬件队列管理带宽分配和流量优先级。');
 		o.default = '0';
 		o.rmempty = false;
 
@@ -1128,7 +579,7 @@ return view.extend({
 		o.rmempty = true;
 
 		o = s.taboption('basic', form.Value, 'upload', '上行带宽上限 (kbit/s)',
-			'填写实际测速的 90–95%（例如 100M 上行填 95000）；填 0 表示不限制总上行仅按优先级调度。');
+			'填写实际测速的 90–95%（例如 100M 上行填 95000）；填 0 表示不限制总上行，仅按优先级调度。');
 		o.validate = bandwidth;
 		o.placeholder = '0';
 
@@ -1175,7 +626,7 @@ return view.extend({
 			} else {
 				self.autorateStandbyEl.className = 'zont-muted';
 				self.autorateStandbyEl.textContent = uci.get('sqm-npu', 'wan', 'autorate') === '1'
-					? '当前配置满足动态调速运行条件，详见「队列与实时状态」页签。'
+					? '当前配置已满足动态调速运行条件，保存并应用后生效。'
 					: '启用动态调速并设定至少一个方向的带宽上限后自动生效。';
 			}
 		};
@@ -1232,7 +683,7 @@ return view.extend({
 		};
 
 		/* =====================================================================
-		 * Tab 4: 高级流控参数 (完整保留全部 sqm-npu 参数)
+		 * Tab 4: 高级参数 (完整保留全部 sqm-npu 调优参数)
 		 * ===================================================================== */
 		o = s.taboption('advanced', form.Flag, 'strict_q0', '启用 Q0 严格优先级 (Strict Priority)',
 			'让 Q0 最高优先级队列绝对优先发送；建议配合下方 Q0 带宽上限防止饿死低优先级队列。');
@@ -1322,52 +773,31 @@ return view.extend({
 		o.datatype = 'range(1,365)';
 		o.placeholder = '30';
 
-		/* =====================================================================
-		 * Tab 5: 队列与实时状态 (可视化队列占比与 DPI 列表)
-		 * ===================================================================== */
-		o = s.taboption('live', form.DummyValue, '_live_queues');
-		o.render = function() {
-			self.liveContainer = E('div', { 'style': 'padding: 12px 16px;' }, [
-				self.buildLiveStatusNode()
-			]);
-			return self.liveContainer;
-		};
-
-		this.linkContainer = E('div', {}, [this.buildLinkStatus()]);
-		this.headerRightEl = E('div', { 'class': 'zont-header-right' }, this.buildHeaderBadges());
 		var headerEl = E('div', { 'class': 'zont-header' }, [
 			E('div', { 'class': 'zont-header-left' }, [
-				E('div', { 'class': 'zont-header-icon' }, [makeIcon('cpu', 20)]),
+				E('div', { 'class': 'zont-header-icon' }, [makeIcon('bolt', 20)]),
 				E('div', {}, [
-					E('div', { 'class': 'zont-kicker' }, 'ZX279133 NPU · WOE WIFI 7 & SMART SQM'),
-					E('h2', { 'class': 'zont-header-title' }, '硬件加速与智能流控中心'),
+					E('h2', { 'class': 'zont-header-title' }, '硬件加速'),
 					E('div', { 'class': 'zont-header-sub' },
-						'NPU 硬件流卸载、ZX279201 2.5G 桥接、Wi-Fi 7 (WOE / MRU / MLO) 与 8 级队列智能流控看板。')
+						'配置网络硬件转发、CPU 调频策略、Wi-Fi 7 特性与智能流控')
 				])
-			]),
-			this.headerRightEl
+			])
 		]);
 
+		var unavailableNotice = (typeof off.flow_offloading !== 'boolean')
+			? E('div', {
+				'class': 'alert-message warning',
+				'style': 'margin-bottom:12px;border-radius:12px;'
+			}, '未能读取硬件转发与系统配置接口，请检查助手执行权限或刷新页面后重试。')
+			: null;
+
 		return m.render().then(function(mapNode) {
-			if (typeof poll !== 'undefined' && poll.add) {
-				poll.add(function() {
-					if ((typeof document !== 'undefined' && document.hidden) || self.wifi7Busy || self.applying) return;
-					return self.refreshStatus();
-				}, 5);
-			}
-			if (typeof document !== 'undefined' && document.addEventListener) {
-				document.addEventListener('visibilitychange', function() {
-					if (!document.hidden && !self.wifi7Busy && !self.applying)
-						self.refreshStatus();
-				});
-			}
 			self.wifi7Container = E('div', {}, [self.buildWifi7()]);
-			return E('div', { 'class': 'zont-page' }, [
-				headerEl,
-				self.linkContainer,
-				self.wifi7Container,
-				mapNode
-			]);
+			var nodes = [headerEl, self.wifi7Container];
+			if (unavailableNotice)
+				nodes.push(unavailableNotice);
+			nodes.push(mapNode);
+			return E('div', { 'class': 'zont-page' }, nodes);
 		});
 	},
 

@@ -9,13 +9,13 @@ use dispatch::{Action, Applet, ENGINE_BANNER};
 use std::io::{self, Write};
 use zte_sys as _;
 
-/// Complete 37-applet multi-call dispatch table:
-/// - 16 ZWRT-OS 2.0 OS & control-plane applets (`init` + all 15 pure-Rust 2.0 crates)
+/// Complete 38-applet multi-call dispatch table:
+/// - 17 ZWRT-OS 2.0 OS & control-plane applets (`init` + all 16 pure-Rust 2.0 crates)
 /// - 21 preserved v1.5.0 ZTE ZX279133/ZX279132 hardware, PON, SQM & IPTV applets
 /// (plus symlink aliases in `dispatch::SYMLINK_ALIASES` for `sysupgrade`, `zte-pon-omci`,
 ///  `zte-sqm-ctl`, `omcproxy`, `msd`, etc.)
 static APPLETS: &[Applet] = &[
-    // --- ZWRT-OS 2.0 Core OS & Control-Plane Applets (16 entries: init + 15 crates) ---
+    // --- ZWRT-OS 2.0 Core OS & Control-Plane Applets (17 entries: init + 16 crates) ---
     Applet {
         name: "init",
         entry: zwrt_init::run_cli,
@@ -79,6 +79,10 @@ static APPLETS: &[Applet] = &[
     Applet {
         name: "zwrt-cockpit",
         entry: zwrt_cockpit::run_cli,
+    },
+    Applet {
+        name: "zte-ota",
+        entry: zte_ota::run_cli,
     },
     // --- Existing v1.5.0 ZTE ZX279133/ZX279132 Applets (21 preserved entries) ---
     // zte-npu-ctl (4 applets)
@@ -213,8 +217,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registers_all_37_unique_applets_and_preserves_all_legacy_symlinks() {
-        assert_eq!(APPLETS.len(), 37);
+    fn registers_all_38_unique_applets_and_preserves_all_legacy_symlinks() {
+        assert_eq!(APPLETS.len(), 38);
         let expected_2_0 = [
             "init",
             "zwrt-init",
@@ -232,6 +236,7 @@ mod tests {
             "zwrt-sysupgrade",
             "zwrt-hal",
             "zwrt-cockpit",
+            "zte-ota",
         ];
         let expected_legacy = [
             "npu-qos",
@@ -257,7 +262,7 @@ mod tests {
             "zte-iptv-ctl",
         ];
         let names: HashSet<&str> = APPLETS.iter().map(|a| a.name).collect();
-        assert_eq!(names.len(), 37);
+        assert_eq!(names.len(), 38);
         for name in expected_2_0.iter().chain(expected_legacy.iter()) {
             assert!(names.contains(name), "missing applet: {name}");
         }
@@ -286,6 +291,10 @@ mod tests {
         assert_eq!(run(&["/sbin/zwrt-cockpit".into(), "verify".into()]), 0);
         assert_eq!(
             run(&["/sbin/zwrt-core".into(), "zwrt-hal".into(), "boards".into(), "--json".into()]),
+            0
+        );
+        assert_eq!(
+            run(&["/usr/sbin/zte-ota".into(), "--help".into()]),
             0
         );
     }

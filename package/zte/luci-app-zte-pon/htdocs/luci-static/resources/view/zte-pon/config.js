@@ -179,7 +179,6 @@ return view.extend({
 	statusData: null,
 	loadError: null,
 	formMap: null,
-	activeScenario: 'router',
 
 	load: function() {
 		var self = this;
@@ -212,13 +211,6 @@ return view.extend({
 		var fac = this.statusData.factory || {};
 		var netdevs = this.statusData.netdevs || {};
 		var ponName = (netdevs.pon && netdevs.pon.name) || uci.get('pon', 'main', 'device') || 'pon';
-
-		if (uci.get('pon', 'main', 'serial_number') || uci.get('pon', 'main', 'macaddr'))
-			this.activeScenario = 'clone';
-		else if (uci.get('network', 'wan', 'proto') && uci.get('network', 'wan', 'proto') !== 'none')
-			this.activeScenario = 'router';
-		else
-			this.activeScenario = 'auth';
 
 		var m = new form.Map('pon', '光猫配置', '');
 		this.formMap = m;
@@ -309,7 +301,7 @@ return view.extend({
 
 		/* Tab 2: 宽带拨号与全锥型 NAT */
 		o = s.taboption('wan_nat', form.ListValue, '_fw_fullcone', '全锥型 NAT (FullCone NAT)',
-			'应用后重载防火墙，实际状态请在硬件加速页核对。');
+			'开启后可改善联机游戏与 P2P 连通性，应用时将自动重载防火墙。');
 		o.value('0', '关闭全锥型 NAT');
 		o.value('2', '高性能全锥型 NAT（推荐）');
 		o.default = '0';
@@ -329,7 +321,7 @@ return view.extend({
 		};
 
 		o = s.taboption('wan_nat', form.ListValue, '_fw_offload', 'NPU 硬件流表卸载',
-			'指定流卸载策略，实际加速情况请在硬件加速页核对。');
+			'开启硬件流表卸载可显著降低高带宽转发时的 CPU 占用。');
 		o.value('0', '关闭（纯 CPU 转发）');
 		o.value('1', '软件流卸载');
 		o.value('2', 'NPU 硬件流卸载（推荐）');
@@ -373,7 +365,7 @@ return view.extend({
 		};
 
 		o = s.taboption('wan_nat', form.Flag, '_fw_synflood', 'SYN Flood 泛洪防护',
-			'启用防火墙 TCP SYN 限速保护（firewall.@defaults[0].synflood_protect）。');
+			'启用防火墙 TCP SYN 限速保护，防御异常连接洪泛。');
 		o.default = '1';
 		o.rmempty = false;
 		o.cfgvalue = function() {
@@ -672,14 +664,10 @@ return view.extend({
 			E('div', { 'class': 'zont-header-left' }, [
 				E('div', { 'class': 'zont-header-icon' }, [ api.svgIcon('sliders', 20) ]),
 				E('div', {}, [
-					E('div', { 'class': 'zont-kicker' }, 'ONT ACCESS & PROVISIONING'),
-					E('h2', { 'class': 'zont-header-title' }, '光猫接入配置中心'),
+					E('h2', { 'class': 'zont-header-title' }, '光猫配置'),
 					E('div', { 'class': 'zont-header-sub' },
-						'保存仅暂存编辑。保存并应用使用 LuCI 回滚保护，应用后请在概览状态或硬件加速页核对生效情况。')
+						'管理光口接入认证、宽带拨号、设备克隆与光模块参数，保存并应用默认启用回滚保护。')
 				])
-			]),
-			E('div', { 'class': 'zont-header-right' }, [
-				api.pillCta('查看概览状态', L.url('admin', 'ont', 'status'), 'dark')
 			])
 		]);
 
@@ -689,33 +677,6 @@ return view.extend({
 				if (tabLink) tabLink.click();
 			};
 
-			var modeCards = [
-				{ id: 'auth', tab: 'auth', title: '1. 光口接入与 LOID 认证', tag: 'XG-PON / LOID', desc: '选择局端 PON 制式，配置运营商 LOID / Password / Registration ID 与接入开关。' },
-				{ id: 'router', tab: 'wan_nat', title: '2. 宽带拨号、NAT 与加速', tag: 'PPPoE / FullCone', desc: '配置 WAN 子接口 VLAN、PPPoE/DHCP 或停用拨号，并管理全锥型 NAT 与流卸载策略。' },
-				{ id: 'clone', tab: 'identity', title: '3. 运营商设备克隆与出厂标识', tag: 'SN / MAC / Vendor', desc: '替代原厂光猫时克隆旧猫 SN、MAC、厂商 ID 与型号，或一键补全本机出厂空白项。' }
-			];
-
-			var cardEls = [];
-			modeCards.forEach(function(mc) {
-				var el = E('div', {
-					'class': 'zont-mode-card' + (self.activeScenario === mc.id ? ' is-active' : ''),
-					'click': function() {
-						self.activeScenario = mc.id;
-						cardEls.forEach(function(c, idx) {
-							c.className = 'zont-mode-card' + (modeCards[idx].id === mc.id ? ' is-active' : '');
-						});
-						switchTab(mc.tab);
-					}
-				}, [
-					E('div', { 'class': 'zont-mode-title' }, [
-						E('span', {}, mc.title),
-						E('span', { 'class': 'zont-port-tag' }, mc.tag)
-					]),
-					E('div', { 'class': 'zont-mode-desc' }, mc.desc)
-				]);
-				cardEls.push(el);
-			});
-
 			var hashTab = String(window.location.hash || '').replace(/^#/, '');
 			if (hashTab && /^(auth|wan_nat|identity|advanced)$/.test(hashTab))
 				window.setTimeout(function() { switchTab(hashTab); }, 0);
@@ -723,10 +684,9 @@ return view.extend({
 			return E('div', { 'class': 'zont-page' }, [
 				headerEl,
 				self.applyState === 'failed' ? E('div', { 'class': 'alert-message error' },
-					'上次光猫配置应用失败。请核对运行状态和系统日志，配置保存不代表驱动已生效。') :
+					'上次光猫配置应用失败，请核对运行状态和系统日志。') :
 					self.applyState === 'pending' ? E('div', { 'class': 'alert-message warning' }, '光猫配置尚未收到应用结果。') : '',
-				self.loadError ? E('div', { 'class': 'alert-message error' }, '状态读取异常：' + self.loadError) : '',
-				E('div', { 'class': 'zont-modes' }, cardEls),
+				self.loadError ? E('div', { 'class': 'alert-message error' }, '设备信息读取异常：' + self.loadError) : '',
 				mapNode
 			]);
 		});

@@ -365,6 +365,8 @@ load_config
         js_path = LUCI_ROAM / 'htdocs/luci-static/resources/view/network/zte-roam.js'
         js_src = js_path.read_text()
 
+        self.assertEqual(menu['admin/ont']['title'], '光猫管理')
+        self.assertEqual(menu['admin/ont/roam']['order'], 30)
         self.assertEqual(menu['admin/ont/roam']['action']['path'], 'network/zte-roam')
         self.assertEqual(ucitrack, {'config': 'zte_roam', 'init': 'usteer'})
         # Least-privilege ACL: no arbitrary file exec, only zte_roam UCI
@@ -374,7 +376,11 @@ load_config
         self.assertNotIn('file', acl['write'])
         for method in ('local_info', 'remote_info', 'connected_clients', 'get_config', 'roam_stats'):
             self.assertIn(method, acl['read']['ubus']['usteer'])
-            self.assertIn(f"method: '{method}'", js_src)
+        # Pure-config UI invariants: strictly zte_roam UCI form, zero live telemetry polling
+        self.assertIn("new form.Map('zte_roam'", js_src)
+        self.assertNotIn("form.Map('wireless'", js_src)
+        self.assertNotIn("form.Map('usteer'", js_src)
+        self.assertNotIn("poll.add", js_src)
 
         subprocess.run(['node', '--check', str(js_path)], check=True)
 

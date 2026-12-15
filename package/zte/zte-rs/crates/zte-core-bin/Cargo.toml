@@ -13,7 +13,7 @@ path = "src/main.rs"
 zte-sys = { path = "../zte-sys" }
 zte-hal = { path = "../zte-hal" }
 
-# ZWRT-OS 2.0 core OS subsystems (15 crates)
+# ZWRT-OS 2.0 core OS subsystems (16 crates)
 zwrt-txcfg = { path = "../zwrt-txcfg" }
 zwrt-flight = { path = "../zwrt-flight" }
 zwrt-init = { path = "../zwrt-init" }
@@ -28,6 +28,7 @@ zte-miniolt = { path = "../zte-miniolt" }
 zte-agentd = { path = "../zte-agentd" }
 zte-mcp = { path = "../zte-mcp" }
 zwrt-cockpit = { path = "../zwrt-cockpit" }
+zte-ota = { path = "../zte-ota" }
 
 # Existing v1.5.0 ZTE ZX279133/ZX279132 hardware & PON/SQM/IPTV crates
 zte-sqm-helpers = { path = "../zte-sqm-helpers" }

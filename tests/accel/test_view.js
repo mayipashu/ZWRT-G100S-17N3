@@ -25,7 +25,7 @@ const form = { Map: class {
 			return fields[name] = { option: name, choices: {}, value(k, v) { this.choices[k] = v; }, formvalue() { return config[name]; } };
 		} };
 	}
-	async render() { return fields._live_queues.render(); }
+	async render() { return { tag: 'div', children: [] }; }
 	async save(cb) {
 		for (const key in edits) fields[key].write('wan', edits[key]);
 		if (cb) cb();
@@ -46,8 +46,13 @@ const page = Function(...Object.keys(stubs), src)(...Object.values(stubs));
 const text = node => JSON.stringify(node);
 (async () => {
 	await page.render({ npu: {}, sqm: {} });
-	assert.match(text(page.buildHeaderBadges()), /硬件状态不可用/);
-	assert.match(text(page.buildLiveStatusNode()), /SQM 状态不可用/);
+	// Pure-config page: removed status display boards must not be present
+	assert.equal(page.buildHeaderBadges, undefined);
+	assert.equal(page.buildLiveStatusNode, undefined);
+	assert.equal(page.buildLinkStatus, undefined);
+	assert.equal(page.buildWifiStatus, undefined);
+	assert.equal(fields._live_queues, undefined);
+	assert.equal(fields._hw_summary, undefined);
 	assert.equal(fields._npu_offload, undefined);
 	assert.equal(fields.enabled.default, '0');
 	assert.equal(fields.autorate.default, '0');
@@ -78,8 +83,6 @@ const text = node => JSON.stringify(node);
 	assert.notEqual(fields.autorate_dec_ms.validate('wan', '8'), true);
 	const standbyBanner = fields._autorate_standby_note.renderWidget();
 	assert.match(standbyBanner.textContent, /带宽上限均为 0.*待机/);
-	page.sqmData = { available: true, config: { policy_gen: 2, wan_dev: 'pon' }, queues: [], autorate: { running: false } };
-	assert.match(text(page.buildLiveStatusNode()), /待机（未满足条件）.*带宽上限均为 0/);
 	delete config.autorate;
 	assert.equal(fields.profile.cfgvalue('wan'), 'smart');
 	assert.equal(fields.ds_bt_mode.cfgvalue('wan'), 'auto');
@@ -90,71 +93,6 @@ const text = node => JSON.stringify(node);
 	assert.notEqual(fields.autorate_max_pct.validate('wan', '70'), true);
 	config.autorate_max_pct = '130';
 	assert.equal(fields.autorate_max_pct.cfgvalue('wan'), '120');
-	page.sqmData = { available: true, config: { policy_gen: 2, wan_dev: 'pon' }, queues: [],
-		autorate: { running: true, state: 'alarm_ul', rtt_ms: 28.4, base_ms: 11.2, delta_ms: 17.2, ul_kbps: 42000, dl_kbps: 850000 } };
-	assert.match(text(page.buildLiveStatusNode()), /上行拥塞 · 28.4 ms.*基线 11.2 ms · Δ 17.2 ms · ↑42.0M \/ ↓850.0M/);
-	assert.match(text(page.buildLinkStatus()), /ZX279201 状态不可用/);
-	page.npuData = { offload: { zx279201_ready: true, zx279201_10g_link: true,
-		zx279201_2500basex_link: true, zx279201_phy_link: true,
-		zx279201_speed_mbps: 1000, zx279201_duplex: 'full' } };
-	assert.match(text(page.buildLinkStatus()), /10G 主干已连接.*LAN1 1000 Mbps 全双工/);
-	page.npuData.offload.zx279201_phy_link = null;
-	assert.match(text(page.buildLinkStatus()), /10G 主干已连接.*LAN1 未知/);
-	page.npuData.offload.zx279201_phy_link = false;
-	assert.match(text(page.buildLinkStatus()), /LAN1 未连接/);
-	page.npuData = { offload: { flow_offloading: true, flow_offloading_hw: true,
-		ready: true, flowtable_hw: true, conntrack_total: 45, conntrack_offload: 14,
-		conntrack_hw: 9, tcp_cc: 'bbr', fullcone: 2, fullcone_active: true },
-		system: { cpu_gov: 'performance', cpu_cur_khz: 1000000, temp_cpu_c: 49.3 } };
-	assert.match(text(page.buildHeaderBadges()), /NPU 就绪.*全锥型 NAT 规则已加载.*TCP BBR.*performance.*1000 MHz.*49.3/);
-	assert.match(text(page.buildLinkStatus()), /硬件卸载 9.*合计 14.*跟踪连接 45/);
-	page.npuData.offload.fullcone_active = null;
-	page.npuData.offload.flowtable_hw = null;
-	assert.match(text(page.buildHeaderBadges()), /流表状态未知.*NAT 规则读取失败/);
-	for (const [mode, woe_enabled, expected] of [
-		['linux-sw-only', false, /纯软件/], ['idm-direct-d15', false, /D-15/],
-		['woe-hw-d16', true, /D-16/], ['woe-hw-d16', false, /状态不可用/],
-		[null, null, /状态不可用/]
-	]) {
-		page.npuData = { wifi: { mode, woe_enabled, bands: [{ en: true, batches: 0 }] } };
-		const wifi = text(page.buildWifiStatus());
-		assert.match(wifi, expected);
-		assert.match(wifi, /回收批次 0 · 硬件完成令牌 —/);
-	}
-	page.npuData = { wifi: { mode: 'woe-hw-d16', woe_enabled: true, stas: 0, zcam: 0,
-		bands: [{ mld: true, channel: 1, width_mhz: 20, ap_state: 'ENABLED', authorized: 3, up_mbps: 111 },
-			{ channel: 44, width_mhz: 160, ap_state: 'DFS', mld: false, authorized: 1, down_mbps: 222 }] } };
-	const mld = text(page.buildWifiStatus());
-	assert.match(mld, /WOE 引擎已启用 · 站点记录 0 · ZCAM 标记 0/);
-	assert.match(mld, /终端绑定与 TX_FREE 增量未上报/);
-	assert.doesNotMatch(mld, /MLO \/ MLD 走软件转发/);
-	assert.match(mld, /主信道 44 · 带宽 160 MHz · AP DFS 信道检查中/);
-	assert.doesNotMatch(mld, /111 Mbps|222 Mbps|硬件转发已启用/);
-	page.npuData.wifi.peers = {
-		mlo: {seen:1, requested:0, hw_free:0, hw_delta:0, host_delta:30},
-		mld_single: {seen:3, requested:1, hw_free:19, hw_delta:4, host_delta:0},
-		ordinary: {seen:0, requested:0, hw_free:0, hw_delta:0, host_delta:0}
-	};
-	const peers = text(page.buildWifiStatus());
-	assert.match(peers, /MLO 终端 · 1 台 · 未见绑定 · 硬件 TX_FREE 累计 0 · 本次采样新增 0，主机回收新增 30/);
-	assert.match(peers, /MLO 接入点下的普通终端 · 3 台 · 有绑定记录 1 台，映射未确认 · 硬件 TX_FREE 累计 19 · 本次采样新增 4/);
-	assert.match(peers, /普通接入点终端 · 无站点记录/);
-	assert.match(peers, /终端实收需在接收端验证/);
-	assert.doesNotMatch(peers, /硬件加速已生效|终端已收包|ZCAM 标记 1/);
-	page.npuData.wifi.peers.mlo.hw_delta = null;
-	assert.match(text(page.buildWifiStatus()), /增量不可比/);
-	page.npuData.wifi.peers.mlo.requested = 2;
-	assert.match(text(page.buildWifiStatus()), /MLO 终端 · 绑定状态未知/);
-	delete page.npuData.wifi.peers;
-	Object.assign(page.npuData.wifi, { stas: 7, zcam: 7, bands: [
-		{ channel: 6, width_mhz: 20, ap_state: 'ENABLED', mld: false, authorized: 2, up_mbps: 72.2 },
-		{ channel: 44, width_mhz: 160, ap_state: 'ENABLED', mld: false, authorized: 5, up_mbps: 2593.5, down_mbps: 6 }
-	] });
-	const ap = text(page.buildWifiStatus());
-	assert.match(ap, /站点记录 7 · ZCAM 标记 7/);
-	assert.match(ap, /已授权 2 台 · 上行最高 72.2 Mbps · 下行最高 未知/);
-	assert.match(ap, /已授权 5 台 · 上行最高 2593.5 Mbps · 下行最高 6 Mbps/);
-	assert.match(ap, /可能来自不同终端，不代表实收吞吐/);
 	await page.render({ npu: { system: {}, offload: {
 		flow_offloading: true, flow_offloading_hw: false, fullcone: 0
 	} } });

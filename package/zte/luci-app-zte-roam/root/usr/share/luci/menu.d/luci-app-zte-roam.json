@@ -1,6 +1,6 @@
 {
 	"admin/ont": {
-		"title": "光猫模块",
+		"title": "光猫管理",
 		"order": 75,
 		"action": {
 			"type": "firstchild",
@@ -9,7 +9,7 @@
 	},
 	"admin/ont/roam": {
 		"title": "全光无缝漫游",
-		"order": 35,
+		"order": 30,
 		"action": {
 			"type": "view",
 			"path": "network/zte-roam"
