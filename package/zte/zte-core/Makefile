@@ -70,7 +70,7 @@ define Package/zte-core/install
 	$(foreach app,$(call core_links,sbin),$(LN) zte-core $(1)/usr/sbin/$(app);)
 	$(foreach app,$(call core_links,libexec),$(LN) ../sbin/zte-core $(1)/usr/libexec/$(app);)
 	$(INSTALL_DIR) $(1)/etc/init.d $(1)/usr/share/zte-ota/keys
-	printf '%s\n' "$(ZWRT_BUILD_ID)" | grep -Eq '^[0-9a-f]{40}$$'
+	python3 -c 'import re, sys; sys.exit(0 if re.fullmatch(r"[0-9a-f]{40}", sys.argv[1]) else 1)' "$(ZWRT_BUILD_ID)"
 	printf '%s\n' "$(ZWRT_BUILD_ID)" > $(1)/etc/zwrt_build
 	$(INSTALL_BIN) ./files/etc/init.d/zte-ota-confirm $(1)/etc/init.d/zte-ota-confirm
 	if [ -f ./files/usr/share/zte-ota/keys/release-current.pub ]; then \
