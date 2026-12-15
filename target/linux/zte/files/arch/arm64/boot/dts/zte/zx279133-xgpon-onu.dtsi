@@ -48,8 +48,15 @@
 			no-map;
 		};
 
+		/*
+		 * Driver dynamically honors resource_size() requiring only
+		 * ZX279133_IDM_REQUIRED_SIZE = 0x268000 (2,464 KiB) for legacy
+		 * IDM free rings (zx279133-main.c:1716-1725); active RX/TX
+		 * rings use dmam_alloc_coherent(). Shrinking 10 MiB -> 3 MiB
+		 * keeps 608 KiB headroom and reclaims +7.0 MiB RAM.
+		 */
 		idm_reserved: idm-reserved-memory {
-			size = <0x0 0x00a00000>;
+			size = <0x0 0x00300000>;
 			alignment = <0x0 0x1000>;
 			no-map;
 		};

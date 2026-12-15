@@ -9,7 +9,27 @@ name = "zte-core"
 path = "src/main.rs"
 
 [dependencies]
+# Shared system FFI & HAL
 zte-sys = { path = "../zte-sys" }
+zte-hal = { path = "../zte-hal" }
+
+# ZWRT-OS 2.0 core OS subsystems (15 crates)
+zwrt-txcfg = { path = "../zwrt-txcfg" }
+zwrt-flight = { path = "../zwrt-flight" }
+zwrt-init = { path = "../zwrt-init" }
+zwrt-sandbox = { path = "../zwrt-sandbox" }
+zwrt-sysupgrade = { path = "../zwrt-sysupgrade" }
+zwrt-netd = { path = "../zwrt-netd" }
+zwrt-dnsdhcp = { path = "../zwrt-dnsdhcp" }
+zwrt-fw = { path = "../zwrt-fw" }
+zwrt-wifid = { path = "../zwrt-wifid" }
+zte-mesh = { path = "../zte-mesh" }
+zte-miniolt = { path = "../zte-miniolt" }
+zte-agentd = { path = "../zte-agentd" }
+zte-mcp = { path = "../zte-mcp" }
+zwrt-cockpit = { path = "../zwrt-cockpit" }
+
+# Existing v1.5.0 ZTE ZX279133/ZX279132 hardware & PON/SQM/IPTV crates
 zte-sqm-helpers = { path = "../zte-sqm-helpers" }
 zte-npu-ctl = { path = "../zte-npu-ctl" }
 zte-sqm-engine = { path = "../zte-sqm-engine" }

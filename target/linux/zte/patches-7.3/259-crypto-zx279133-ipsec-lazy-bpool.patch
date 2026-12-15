@@ -1,0 +1,573 @@
+From: ZWRT-OS 2.0 <kernel-dp@zwrt.local>
+Subject: [PATCH] crypto: zx279133-ipsec: lazy 5 MiB PD0 DMA bounce pool with idle release
+
+Convert eager probe-time zx_bpool_init() (which permanently pinned 5.0 MiB
+of DMA RAM — 128 x 20 KiB WC-src + 128 x 20 KiB cached-dst — even on
+routers that never run IPsec or kTLS) to thread-safe on-demand allocation
+plus safe idle reclaim:
+
+1. Zero boot-time bounce pool memory: probe initializes bpool_mutex,
+   bpool_init_work, and atomic bpool_state=ZX_BPOOL_UNINIT without
+   allocating any DMA or page pool slots.
+2. Thread-safe lazy allocation on first active AEAD/kTLS request that
+   enters the PD0 bounce path:
+   - Sleepable callers (CRYPTO_TFM_REQ_MAY_SLEEP && in_task()) allocate
+     synchronously under bpool_mutex and immediately use the pool.
+   - Atomic/softirq callers schedule bpool_init_work and return -ENOSPC so
+     the single first packet falls back to kmalloc cleanly while subsequent
+     packets use the allocated 5 MiB pool.
+   - OOM retry cooldown (5 s) avoids thrashing under memory pressure.
+3. Safe idle release reclaiming the full 5.0 MiB back to the page allocator:
+   - Transitions ZX_BPOOL_READY -> ZX_BPOOL_RELEASING under bpool_lock ONLY
+     when bpool_in_use == 0 and bpool_free_count == bpool_total_slots
+     (returning -EBUSY if any DMA request is still in flight).
+   - Exposed via both /sys/kernel/debug/zx279133-ipsec/bpool_release (0644)
+     and platform device sysfs bpool_release (0644); write 1/release/free
+     to reclaim idle memory, or alloc/warm to pre-warm; read returns state,
+     slots, free, in_use, bytes, lazy_inits, and releases.
+   - Preserves original `pd0_bpool : <free> / <total> free (<slot_kb> KiB ...)`
+     stats format for zwrt-netd turbo parser compatibility, appending state,
+     in_use, alloc KiB, lazy_inits, and releases.
+   - Also changes bounce_slots module parameter to 0644 so slot count can
+     be tuned before lazy init or after idle release.
+
+---
+--- a/drivers/crypto/zte/zx279133-ipsec.c
++++ b/drivers/crypto/zte/zx279133-ipsec.c
+@@ -58,6 +58,7 @@
+ #include <linux/of_address.h>
+ #include <linux/overflow.h>
+ #include <linux/platform_device.h>
++#include <linux/preempt.h>
+ #include <linux/reset.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/rwsem.h>
+@@ -70,6 +71,7 @@
+ #include <linux/uaccess.h>
+ #include <linux/unaligned.h>
+ #include <linux/wait.h>
++#include <linux/workqueue.h>
+ #include <uapi/crypto/cryptodev.h>
+ #include <uapi/linux/zx279133_sec.h>
+ 
+@@ -280,10 +282,17 @@
+ MODULE_PARM_DESC(spin_us, "PD1 (/dev/zx279133-sec & /dev/crypto) adaptive spin-poll window in us (default: 15)");
+ module_param(sec_arena_kb, uint, 0644);
+ MODULE_PARM_DESC(sec_arena_kb, "Default per-fd WC mmap arena size in KiB (default: 1024, range: 64..4096)");
+-module_param(bounce_slots, uint, 0444);
+-MODULE_PARM_DESC(bounce_slots, "Pre-allocated PD0 split DMA bounce pool slots of 20 KiB each (default: 128, 0 to disable, range: 16..256)");
++module_param(bounce_slots, uint, 0644);
++MODULE_PARM_DESC(bounce_slots, "Lazy PD0 split DMA bounce pool slots of 20 KiB each (default: 128, 0 to disable, range: 16..256)");
+ module_param(force_mux_pd0, bool, 0444);
+ MODULE_PARM_DESC(force_mux_pd0, "Force userspace /dev/crypto & /dev/zx279133-sec onto shared PD0 1Q-Mux at boot (default: false)");
++
++enum zx_bpool_state {
++	ZX_BPOOL_UNINIT = 0,
++	ZX_BPOOL_ALLOCATING,
++	ZX_BPOOL_READY,
++	ZX_BPOOL_RELEASING,
++};
+ 
+ enum zx_req_kind {
+ 	ZX_REQ_SKCIPHER = 0,
+@@ -497,8 +506,11 @@
+ 	struct zx_slot_state drain_st[ZX_DRAIN_BATCH];
+ 	int drain_err[ZX_DRAIN_BATCH];
+ 
+-	/* Pre-allocated PD0 split DMA bounce pool (WC src + cached dst) */
++	/* Lazy PD0 split DMA bounce pool (WC src + cached dst, allocated on demand) */
++	struct mutex bpool_mutex;
++	struct work_struct bpool_init_work;
+ 	spinlock_t bpool_lock;
++	atomic_t bpool_state;
+ 	u8 *bpool_src_cpu;
+ 	dma_addr_t bpool_src_dma;
+ 	size_t bpool_src_bytes;
+@@ -508,7 +520,13 @@
+ 	u32 bpool_free_head;
+ 	u32 bpool_free_tail;
+ 	u32 bpool_free_count;
++	u32 bpool_in_use;
+ 	u32 bpool_total_slots;
++	bool bpool_removing;
++	bool bpool_sysfs_created;
++	unsigned long bpool_fail_jiffies;
++	atomic64_t bpool_lazy_inits;
++	atomic64_t bpool_releases;
+ 
+ 	/* Userspace /dev/zx279133-sec queue state (PD1..PD3 dedicated or PD0 mux) */
+ 	spinlock_t pd1_lock;
+@@ -1560,14 +1578,35 @@
+ 			 READ_ONCE(priv->pd0_mux_count) > 0));
+ }
+ 
+-static void zx_bpool_destroy(struct zx279133_ipsec_dev *priv)
++#define ZX_BPOOL_OOM_RETRY_JIFFIES	(5UL * HZ)
++
++static const char *zx_bpool_state_name(int state)
+ {
++	switch (state) {
++	case ZX_BPOOL_UNINIT:
++		return "uninit";
++	case ZX_BPOOL_ALLOCATING:
++		return "allocating";
++	case ZX_BPOOL_READY:
++		return "ready";
++	case ZX_BPOOL_RELEASING:
++		return "releasing";
++	default:
++		return "unknown";
++	}
++}
++
++static void zx_bpool_destroy_locked(struct zx279133_ipsec_dev *priv)
++{
+ 	u32 i, n = priv->bpool_total_slots;
+ 
++	lockdep_assert_held(&priv->bpool_mutex);
++
+ 	priv->bpool_total_slots = 0;
+ 	priv->bpool_free_count = 0;
+ 	priv->bpool_free_head = 0;
+ 	priv->bpool_free_tail = 0;
++	priv->bpool_in_use = 0;
+ 
+ 	if (priv->bpool_dst_cpu) {
+ 		for (i = 0; i < n; i++) {
+@@ -1604,13 +1643,16 @@
+ 	}
+ }
+ 
+-static void zx_bpool_init(struct zx279133_ipsec_dev *priv)
++static int zx_bpool_init_locked(struct zx279133_ipsec_dev *priv)
+ {
+ 	unsigned int want = READ_ONCE(bounce_slots);
+ 	unsigned int n, i, built = 0;
++	unsigned long flags;
+ 
++	lockdep_assert_held(&priv->bpool_mutex);
++
+ 	if (!want || !priv->gcm_dual_dma_ok)
+-		return;
++		return -ENODEV;
+ 
+ 	want = clamp_val(want, 16U, ZX_BOUNCE_POOL_MAX_SLOTS);
+ 
+@@ -1633,8 +1675,8 @@
+ 	}
+ 	if (!priv->bpool_src_cpu) {
+ 		dev_warn(priv->dev,
+-			 "PD0 bounce pool disabled (WC alloc unavailable)\n");
+-		return;
++			 "PD0 lazy bounce pool alloc failed (WC alloc unavailable)\n");
++		return -ENOMEM;
+ 	}
+ 
+ 	priv->bpool_dst_cpu = kcalloc(n, sizeof(*priv->bpool_dst_cpu),
+@@ -1645,8 +1687,8 @@
+ 					GFP_KERNEL);
+ 	if (!priv->bpool_dst_cpu || !priv->bpool_dst_dma ||
+ 	    !priv->bpool_free_ring) {
+-		zx_bpool_destroy(priv);
+-		return;
++		zx_bpool_destroy_locked(priv);
++		return -ENOMEM;
+ 	}
+ 
+ 	for (i = 0; i < n; i++) {
+@@ -1676,29 +1718,147 @@
+ 
+ 	if (built < 16U) {
+ 		priv->bpool_total_slots = built;
+-		zx_bpool_destroy(priv);
+-		return;
++		zx_bpool_destroy_locked(priv);
++		return -ENOMEM;
+ 	}
+ 
++	spin_lock_irqsave(&priv->bpool_lock, flags);
+ 	priv->bpool_total_slots = built;
+ 	priv->bpool_free_count = built;
+ 	priv->bpool_free_head = 0;
+ 	priv->bpool_free_tail = 0;
++	priv->bpool_in_use = 0;
++	atomic_set_release(&priv->bpool_state, ZX_BPOOL_READY);
++	spin_unlock_irqrestore(&priv->bpool_lock, flags);
++
++	atomic64_inc(&priv->bpool_lazy_inits);
+ 	dev_info(priv->dev,
+-		 "PD0 split DMA bounce pool ready (%u x %u KiB WC-src + cached-dst)\n",
+-		 built, ZX_BOUNCE_SLOT_SIZE >> 10);
++		 "PD0 split DMA bounce pool lazily allocated (%u x %u KiB WC-src + cached-dst, %zu KiB total)\n",
++		 built, ZX_BOUNCE_SLOT_SIZE >> 10,
++		 (priv->bpool_src_bytes + (size_t)built * ZX_BOUNCE_SLOT_SIZE) >> 10);
++	return 0;
+ }
+ 
+-static int zx_bpool_alloc(struct zx279133_ipsec_dev *priv)
++static int zx_bpool_ensure(struct zx279133_ipsec_dev *priv, bool ignore_cooldown)
+ {
++	int ret = 0;
++
++	mutex_lock(&priv->bpool_mutex);
++	if (READ_ONCE(priv->bpool_removing)) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (atomic_read(&priv->bpool_state) == ZX_BPOOL_READY)
++		goto out;
++	if (!READ_ONCE(bounce_slots) || !priv->gcm_dual_dma_ok) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (!ignore_cooldown && priv->bpool_fail_jiffies &&
++	    time_before(jiffies,
++			priv->bpool_fail_jiffies + ZX_BPOOL_OOM_RETRY_JIFFIES)) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	atomic_set(&priv->bpool_state, ZX_BPOOL_ALLOCATING);
++	ret = zx_bpool_init_locked(priv);
++	if (ret) {
++		priv->bpool_fail_jiffies = jiffies ? jiffies : 1UL;
++		atomic_set(&priv->bpool_state, ZX_BPOOL_UNINIT);
++	} else {
++		priv->bpool_fail_jiffies = 0;
++	}
++out:
++	mutex_unlock(&priv->bpool_mutex);
++	return ret;
++}
++
++static void zx_bpool_init_work_fn(struct work_struct *work)
++{
++	struct zx279133_ipsec_dev *priv =
++		container_of(work, struct zx279133_ipsec_dev, bpool_init_work);
++
++	(void)zx_bpool_ensure(priv, false);
++}
++
++static int zx_bpool_release_idle(struct zx279133_ipsec_dev *priv)
++{
+ 	unsigned long flags;
++	size_t freed_bytes;
++
++	mutex_lock(&priv->bpool_mutex);
++	spin_lock_irqsave(&priv->bpool_lock, flags);
++	if (atomic_read(&priv->bpool_state) != ZX_BPOOL_READY) {
++		spin_unlock_irqrestore(&priv->bpool_lock, flags);
++		mutex_unlock(&priv->bpool_mutex);
++		return 0;
++	}
++	if (priv->bpool_in_use > 0 ||
++	    priv->bpool_free_count != priv->bpool_total_slots) {
++		spin_unlock_irqrestore(&priv->bpool_lock, flags);
++		mutex_unlock(&priv->bpool_mutex);
++		return -EBUSY;
++	}
++	/* Block any concurrent zx_bpool_alloc() before dropping bpool_lock. */
++	atomic_set(&priv->bpool_state, ZX_BPOOL_RELEASING);
++	freed_bytes = priv->bpool_src_bytes +
++		      (size_t)priv->bpool_total_slots * ZX_BOUNCE_SLOT_SIZE;
++	spin_unlock_irqrestore(&priv->bpool_lock, flags);
++
++	zx_bpool_destroy_locked(priv);
++	priv->bpool_fail_jiffies = 0;
++	atomic_set(&priv->bpool_state, ZX_BPOOL_UNINIT);
++	atomic64_inc(&priv->bpool_releases);
++	mutex_unlock(&priv->bpool_mutex);
++
++	dev_info(priv->dev,
++		 "PD0 split DMA bounce pool released (%zu KiB reclaimed)\n",
++		 freed_bytes >> 10);
++	return 0;
++}
++
++static void zx_bpool_shutdown(struct zx279133_ipsec_dev *priv)
++{
++	WRITE_ONCE(priv->bpool_removing, true);
++	cancel_work_sync(&priv->bpool_init_work);
++	mutex_lock(&priv->bpool_mutex);
++	atomic_set(&priv->bpool_state, ZX_BPOOL_RELEASING);
++	zx_bpool_destroy_locked(priv);
++	atomic_set(&priv->bpool_state, ZX_BPOOL_UNINIT);
++	mutex_unlock(&priv->bpool_mutex);
++}
++
++static int zx_bpool_alloc(struct zx279133_ipsec_dev *priv, bool may_sleep)
++{
++	unsigned long flags;
++	int state;
+ 	u16 idx;
+ 
+-	if (unlikely(!priv->bpool_total_slots))
+-		return -ENOSPC;
++	state = atomic_read_acquire(&priv->bpool_state);
++	if (unlikely(state != ZX_BPOOL_READY)) {
++		if (state == ZX_BPOOL_UNINIT && READ_ONCE(bounce_slots) &&
++		    priv->gcm_dual_dma_ok && !READ_ONCE(priv->bpool_removing)) {
++			unsigned long fail_j = READ_ONCE(priv->bpool_fail_jiffies);
+ 
++			if (!fail_j ||
++			    time_after_eq(jiffies,
++					  fail_j + ZX_BPOOL_OOM_RETRY_JIFFIES)) {
++				if (may_sleep && in_task() &&
++				    !irqs_disabled() && !in_atomic())
++					(void)zx_bpool_ensure(priv, false);
++				else
++					schedule_work(&priv->bpool_init_work);
++			}
++		}
++		if (unlikely(atomic_read_acquire(&priv->bpool_state) !=
++			     ZX_BPOOL_READY))
++			return -ENOSPC;
++	}
++
+ 	spin_lock_irqsave(&priv->bpool_lock, flags);
+-	if (unlikely(!priv->bpool_free_count)) {
++	if (unlikely(atomic_read(&priv->bpool_state) != ZX_BPOOL_READY ||
++		     !priv->bpool_free_count)) {
+ 		spin_unlock_irqrestore(&priv->bpool_lock, flags);
+ 		return -ENOSPC;
+ 	}
+@@ -1707,6 +1867,7 @@
+ 	if (priv->bpool_free_head >= priv->bpool_total_slots)
+ 		priv->bpool_free_head = 0;
+ 	priv->bpool_free_count--;
++	priv->bpool_in_use++;
+ 	spin_unlock_irqrestore(&priv->bpool_lock, flags);
+ 	return (int)idx;
+ }
+@@ -1726,6 +1887,8 @@
+ 	if (priv->bpool_free_tail >= priv->bpool_total_slots)
+ 		priv->bpool_free_tail = 0;
+ 	priv->bpool_free_count++;
++	if (!WARN_ON_ONCE(!priv->bpool_in_use))
++		priv->bpool_in_use--;
+ 	spin_unlock_irqrestore(&priv->bpool_lock, flags);
+ }
+ 
+@@ -3861,7 +4024,7 @@
+ 				 * sk_msg_alloc order-3 page frag): stream src
+ 				 * into WC pool, DMA output directly to dst.
+ 				 */
+-				int bidx = zx_bpool_alloc(priv);
++				int bidx = zx_bpool_alloc(priv, !!(req->base.flags & CRYPTO_TFM_REQ_MAY_SLEEP));
+ 
+ 				if (bidx >= 0) {
+ 					u8 *wc_src = priv->bpool_src_cpu +
+@@ -3896,7 +4059,7 @@
+ 				 * into multi-page fragmented dst): DMA src
+ 				 * directly, write output to cached dst pool.
+ 				 */
+-				int bidx = zx_bpool_alloc(priv);
++				int bidx = zx_bpool_alloc(priv, !!(req->base.flags & CRYPTO_TFM_REQ_MAY_SLEEP));
+ 
+ 				if (bidx >= 0) {
+ 					size_t dst_sync = ALIGN(
+@@ -3935,7 +4098,7 @@
+ 		if (!zc_mapped && priv->gcm_dual_dma_ok &&
+ 		    pay_in_len <= ZX_BOUNCE_SLOT_SIZE &&
+ 		    pay_out_len <= ZX_BOUNCE_SLOT_SIZE) {
+-			int bidx = zx_bpool_alloc(priv);
++			int bidx = zx_bpool_alloc(priv, !!(req->base.flags & CRYPTO_TFM_REQ_MAY_SLEEP));
+ 
+ 			if (bidx >= 0) {
+ 				u8 *wc_src = priv->bpool_src_cpu +
+@@ -9048,9 +9211,28 @@
+ 		   READ_ONCE(force_mux_pd0));
+ 	seq_printf(s, "  pd0_slots_free : %u / %u (sw_enc=%u sw_dec=%u)\n",
+ 		   free_cnt, ZX_PD0_SLOTS, inf_enc, inf_dec);
+-	seq_printf(s, "  pd0_bpool      : %u / %u free (%u KiB WC-src + cached-dst)\n",
+-		   READ_ONCE(priv->bpool_free_count), priv->bpool_total_slots,
+-		   ZX_BOUNCE_SLOT_SIZE >> 10);
++	{
++		unsigned long bflags;
++		u32 bfree, btotal, binuse;
++		size_t bbytes = 0;
++		int bstate;
++
++		spin_lock_irqsave(&priv->bpool_lock, bflags);
++		bstate = atomic_read(&priv->bpool_state);
++		bfree = priv->bpool_free_count;
++		btotal = priv->bpool_total_slots;
++		binuse = priv->bpool_in_use;
++		if (bstate == ZX_BPOOL_READY)
++			bbytes = priv->bpool_src_bytes +
++				 (size_t)btotal * ZX_BOUNCE_SLOT_SIZE;
++		spin_unlock_irqrestore(&priv->bpool_lock, bflags);
++
++		seq_printf(s, "  pd0_bpool      : %u / %u free (%u KiB WC-src + cached-dst, state=%s, in_use=%u, alloc=%zu KiB, lazy_inits=%lld, releases=%lld)\n",
++			   bfree, btotal, ZX_BOUNCE_SLOT_SIZE >> 10,
++			   zx_bpool_state_name(bstate), binuse, bbytes >> 10,
++			   atomic64_read(&priv->bpool_lazy_inits),
++			   atomic64_read(&priv->bpool_releases));
++	}
+ 	seq_printf(s, "  gcm_dma_paths  : zc_full=%lld zc_inpl=%lld zc_dual=%lld half_dst=%lld half_src=%lld pool=%lld kmalloc=%lld\n",
+ 		   atomic64_read(&priv->gcm_zc_full),
+ 		   atomic64_read(&priv->gcm_zc_inplace),
+@@ -9237,6 +9419,108 @@
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(zx_dbg_bench);
++
++static int zx_bpool_format_status(struct zx279133_ipsec_dev *priv, char *buf,
++				  size_t len)
++{
++	unsigned long flags;
++	u32 free_cnt, total_slots, in_use;
++	size_t bytes = 0;
++	int state;
++
++	spin_lock_irqsave(&priv->bpool_lock, flags);
++	state = atomic_read(&priv->bpool_state);
++	free_cnt = priv->bpool_free_count;
++	total_slots = priv->bpool_total_slots;
++	in_use = priv->bpool_in_use;
++	if (state == ZX_BPOOL_READY)
++		bytes = priv->bpool_src_bytes +
++			(size_t)total_slots * ZX_BOUNCE_SLOT_SIZE;
++	spin_unlock_irqrestore(&priv->bpool_lock, flags);
++
++	return scnprintf(buf, len,
++			 "state=%s slots=%u free=%u in_use=%u bytes=%zu lazy_inits=%lld releases=%lld\n",
++			 zx_bpool_state_name(state), total_slots, free_cnt,
++			 in_use, bytes,
++			 atomic64_read(&priv->bpool_lazy_inits),
++			 atomic64_read(&priv->bpool_releases));
++}
++
++static int zx_bpool_ctrl_apply(struct zx279133_ipsec_dev *priv, const char *cmd)
++{
++	if (!strcmp(cmd, "1") || !strcmp(cmd, "0") ||
++	    !strcmp(cmd, "release") || !strcmp(cmd, "free"))
++		return zx_bpool_release_idle(priv);
++	if (!strcmp(cmd, "alloc") || !strcmp(cmd, "warm"))
++		return zx_bpool_ensure(priv, true);
++	return -EINVAL;
++}
++
++static ssize_t zx_dbg_bpool_release_read(struct file *file, char __user *buf,
++					 size_t count, loff_t *ppos)
++{
++	struct zx279133_ipsec_dev *priv = file->private_data;
++	char out[160];
++	int len = zx_bpool_format_status(priv, out, sizeof(out));
++
++	return simple_read_from_buffer(buf, count, ppos, out, len);
++}
++
++static ssize_t zx_dbg_bpool_release_write(struct file *file,
++					  const char __user *buf,
++					  size_t count, loff_t *ppos)
++{
++	struct zx279133_ipsec_dev *priv = file->private_data;
++	char kbuf[32];
++	int ret;
++
++	if (!count || count >= sizeof(kbuf))
++		return -EINVAL;
++	if (copy_from_user(kbuf, buf, count))
++		return -EFAULT;
++	kbuf[count] = '\0';
++	ret = zx_bpool_ctrl_apply(priv, strim(kbuf));
++	return ret ? ret : count;
++}
++
++static const struct file_operations zx_dbg_bpool_release_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = zx_dbg_bpool_release_read,
++	.write = zx_dbg_bpool_release_write,
++	.llseek = default_llseek,
++};
++
++static ssize_t bpool_release_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct zx279133_ipsec_dev *priv = dev_get_drvdata(dev);
++
++	if (!priv)
++		return -ENODEV;
++	return zx_bpool_format_status(priv, buf, PAGE_SIZE);
++}
++
++static ssize_t bpool_release_store(struct device *dev,
++				   struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct zx279133_ipsec_dev *priv = dev_get_drvdata(dev);
++	char kbuf[32];
++	size_t n;
++	int ret;
++
++	if (!priv)
++		return -ENODEV;
++	if (!count || count >= sizeof(kbuf))
++		return -EINVAL;
++	n = min(count, sizeof(kbuf) - 1);
++	memcpy(kbuf, buf, n);
++	kbuf[n] = '\0';
++	ret = zx_bpool_ctrl_apply(priv, strim(kbuf));
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(bpool_release);
+ 
+ /* ========================== Platform Probe/Remove ========================= */
+ 
+@@ -9445,6 +9729,9 @@
+ 	spin_lock_init(&priv->ring_lock);
+ 	spin_lock_init(&priv->fifo0_lock);
+ 	spin_lock_init(&priv->bpool_lock);
++	mutex_init(&priv->bpool_mutex);
++	INIT_WORK(&priv->bpool_init_work, zx_bpool_init_work_fn);
++	atomic_set(&priv->bpool_state, ZX_BPOOL_UNINIT);
+ 	spin_lock_init(&priv->pd1_lock);
+ 	spin_lock_init(&priv->pd1_sess_lock);
+ 	spin_lock_init(&priv->irq_mask_lock);
+@@ -9624,13 +9911,12 @@
+ 			dev_warn(dev, "failed to register TRNG: %d\n", ret);
+ 	}
+ 
+-	zx_bpool_init(priv);
+-
++	/* PD0 split DMA bounce pool is lazily allocated on first AEAD/kTLS use. */
+ 	ret = zx279133_ipsec_register_algs(priv);
+ 	if (ret) {
+ 		WRITE_ONCE(zx_global_dev, NULL);
+ 		zx_ipsec_quiesce_sec(priv);
+-		zx_bpool_destroy(priv);
++		zx_bpool_shutdown(priv);
+ 		if (priv->sec_irq > 0) {
+ 			devm_free_irq(dev, priv->sec_irq, priv);
+ 			priv->sec_irq = -1;
+@@ -9659,7 +9945,11 @@
+ 				    &zx_dbg_stats_fops);
+ 		debugfs_create_file("bench", 0444, priv->dbg_dir, priv,
+ 				    &zx_dbg_bench_fops);
++		debugfs_create_file("bpool_release", 0644, priv->dbg_dir, priv,
++				    &zx_dbg_bpool_release_fops);
+ 	}
++	if (!device_create_file(dev, &dev_attr_bpool_release))
++		priv->bpool_sysfs_created = true;
+ 
+ 	if (priv->pd1_hw_ok) {
+ 		priv->sec_miscdev.minor = MISC_DYNAMIC_MINOR;
+@@ -9742,11 +10032,15 @@
+ 		misc_deregister(&priv->sec_miscdev);
+ 		priv->sec_dev_registered = false;
+ 	}
++	if (priv->bpool_sysfs_created) {
++		device_remove_file(priv->dev, &dev_attr_bpool_release);
++		priv->bpool_sysfs_created = false;
++	}
+ 	debugfs_remove_recursive(priv->dbg_dir);
+ 	zx279133_ipsec_unregister_algs(priv);
+ 	WRITE_ONCE(zx_global_dev, NULL);
+ 	zx_ipsec_quiesce_sec(priv);
+-	zx_bpool_destroy(priv);
++	zx_bpool_shutdown(priv);
+ }
+ 
+ static const struct of_device_id zx279133_ipsec_of_match[] = {

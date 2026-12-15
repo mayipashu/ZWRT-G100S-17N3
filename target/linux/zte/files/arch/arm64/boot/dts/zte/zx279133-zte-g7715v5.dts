@@ -87,8 +87,13 @@
 			no-map;
 		};
 
+		/*
+		 * Driver dynamically honors resource_size() requiring only
+		 * ZX279133_IDM_REQUIRED_SIZE = 0x268000 (2,464 KiB); 3 MiB
+		 * keeps 608 KiB headroom and reclaims +7.0 MiB RAM.
+		 */
 		idm_reserved: idm {
-			size = <0x0 0x00a00000>;
+			size = <0x0 0x00300000>;
 			alignment = <0x0 0x1000>;
 			no-map;
 		};

@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-core
 PKG_VERSION:=2.0.0
-PKG_RELEASE:=16
+PKG_RELEASE:=20
 PKG_LICENSE:=GPL-2.0-only
 
 PKG_FILE_DEPENDS := \
@@ -14,17 +14,19 @@ include $(INCLUDE_DIR)/package.mk
 define Package/zte-core
   SECTION:=utils
   CATEGORY:=Utilities
-  TITLE:=ZTE ZX279133/ZX279132 unified Rust multi-call control binary
+  TITLE:=ZWRT-OS 2.0 / ZTE ZX279133 unified pure-Rust multi-call control binary
   DEPENDS:=@TARGET_zte_zx279133 +kmod-zte-npu +kmod-zte-fnoffload +libgcc
 endef
 
 define Package/zte-core/description
-  Unified zero-dependency Rust multi-call control binary (/usr/sbin/zte-core)
-  dynamically linked against OpenWrt musl libc, driving /dev/zx279133-ctl,
-  /dev/zte-pon, and /dev/zx279133-sec across all 21 ZTE applets: NPU QoS,
-  WAN topology sync, CPU pinning, Smart SQM v5 / ZOAF v2 / MAC telemetry,
-  load-aware autorate, zero-fork LuCI helpers, IPTV multicast/MSD/ctl,
-  PON ONU OMCI/EPON/FTTR/SHM stack, calibration, fwslot, caldata, and BTTL SEC.
+  Unified zero-dependency pure-Rust multi-call binary (/usr/sbin/zte-core,
+  /sbin/zwrt-core) dynamically linked against OpenWrt musl libc across all 37
+  applets: ZWRT-OS 2.0 PID 1 init supervisor, transactional config engine,
+  hardware flight recorder, cgroup v2 app sandbox, safe sysupgrade, RTNETLINK
+  netd, epoll DHCP/DNS, nftables HW-offload/Fullcone firewall, Wi-Fi 7 MLO/WOE
+  controller, zero-cloud Mesh, FTTR Mini-OLT, unified epoll/SSE Cockpit daemon
+  with embedded PWA & native MCP server, plus all 21 v1.5.0 ZX279133 NPU/SQM/
+  PON/IPTV/SEC applets.
 endef
 
 define Build/Prepare
@@ -51,9 +53,30 @@ define Build/Compile
 			--target aarch64-unknown-linux-musl
 endef
 
+ZWRT_20_APPLETS := \
+	zwrt-init \
+	zte-agentd \
+	zwrt-netd \
+	zwrt-dnsdhcp \
+	zwrt-fw \
+	zwrt-wifid \
+	zte-mesh \
+	zte-miniolt \
+	zte-mcp \
+	zwrt-cfg \
+	zwrt-flight \
+	zwrt-sandbox \
+	zwrt-sysupgrade \
+	zwrt-hal \
+	zwrt-cockpit
+
 define Package/zte-core/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/usr/libexec
+	$(INSTALL_DIR) $(1)/sbin $(1)/usr/sbin $(1)/usr/libexec
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/aarch64-unknown-linux-musl/release/zte-core $(1)/usr/sbin/zte-core
+	$(LN) /usr/sbin/zte-core $(1)/sbin/zwrt-core
+	for app in $(ZWRT_20_APPLETS); do \
+		$(LN) zwrt-core $(1)/sbin/$$app; \
+	done
 	$(LN) ../sbin/zte-core $(1)/usr/libexec/zx279133-wan-ports
 	$(LN) zte-core $(1)/usr/sbin/cpupin
 	$(LN) zte-core $(1)/usr/sbin/client-limits

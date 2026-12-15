@@ -3,17 +3,47 @@
 version = 4
 
 [[package]]
+name = "zte-agentd"
+version = "2.0.0"
+dependencies = [
+ "zte-pon-core",
+ "zte-sys",
+]
+
+[[package]]
 name = "zte-core-bin"
 version = "2.0.0"
 dependencies = [
+ "zte-agentd",
+ "zte-hal",
  "zte-hw-utils",
  "zte-iptv",
+ "zte-mcp",
+ "zte-mesh",
+ "zte-miniolt",
  "zte-npu-ctl",
  "zte-pon-mgr",
  "zte-pon-omci",
  "zte-sqm-ctl",
  "zte-sqm-engine",
  "zte-sqm-helpers",
+ "zte-sys",
+ "zwrt-cockpit",
+ "zwrt-dnsdhcp",
+ "zwrt-flight",
+ "zwrt-fw",
+ "zwrt-init",
+ "zwrt-netd",
+ "zwrt-sandbox",
+ "zwrt-sysupgrade",
+ "zwrt-txcfg",
+ "zwrt-wifid",
+]
+
+[[package]]
+name = "zte-hal"
+version = "2.0.0"
+dependencies = [
  "zte-sys",
 ]
 
@@ -28,6 +58,28 @@ dependencies = [
 name = "zte-iptv"
 version = "2.0.0"
 dependencies = [
+ "zte-sys",
+]
+
+[[package]]
+name = "zte-mcp"
+version = "2.0.0"
+dependencies = [
+ "zte-sys",
+]
+
+[[package]]
+name = "zte-mesh"
+version = "2.0.0"
+dependencies = [
+ "zte-sys",
+]
+
+[[package]]
+name = "zte-miniolt"
+version = "2.0.0"
+dependencies = [
+ "zte-pon-core",
  "zte-sys",
 ]
 
@@ -85,3 +137,72 @@ dependencies = [
 [[package]]
 name = "zte-sys"
 version = "2.0.0"
+
+[[package]]
+name = "zwrt-cockpit"
+version = "2.0.0"
+
+[[package]]
+name = "zwrt-dnsdhcp"
+version = "2.0.0"
+dependencies = [
+ "zte-sys",
+]
+
+[[package]]
+name = "zwrt-flight"
+version = "2.0.0"
+dependencies = [
+ "zte-sys",
+]
+
+[[package]]
+name = "zwrt-fw"
+version = "2.0.0"
+dependencies = [
+ "zte-sys",
+]
+
+[[package]]
+name = "zwrt-init"
+version = "2.0.0"
+dependencies = [
+ "zte-sys",
+]
+
+[[package]]
+name = "zwrt-netd"
+version = "2.0.0"
+dependencies = [
+ "zte-sys",
+]
+
+[[package]]
+name = "zwrt-sandbox"
+version = "2.0.0"
+dependencies = [
+ "zte-sys",
+]
+
+[[package]]
+name = "zwrt-sysupgrade"
+version = "2.0.0"
+dependencies = [
+ "zte-sys",
+]
+
+[[package]]
+name = "zwrt-txcfg"
+version = "2.0.0"
+dependencies = [
+ "zte-hal",
+ "zte-sys",
+]
+
+[[package]]
+name = "zwrt-wifid"
+version = "2.0.0"
+dependencies = [
+ "zte-hw-utils",
+ "zte-sys",
+]
