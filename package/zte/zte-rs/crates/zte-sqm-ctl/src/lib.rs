@@ -4,6 +4,7 @@
 
 pub mod actions;
 pub mod hist;
+pub mod home_snapshot;
 pub mod io_adapter;
 pub mod json_views;
 pub mod limits_cmd;

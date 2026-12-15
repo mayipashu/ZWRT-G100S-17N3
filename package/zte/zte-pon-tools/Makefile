@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-pon-tools
 PKG_VERSION:=2.1
-PKG_RELEASE:=11
+PKG_RELEASE:=12
 PKG_FILE_DEPENDS:=$(CURDIR)/files $(CURDIR)/rpcd $(CURDIR)/src
 PKG_LICENSE:=GPL-2.0-only
 
@@ -13,7 +13,7 @@ define Package/zte-pon-tools
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=ZTE ZX279133 Native PON v2.1 Daemon, SeqLock SHM & RPCD Plugin
-  DEPENDS:=@TARGET_zte +zte-core +kmod-zte-npu-pon +kmod-i2c-gpio +rpcd +libubus +libubox
+  DEPENDS:=@TARGET_zte +zte-core +kmod-zte-npu-pon +kmod-i2c-gpio +rpcd +libubus +libubox +libblobmsg-json +libjson-c
 endef
 
 define Package/zte-pon-tools/description
@@ -35,7 +35,7 @@ endef
 
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
-	$(CP) ./rpcd/rpcd_zte_pon.c $(PKG_BUILD_DIR)/
+	$(CP) ./rpcd/*.c ./rpcd/*.inc ./rpcd/*.h $(PKG_BUILD_DIR)/
 	$(CP) ./src/zte_pon_shm.h $(PKG_BUILD_DIR)/
 endef
 
@@ -45,7 +45,7 @@ define Build/Compile
 		-fPIC -shared -I$(PKG_BUILD_DIR) \
 		$(TARGET_LDFLAGS) -flto=auto -Wl,--gc-sections -Wl,--as-needed \
 		-o $(PKG_BUILD_DIR)/zte-pon.so $(PKG_BUILD_DIR)/rpcd_zte_pon.c \
-		-lubus -lubox
+		-lubus -lubox -lblobmsg_json -ljson-c
 endef
 
 define Package/zte-pon-tools/install

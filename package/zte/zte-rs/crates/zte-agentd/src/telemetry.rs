@@ -7,7 +7,7 @@ use std::fs;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use zte_pon_core::pon_shm::{
-    sample_conntrack_reader, ShmReader, CPU_POL_DIR, ETH_SYS_DIR, FLOW_DBG_PATH, L2BR_DBG_PATH,
+    sample_conntrack_reader, ShmReader, CPU_POL_DIR, ETH_SYS_DIR, L2BR_DBG_PATH,
     ZTE_PON_SHM_DBM_INVALID, ZTE_PON_SHM_HIST_LEN, ZTE_PON_SHM_PATH,
 };
 use zte_sys::json::JsonWriter;
@@ -567,7 +567,7 @@ impl TelemetrySampler {
     }
 
     fn sample_flow_debug(&self) -> FlowStats {
-        let text = self.read_text(FLOW_DBG_PATH).or_else(|| {
+        let text = self.read_text("/sys/kernel/debug/zx279133-flows-19000000.ethernet").or_else(|| {
             let dbg = self.resolve("/sys/kernel/debug");
             let entries = fs::read_dir(dbg).ok()?;
             for ent in entries.flatten() {

@@ -11,23 +11,23 @@ path = "src/main.rs"
 [dependencies]
 # Shared system FFI & HAL
 zte-sys = { path = "../zte-sys" }
-zte-hal = { path = "../zte-hal" }
+zte-hal = { optional = true, path = "../zte-hal" }
 
 # ZWRT-OS 2.0 core OS subsystems (16 crates)
-zwrt-txcfg = { path = "../zwrt-txcfg" }
-zwrt-flight = { path = "../zwrt-flight" }
-zwrt-init = { path = "../zwrt-init" }
-zwrt-sandbox = { path = "../zwrt-sandbox" }
-zwrt-sysupgrade = { path = "../zwrt-sysupgrade" }
-zwrt-netd = { path = "../zwrt-netd" }
-zwrt-dnsdhcp = { path = "../zwrt-dnsdhcp" }
-zwrt-fw = { path = "../zwrt-fw" }
-zwrt-wifid = { path = "../zwrt-wifid" }
-zte-mesh = { path = "../zte-mesh" }
-zte-miniolt = { path = "../zte-miniolt" }
-zte-agentd = { path = "../zte-agentd" }
-zte-mcp = { path = "../zte-mcp" }
-zwrt-cockpit = { path = "../zwrt-cockpit" }
+zwrt-txcfg = { optional = true, path = "../zwrt-txcfg" }
+zwrt-flight = { optional = true, path = "../zwrt-flight" }
+zwrt-init = { optional = true, path = "../zwrt-init" }
+zwrt-sandbox = { optional = true, path = "../zwrt-sandbox" }
+zwrt-sysupgrade = { optional = true, path = "../zwrt-sysupgrade" }
+zwrt-netd = { optional = true, path = "../zwrt-netd" }
+zwrt-dnsdhcp = { optional = true, path = "../zwrt-dnsdhcp" }
+zwrt-fw = { optional = true, path = "../zwrt-fw" }
+zwrt-wifid = { optional = true, path = "../zwrt-wifid" }
+zte-mesh = { optional = true, path = "../zte-mesh" }
+zte-miniolt = { optional = true, path = "../zte-miniolt" }
+zte-agentd = { optional = true, path = "../zte-agentd" }
+zte-mcp = { optional = true, path = "../zte-mcp" }
+zwrt-cockpit = { optional = true, path = "../zwrt-cockpit" }
 zte-ota = { path = "../zte-ota" }
 
 # Existing v1.5.0 ZTE ZX279133/ZX279132 hardware & PON/SQM/IPTV crates
@@ -39,3 +39,10 @@ zte-hw-utils = { path = "../zte-hw-utils" }
 zte-iptv = { path = "../zte-iptv" }
 zte-pon-omci = { path = "../zte-pon-omci" }
 zte-pon-mgr = { path = "../zte-pon-mgr" }
+
+[features]
+default = ["production"]
+production = []
+native-os = ["production", "dep:zte-hal", "dep:zwrt-txcfg", "dep:zwrt-flight", "dep:zwrt-init", "dep:zwrt-sandbox", "dep:zwrt-sysupgrade", "dep:zwrt-netd", "dep:zwrt-dnsdhcp", "dep:zwrt-fw", "dep:zwrt-wifid", "dep:zte-mesh", "dep:zte-miniolt"]
+cockpit = ["native-os", "dep:zte-agentd", "dep:zte-mcp", "dep:zwrt-cockpit"]
+experimental = ["cockpit"]

@@ -493,6 +493,24 @@ impl HistStore {
         Ok(wrote)
     }
 
+    /// Read exactly two files, never enumerate historical days. The caller
+    /// holds the history writer's lock across the live snapshot and both reads.
+    pub fn query_today(&self, live: &[zte_npu_sqm_mac_rec], today: u32) -> io::Result<SqmHistTable> {
+        let load = |path: &Path| match Self::load_zbh_file(path) {
+            LoadResult::Ok(table) => Ok(Some(table)),
+            LoadResult::NotFound => Ok(None),
+            LoadResult::Corrupt => Err(io::Error::from(io::ErrorKind::InvalidData)),
+            LoadResult::IoErr(err) => Err(err),
+        };
+        let mut result = load(&self.day_path(today))?.unwrap_or_default();
+        let base = load(&self.base_path())?;
+        let (delta, _) = hist_compute_live_delta(live, base.as_ref(), today, |_| None);
+        for row in delta.entries.iter().take(SQM_HIST_MAX_MACS) {
+            hist_merge_mac_entry(&mut result, row);
+        }
+        Ok(result)
+    }
+
     /// Query historical `.zbh` range merged with live kernel delta (bounded single-day streaming).
     pub fn query_range(
         &self,

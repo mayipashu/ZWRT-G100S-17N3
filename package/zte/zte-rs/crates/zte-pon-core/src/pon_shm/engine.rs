@@ -2,14 +2,14 @@
 //! Adaptive Linux telemetry aggregator & SeqLock mmap producer engine (`pon_shm.c`).
 //!
 //! Cadence:
-//! - Active LuCI viewer (`<= 10s` since `last_viewer_ms`): 2,000 ms fast cadence
-//! - Background idle (`> 10s` without viewer): 30,000 ms deep-sleep cadence
+//! - Active LuCI viewer (`<= 15s` since `last_viewer_ms`): 2,000 ms fast cadence
+//! - Background idle (`> 15s` without viewer): 30,000 ms deep-sleep cadence
 //! - Physical link/carrier changes: 0 ms instant wakeup via `NETLINK_ROUTE` (`RTMGRP_LINK`)
 
 use crate::crypto::bytes_to_hex_buf;
 use crate::pon_shm::samplers::{
     compute_port_rates, extract_kv_token, parse_firewall_uci, parse_meminfo_text,
-    parse_swaps_text, parse_temp_x10, push_optical_ddm_sample, sample_conntrack_reader,
+    parse_swaps_text, parse_temp_x10, push_optical_ddm_sample, parse_offload_summary,
     sample_zx201_into, store_fttr_into, PortPrev,
 };
 use crate::pon_shm::seqlock::{compute_static_hash, init_stage_shm, read_epon_fec, ShmWriter};
@@ -36,18 +36,18 @@ use zte_sys::uapi_shm::{
 };
 
 pub const ETH_SYS_DIR: &str = "/sys/devices/platform/soc/19000000.ethernet";
-pub const FLOW_DBG_PATH: &str = "/sys/kernel/debug/zx279133-flows-19000000.ethernet";
 pub const L2BR_DBG_PATH: &str = "/sys/kernel/debug/zx279133-l2br";
 pub const CPU_POL_DIR: &str = "/sys/devices/system/cpu/cpufreq/policy0";
 
 pub const SHM_FAST_INTERVAL_MS: u64 = 2_000;
 pub const SHM_IDLE_INTERVAL_MS: u64 = 30_000;
-pub const SHM_VIEWER_LEASE_MS: u64 = 10_000;
+pub const SHM_VIEWER_LEASE_MS: u64 = 15_000;
 pub const SHM_SLOW_SUB_INTERVAL: u64 = 6_000;
 
 /// Single-writer adaptive telemetry engine backed by SeqLock mmap shared memory.
 pub struct ShmEngine {
     writer: ShmWriter,
+    home: super::home::Sampler,
     nl_fd: c_int,
     stage: zte_pon_shm,
 
@@ -92,6 +92,7 @@ impl ShmEngine {
 
         let mut eng = Self {
             writer,
+            home: super::home::Sampler::new(path),
             nl_fd,
             stage,
             next_sample_ms: 0,
@@ -156,7 +157,7 @@ impl ShmEngine {
     /// Computes next wakeup timestamp (ms) dynamically respecting viewer heartbeat lease.
     pub fn next_due_ms(&mut self, now_ms: u64) -> u64 {
         let viewer_ms = self.writer.load_viewer_ms();
-        let iv = if viewer_ms > 0 && now_ms <= viewer_ms.saturating_add(SHM_VIEWER_LEASE_MS) {
+        let iv = if super::home::viewer_alive(viewer_ms, now_ms) {
             SHM_FAST_INTERVAL_MS
         } else {
             SHM_IDLE_INTERVAL_MS
@@ -168,7 +169,7 @@ impl ShmEngine {
         if self.next_sample_ms > cap {
             self.next_sample_ms = cap;
         }
-        self.next_sample_ms
+        self.next_sample_ms.min(now_ms.saturating_add(SHM_FAST_INTERVAL_MS))
     }
 
     /// Samples all PON, optical, FTTR, NPU, system, port, VLAN, flow, and L2BR telemetry
@@ -176,7 +177,7 @@ impl ShmEngine {
     pub fn refresh(&mut self, ctx: &PonRuntimeState, now_ms: u64, force: bool) {
         let viewer_ms = self.writer.load_viewer_ms();
         let viewer_active =
-            viewer_ms > 0 && now_ms <= viewer_ms.saturating_add(SHM_VIEWER_LEASE_MS);
+            super::home::viewer_alive(viewer_ms, now_ms);
         let iv = if viewer_active {
             SHM_FAST_INTERVAL_MS
         } else {
@@ -434,6 +435,9 @@ impl ShmEngine {
             store_fttr_into(&mut self.stage, &ft);
         }
         self.sample_npu_and_system(do_slow);
+        let counts = self.home.poll(viewer_ms, now_ms);
+        self.stage.npu_conntrack_total = counts.map_or(u32::MAX, |c| c.total);
+        self.stage.npu_conntrack_offload = counts.map_or(u32::MAX, |c| c.hw + c.sw);
         self.sample_ports(&ctx.cfg.netdev, now_ms);
         let spi_links = read_zx201_links(ZTE_ZX201_SPI_ROOT);
         let legacy_zx = read_first_line(&format!("{ETH_SYS_DIR}/zx279201_status"));
@@ -557,29 +561,12 @@ impl ShmEngine {
             copy_str_to_buf(&mut self.stage.npu_wan_ports, &wp);
         }
 
-        self.stage.npu_zcam_used = 0;
-        if let Some(buf) = read_first_line(FLOW_DBG_PATH) {
-            if let Some(idx) = buf.find("zcam_used") {
-                let tail = buf[idx + 9..].trim_start();
-                let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
-                self.stage.npu_zcam_used = digits.parse::<u32>().unwrap_or(0);
-            }
-        }
+        self.stage.npu_zcam_used = read_first_line(&format!("{ETH_SYS_DIR}/offload_summary"))
+            .and_then(|line| parse_offload_summary(&line))
+            .unwrap_or(u32::MAX);
         if let Some(buf) = read_first_line(L2BR_DBG_PATH) {
             if let Some(tok) = extract_kv_token(&buf, "ppu_armed") {
                 self.stage.npu_l2br_armed = u8::from(tok.parse::<i32>().unwrap_or(0) != 0);
-            }
-        }
-
-        if do_slow {
-            let ct_path = sysfs::resolve_path("/proc/net/nf_conntrack");
-            if let Ok(f) = fs::File::open(ct_path) {
-                let (tot, off) = sample_conntrack_reader(std::io::BufReader::new(f));
-                self.stage.npu_conntrack_total = tot;
-                self.stage.npu_conntrack_offload = off;
-            } else {
-                self.stage.npu_conntrack_total = u32::MAX;
-                self.stage.npu_conntrack_offload = u32::MAX;
             }
         }
 

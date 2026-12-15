@@ -3,8 +3,8 @@
  * zte-pond in-process zero-fork telemetry aggregator & SeqLock mmap producer.
  * Replaces 3 concurrent LuCI shell/process polls (zte-pon-mgr + zte-npu-status
  * + calib.state) with an adaptive event-driven shared memory page:
- *   - Active LuCI viewer (<= 10s since last ubus tick): 2,000 ms fast cadence
- *   - Background idle (> 10s without viewer): 30,000 ms deep-sleep cadence
+ *   - Active LuCI viewer (<= 15s since last ubus tick): 2,000 ms fast cadence
+ *   - Background idle (> 15s without viewer): 30,000 ms deep-sleep cadence
  *   - Physical link/carrier changes: 0 ms instant wakeup via NETLINK_ROUTE
  */
 #include "zte_pond.h"
@@ -32,13 +32,12 @@
 #endif
 
 #define ETH_SYS_DIR		"/sys/devices/platform/soc/19000000.ethernet"
-#define FLOW_DBG_PATH		"/sys/kernel/debug/zx279133-flows-19000000.ethernet"
 #define L2BR_DBG_PATH		"/sys/kernel/debug/zx279133-l2br"
 #define CPU_POL_DIR		"/sys/devices/system/cpu/cpufreq/policy0"
 
 #define SHM_FAST_INTERVAL_MS	2000ULL
 #define SHM_IDLE_INTERVAL_MS	30000ULL
-#define SHM_VIEWER_LEASE_MS	10000ULL
+#define SHM_VIEWER_LEASE_MS	15000ULL
 #define SHM_SLOW_SUB_INTERVAL	6000ULL
 
 struct shm_port_prev {
@@ -266,36 +265,6 @@ static void shm_refresh_firewall_uci(struct zte_pond_shm_engine *eng)
 	fclose(fp);
 }
 
-/* Keep the existing bounded slow pass in the PON event loop. A partial
- * scan cannot be compared with the total, so publish neither as a sample.
- * Large tables are sampled by the separate LuCI helper outside this loop. */
-static void shm_sample_conntrack(struct zte_pon_shm *st, const char *path)
-{
-	FILE *fp = fopen(path, "r");
-	uint32_t total = 0, offload = 0;
-	char line[1024];
-
-	st->npu_conntrack_total = UINT32_MAX;
-	st->npu_conntrack_offload = UINT32_MAX;
-	if (!fp)
-		return;
-
-	while (fgets(line, sizeof(line), fp)) {
-		if (total >= 8192U || !strchr(line, '\n')) {
-			fclose(fp);
-			return;
-		}
-		total++;
-		if (strstr(line, "[HW_OFFLOAD]") || strstr(line, "[OFFLOAD]"))
-			offload++;
-	}
-	if (!ferror(fp)) {
-		st->npu_conntrack_total = total;
-		st->npu_conntrack_offload = offload;
-	}
-	fclose(fp);
-}
-
 static void shm_sample_npu_and_system(struct zte_pond_shm_engine *eng,
 				      struct zte_pon_shm *st, bool do_slow)
 {
@@ -326,14 +295,21 @@ static void shm_sample_npu_and_system(struct zte_pond_shm_engine *eng,
 	(void)shm_read_line(ETH_SYS_DIR "/wan_ports", st->npu_wan_ports,
 			    sizeof(st->npu_wan_ports));
 
-	st->npu_zcam_used = 0U;
-	if (shm_read_line(FLOW_DBG_PATH, buf, sizeof(buf))) {
-		const char *zp = strstr(buf, "zcam_used");
-		if (zp) {
-			zp += 9;
-			while (*zp && isspace((unsigned char)*zp))
-				zp++;
-			st->npu_zcam_used = (uint32_t)strtoul(zp, NULL, 10);
+	st->npu_zcam_used = UINT32_MAX;
+	if (shm_read_line(ETH_SYS_DIR "/offload_summary", buf, sizeof(buf)) &&
+	    shm_extract_kv_token(buf, "version", tok, sizeof(tok)) && !strcmp(tok, "1") &&
+	    shm_extract_kv_token(buf, "ready", tok, sizeof(tok)) && !strcmp(tok, "1") &&
+	    shm_extract_kv_token(buf, "generation", tok, sizeof(tok)) &&
+	    shm_extract_kv_token(buf, "zcam_capacity", tok, sizeof(tok))) {
+		char *end;
+		unsigned long cap = strtoul(tok, &end, 10);
+
+		if (cap && cap < UINT32_MAX && !*end &&
+		    shm_extract_kv_token(buf, "zcam_used", tok, sizeof(tok))) {
+			unsigned long used = strtoul(tok, &end, 10);
+
+			if (end != tok && !*end && used <= cap)
+				st->npu_zcam_used = (uint32_t)used;
 		}
 	}
 	if (shm_read_line(L2BR_DBG_PATH, buf, sizeof(buf))) {
@@ -341,8 +317,8 @@ static void shm_sample_npu_and_system(struct zte_pond_shm_engine *eng,
 			st->npu_l2br_armed = (uint8_t)(atoi(tok) != 0);
 	}
 
-	if (do_slow)
-		shm_sample_conntrack(st, "/proc/net/nf_conntrack");
+	st->npu_conntrack_total = UINT32_MAX;
+	st->npu_conntrack_offload = UINT32_MAX;
 
 	if (!shm_read_line("/proc/sys/net/ipv4/tcp_congestion_control",
 			   st->npu_tcp_cc, sizeof(st->npu_tcp_cc)))
@@ -866,7 +842,7 @@ uint64_t zte_pond_shm_next_due_ms(uint64_t now_ms)
 	if (!g_shm_eng.map)
 		return now_ms + SHM_IDLE_INTERVAL_MS;
 	viewer_ms = __atomic_load_n(&g_shm_eng.map->last_viewer_ms, __ATOMIC_RELAXED);
-	iv = (viewer_ms > 0ULL && now_ms <= viewer_ms + SHM_VIEWER_LEASE_MS) ?
+	iv = (viewer_ms > 0ULL && viewer_ms <= now_ms && now_ms - viewer_ms <= SHM_VIEWER_LEASE_MS) ?
 	     SHM_FAST_INTERVAL_MS : SHM_IDLE_INTERVAL_MS;
 	if (g_shm_eng.next_sample_ms == 0ULL)
 		return now_ms;
@@ -889,7 +865,7 @@ void zte_pond_shm_refresh(struct zte_pond_ctx *ctx, uint64_t now_ms, bool force)
 		return;
 
 	viewer_ms = __atomic_load_n(&g_shm_eng.map->last_viewer_ms, __ATOMIC_RELAXED);
-	viewer_active = (viewer_ms > 0ULL && now_ms <= viewer_ms + SHM_VIEWER_LEASE_MS);
+	viewer_active = (viewer_ms > 0ULL && viewer_ms <= now_ms && now_ms - viewer_ms <= SHM_VIEWER_LEASE_MS);
 	iv = viewer_active ? SHM_FAST_INTERVAL_MS : SHM_IDLE_INTERVAL_MS;
 
 	if (!force && g_shm_eng.next_sample_ms > 0ULL && now_ms < g_shm_eng.next_sample_ms)

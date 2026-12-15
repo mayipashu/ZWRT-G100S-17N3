@@ -29,7 +29,7 @@ use zwrt_flight::{
     Severity,
 };
 use zwrt_fw::{quarantine_addr, unquarantine_addr};
-use zwrt_netd::multiwan::flush_wanid_zcam;
+use zwrt_netd::multiwan::flush_wan_device;
 use zwrt_sandbox::apps::SandboxManager;
 use zwrt_sysupgrade::inspect::{inspect_image, InspectOptions};
 use zwrt_txcfg::{
@@ -305,15 +305,23 @@ impl McpBackend for IntegratedMcpBackend {
                 .filter(|w| w.enabled)
                 .map(|w| w.device.clone())
                 .collect();
-            let wan_id = params
-                .primary_wan
-                .as_deref()
-                .and_then(|n| candidate.wan.get(n))
-                .map(|w| w.wanid as u32)
-                .unwrap_or(0);
-            let res = flush_wanid_zcam(wan_id, &active_ifs);
-            flushed_wanid = Some(res.wan_id);
-            flush_msg = res.message;
+            let binding = |wan: &WanConfig| match wan.vlan_id {
+                Some(vid) if vid > 0 => format!("{}.{vid}", wan.device),
+                _ => wan.device.clone(),
+            };
+            let target = params.primary_wan.as_deref().and_then(|name| candidate.wan.get(name));
+            if let Some(wan) = target.filter(|wan| wan.enabled) {
+                let device = binding(wan);
+                let unique = candidate.wan.values().filter(|w| w.enabled && binding(w) == device).count() == 1;
+                let res = flush_wan_device(u32::from(wan.wanid),
+                    unique.then_some(device.as_str()), &active_ifs);
+                if res.flushed > 0 {
+                    flushed_wanid = Some(res.wan_id);
+                }
+                flush_msg = res.message;
+            } else {
+                flush_msg = "未指定有效线路，已跳过加速连接清理".into();
+            }
         }
 
         let summary = format!(

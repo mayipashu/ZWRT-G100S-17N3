@@ -4,15 +4,16 @@
 //! Architecture:
 //! - [`seqlock`] — safe RAII `ShmWriter` / `ShmReader`, EPON FEC flag calculator, FNV-1a static hash
 //! - [`samplers`] — pure parsers & telemetry transformers (optical sparkline ring, FTTR, ZX201,
-//!   conntrack 8192 guard, firewall UCI, meminfo/swaps, port rate math)
+//!   bounded conntrack reader, firewall UCI, meminfo/swaps, port rate math)
 //! - [`engine`] — Linux adaptive `ShmEngine` (2s viewer / 30s idle / `NETLINK_ROUTE` instant wakeup)
 
 pub mod engine;
+pub mod home;
 pub mod samplers;
 pub mod seqlock;
 
 pub use engine::{
-    ShmEngine, CPU_POL_DIR, ETH_SYS_DIR, FLOW_DBG_PATH, L2BR_DBG_PATH, SHM_FAST_INTERVAL_MS,
+    ShmEngine, CPU_POL_DIR, ETH_SYS_DIR, L2BR_DBG_PATH, SHM_FAST_INTERVAL_MS,
     SHM_IDLE_INTERVAL_MS, SHM_SLOW_SUB_INTERVAL, SHM_VIEWER_LEASE_MS,
 };
 pub use samplers::{

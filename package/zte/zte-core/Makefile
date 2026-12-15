@@ -2,8 +2,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-core
-PKG_VERSION:=2.0.0
-PKG_RELEASE:=21
+PKG_VERSION:=2.0.1
+PKG_RELEASE:=22
 PKG_LICENSE:=GPL-2.0-only
 
 PKG_FILE_DEPENDS := \
@@ -16,18 +16,12 @@ define Package/zte-core
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=ZWRT-OS 2.0 / ZTE ZX279133 unified pure-Rust multi-call control binary
-  DEPENDS:=@TARGET_zte_zx279133 +kmod-zte-npu +kmod-zte-fnoffload +libgcc
+  DEPENDS:=@TARGET_zte_zx279133 +kmod-zte-npu +kmod-zte-fnoffload +libgcc +usign +curl +ca-bundle
 endef
 
 define Package/zte-core/description
-  Unified zero-dependency pure-Rust multi-call binary (/usr/sbin/zte-core,
-  /sbin/zwrt-core) dynamically linked against OpenWrt musl libc across all 38
-  applets: ZWRT-OS 2.0 PID 1 init supervisor, transactional config engine,
-  hardware flight recorder, cgroup v2 app sandbox, safe sysupgrade, anti-brick
-  OTA upgrade engine (zte-ota), RTNETLINK netd, epoll DHCP/DNS, nftables
-  HW-offload/Fullcone firewall, Wi-Fi 7 MLO/WOE controller, zero-cloud Mesh,
-  FTTR Mini-OLT, unified epoll/SSE Cockpit daemon with embedded PWA & native
-  MCP server, plus all 21 v1.5.0 ZX279133 NPU/SQM/PON/IPTV/SEC applets.
+  Production hardware control and signed updates for OpenWrt. The native OS
+  and standalone cockpit are not part of the production image.
 endef
 
 define Package/zte-core/conffiles
@@ -57,28 +51,15 @@ define Build/Compile
 		CARGO_TARGET_DIR="$(PKG_BUILD_DIR)/target" \
 		CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$(TARGET_CC)" \
 		RUSTFLAGS="-C target-feature=-crt-static -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed" \
-		cargo build --release --offline --locked \
+		cargo build --release --offline --locked -p zte-core-bin --no-default-features --features production \
 			--manifest-path $(PKG_BUILD_DIR)/zte-rs/Cargo.toml \
 			--bin zte-core \
 			--target aarch64-unknown-linux-musl
 endef
 
-ZWRT_20_APPLETS := \
-	zwrt-init \
-	zte-agentd \
-	zwrt-netd \
-	zwrt-dnsdhcp \
-	zwrt-fw \
-	zwrt-wifid \
-	zte-mesh \
-	zte-miniolt \
-	zte-mcp \
-	zwrt-cfg \
-	zwrt-flight \
-	zwrt-sandbox \
-	zwrt-sysupgrade \
-	zwrt-hal \
-	zwrt-cockpit
+ZWRT_BUILD_ID ?= $(shell git -C "$(TOPDIR)" rev-parse --verify HEAD 2>/dev/null)
+APPLET_TABLE := $(TOPDIR)/package/zte/zte-rs/crates/zte-core-bin/applets.list
+core_links = $(shell awk '$$1=="production" && $$4=="$(1)" {print $$2}' $(APPLET_TABLE))
 
 define Package/zte-core/install
 	$(INSTALL_DIR) $(1)/sbin $(1)/usr/sbin $(1)/usr/libexec \
@@ -86,11 +67,15 @@ define Package/zte-core/install
 		$(1)/etc/hotplug.d/iface
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/aarch64-unknown-linux-musl/release/zte-core $(1)/usr/sbin/zte-core
 	$(LN) /usr/sbin/zte-core $(1)/sbin/zwrt-core
-	$(foreach app,$(ZWRT_20_APPLETS),$(LN) zwrt-core $(1)/sbin/$(app);)
-	$(LN) ../sbin/zte-core $(1)/usr/libexec/zx279133-wan-ports
-	$(LN) zte-core $(1)/usr/sbin/cpupin
-	$(LN) zte-core $(1)/usr/sbin/client-limits
-	$(LN) zte-core $(1)/usr/sbin/zte-ota
+	$(foreach app,$(call core_links,sbin),$(LN) zte-core $(1)/usr/sbin/$(app);)
+	$(foreach app,$(call core_links,libexec),$(LN) ../sbin/zte-core $(1)/usr/libexec/$(app);)
+	$(INSTALL_DIR) $(1)/etc/init.d $(1)/usr/share/zte-ota/keys
+	printf '%s\n' "$(ZWRT_BUILD_ID)" | grep -Eq '^[0-9a-f]{40}$$'
+	printf '%s\n' "$(ZWRT_BUILD_ID)" > $(1)/etc/zwrt_build
+	$(INSTALL_BIN) ./files/etc/init.d/zte-ota-confirm $(1)/etc/init.d/zte-ota-confirm
+	if [ -f ./files/usr/share/zte-ota/keys/release-current.pub ]; then \
+		$(INSTALL_DATA) ./files/usr/share/zte-ota/keys/release-current.pub $(1)/usr/share/zte-ota/keys/; \
+	fi
 	$(INSTALL_CONF) ./files/etc/config/zte_ota $(1)/etc/config/zte_ota
 	$(INSTALL_BIN) ./files/usr/libexec/rpcd/luci.zte-ota $(1)/usr/libexec/rpcd/luci.zte-ota
 	$(INSTALL_DATA) ./files/usr/share/rpcd/acl.d/luci-zte-ota.json $(1)/usr/share/rpcd/acl.d/luci-zte-ota.json

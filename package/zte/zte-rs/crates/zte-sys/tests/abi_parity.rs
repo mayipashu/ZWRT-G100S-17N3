@@ -313,6 +313,22 @@ fn prepare_uapi_headers(tmp_root: &Path) -> PathBuf {
         )
     };
 
+    // Include only the additive UAPI hunk; never mirror its definitions in test code.
+    let wan_patch = fs::read_to_string(repo.join(
+        "target/linux/zte/patches-7.3/773-net-zx279133-wan-binding-index.patch"
+    )).expect("read WAN binding patch");
+    let uapi = wan_patch.split_once("+++ b/include/uapi/linux/zte_npu_ctl.h\n")
+        .expect("missing WAN UAPI hunk").1.split("\n--- a/").next().unwrap();
+    let additions: String = uapi.lines().filter_map(|line| line.strip_prefix('+'))
+        .map(|line| format!("{line}\n")).collect();
+    let end = "#endif /* _UAPI_LINUX_ZTE_NPU_CTL_H */";
+    assert!(npu_patched.contains(end) && additions.contains("ZTE_NPU_CTL_IOC_WAN_BINDING"));
+    let npu_patched = npu_patched.replacen(end, &format!("{additions}{end}"), 1);
+    if let Some(staged) = env::var_os("ZWRT_KERNEL_UAPI") {
+        let installed = fs::read_to_string(PathBuf::from(staged).join("linux/zte_npu_ctl.h"))
+            .expect("read explicitly supplied Linux UAPI");
+        assert_eq!(installed, npu_patched, "built WAN UAPI differs from patch series");
+    }
     fs::write(linux_dir.join("zte_npu_ctl.h"), npu_patched).expect("write zte_npu_ctl.h");
     fs::write(linux_dir.join("zte_pon.h"), pon_hdr).expect("write zte_pon.h");
     inc_root
@@ -523,6 +539,11 @@ fn build_uapi_spec() -> ParitySpec {
     check_u64!(s, "ZTE_NPU_CTL_IOC_DUMP_FLOWS", uapi_npu::ZTE_NPU_CTL_IOC_DUMP_FLOWS);
     check_u64!(s, "ZTE_NPU_CTL_IOC_GET_QOS_STATUS", uapi_npu::ZTE_NPU_CTL_IOC_GET_QOS_STATUS);
     check_u64!(s, "ZTE_NPU_CTL_IOC_QOS_OP", uapi_npu::ZTE_NPU_CTL_IOC_QOS_OP);
+    check_struct!(s, uapi_npu::zte_npu_wan_binding_req, "struct zte_npu_wan_binding_req", [
+        version, flags, ifindex, vlan_id, pppoe_sid, wanid_mask, matched, flushed, reserved
+    ]);
+    check_u64!(s, "ZTE_NPU_WAN_BIND_F_FLUSH", uapi_npu::ZTE_NPU_WAN_BIND_F_FLUSH);
+    check_u64!(s, "ZTE_NPU_CTL_IOC_WAN_BINDING", uapi_npu::ZTE_NPU_CTL_IOC_WAN_BINDING);
     check_u64!(s, "ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS", uapi_npu::ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS);
     check_u64!(s, "ZTE_NPU_CTL_IOC_SQM_SNAP", uapi_npu::ZTE_NPU_CTL_IOC_SQM_SNAP);
     check_u64!(s, "ZTE_NPU_CTL_IOC_SQM_CMD", uapi_npu::ZTE_NPU_CTL_IOC_SQM_CMD);

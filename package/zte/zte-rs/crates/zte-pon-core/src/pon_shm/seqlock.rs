@@ -319,6 +319,14 @@ impl ShmReader {
         unsafe { shm_read_snapshot(self.map) }
     }
 
+    /// Heartbeats are owned by rpcd, outside the writer's sequence counter.
+    pub fn viewer_ms(&self) -> u64 {
+        unsafe {
+            let p = ptr::addr_of!((*self.map).last_viewer_ms).cast::<AtomicU64>();
+            (*p).load(Ordering::Relaxed)
+        }
+    }
+
     /// Atomically updates the viewer heartbeat (`last_viewer_ms`) to wake `zte-pond`
     /// into 2,000 ms fast cadence (matches `rpcd_zte_pon.c`).
     pub fn touch_viewer_ms(&self, now_ms: u64) -> bool {

@@ -2,6 +2,7 @@
 //! Unified ZWRT-OS 2.0 / ZTE ZX279133 & ZX279132 Pure-Rust multi-call binary
 //! (`/sbin/zwrt-core`, `/usr/sbin/zte-core`, `/sbin/init`).
 
+#[cfg(feature = "cockpit")]
 mod adapters;
 mod dispatch;
 
@@ -9,175 +10,7 @@ use dispatch::{Action, Applet, ENGINE_BANNER};
 use std::io::{self, Write};
 use zte_sys as _;
 
-/// Complete 38-applet multi-call dispatch table:
-/// - 17 ZWRT-OS 2.0 OS & control-plane applets (`init` + all 16 pure-Rust 2.0 crates)
-/// - 21 preserved v1.5.0 ZTE ZX279133/ZX279132 hardware, PON, SQM & IPTV applets
-/// (plus symlink aliases in `dispatch::SYMLINK_ALIASES` for `sysupgrade`, `zte-pon-omci`,
-///  `zte-sqm-ctl`, `omcproxy`, `msd`, etc.)
-static APPLETS: &[Applet] = &[
-    // --- ZWRT-OS 2.0 Core OS & Control-Plane Applets (17 entries: init + 16 crates) ---
-    Applet {
-        name: "init",
-        entry: zwrt_init::run_cli,
-    },
-    Applet {
-        name: "zwrt-init",
-        entry: zwrt_init::run_cli,
-    },
-    Applet {
-        name: "zte-agentd",
-        entry: adapters::run_agentd,
-    },
-    Applet {
-        name: "zwrt-netd",
-        entry: zwrt_netd::run_cli,
-    },
-    Applet {
-        name: "zwrt-dnsdhcp",
-        entry: zwrt_dnsdhcp::run_cli,
-    },
-    Applet {
-        name: "zwrt-fw",
-        entry: zwrt_fw::run_cli,
-    },
-    Applet {
-        name: "zwrt-wifid",
-        entry: zwrt_wifid::run_cli,
-    },
-    Applet {
-        name: "zte-mesh",
-        entry: zte_mesh::run_cli,
-    },
-    Applet {
-        name: "zte-miniolt",
-        entry: zte_miniolt::run_cli,
-    },
-    Applet {
-        name: "zte-mcp",
-        entry: adapters::run_mcp,
-    },
-    Applet {
-        name: "zwrt-cfg",
-        entry: zwrt_txcfg::run_cli,
-    },
-    Applet {
-        name: "zwrt-flight",
-        entry: zwrt_flight::run_cli,
-    },
-    Applet {
-        name: "zwrt-sandbox",
-        entry: zwrt_sandbox::run_cli,
-    },
-    Applet {
-        name: "zwrt-sysupgrade",
-        entry: zwrt_sysupgrade::run_cli,
-    },
-    Applet {
-        name: "zwrt-hal",
-        entry: zte_hal::run_cli,
-    },
-    Applet {
-        name: "zwrt-cockpit",
-        entry: zwrt_cockpit::run_cli,
-    },
-    Applet {
-        name: "zte-ota",
-        entry: zte_ota::run_cli,
-    },
-    // --- Existing v1.5.0 ZTE ZX279133/ZX279132 Applets (21 preserved entries) ---
-    // zte-npu-ctl (4 applets)
-    Applet {
-        name: "npu-qos",
-        entry: zte_npu_ctl::main_npu_qos,
-    },
-    Applet {
-        name: "client-limits",
-        entry: zte_npu_ctl::main_client_limits,
-    },
-    Applet {
-        name: "zx279133-wan-ports",
-        entry: zte_npu_ctl::main_wan_ports,
-    },
-    Applet {
-        name: "cpupin",
-        entry: zte_npu_ctl::main_cpupin,
-    },
-    // zte-sqm-ctl (1 applet)
-    Applet {
-        name: "sqm-npu-ctl",
-        entry: zte_sqm_ctl::main_sqm_npu_ctl,
-    },
-    // zte-sqm-engine (2 applets)
-    Applet {
-        name: "sqm-npu-autorate",
-        entry: zte_sqm_engine::main_sqm_npu_autorate,
-    },
-    Applet {
-        name: "zte-pon-calibrate",
-        entry: zte_sqm_engine::main_pon_calibrate,
-    },
-    // zte-pon-omci (4 applets)
-    Applet {
-        name: "zte-pond",
-        entry: zte_pon_omci::main_zte_pond,
-    },
-    Applet {
-        name: "zte-pondctl",
-        entry: zte_pon_omci::main_zte_pond,
-    },
-    Applet {
-        name: "pondctl",
-        entry: zte_pon_omci::main_zte_pond,
-    },
-    Applet {
-        name: "zte-ponctl",
-        entry: zte_pon_omci::main_zte_ponctl,
-    },
-    // zte-pon-mgr (1 applet)
-    Applet {
-        name: "zte-pon-mgr",
-        entry: zte_pon_mgr::main_zte_pon_mgr,
-    },
-    // zte-sqm-helpers (3 applets)
-    Applet {
-        name: "zte-npu-status",
-        entry: zte_sqm_helpers::main_zte_npu_status,
-    },
-    Applet {
-        name: "zte-mru",
-        entry: zte_sqm_helpers::main_zte_mru,
-    },
-    Applet {
-        name: "zte-wifi7",
-        entry: zte_sqm_helpers::main_zte_wifi7,
-    },
-    // zte-hw-utils (3 applets)
-    Applet {
-        name: "zte-fwslot",
-        entry: zte_hw_utils::main_zte_fwslot,
-    },
-    Applet {
-        name: "zte-wlan-caldata",
-        entry: zte_hw_utils::main_zte_wlan_caldata,
-    },
-    Applet {
-        name: "zx-sec-ctl",
-        entry: zte_hw_utils::main_zx_sec_ctl,
-    },
-    // zte-iptv (3 applets)
-    Applet {
-        name: "zte-iptv-omcproxy",
-        entry: zte_iptv::main_zte_iptv_omcproxy,
-    },
-    Applet {
-        name: "zte-iptv-msd",
-        entry: zte_iptv::main_zte_iptv_msd,
-    },
-    Applet {
-        name: "zte-iptv-ctl",
-        entry: zte_iptv::main_zte_iptv_ctl,
-    },
-];
+static APPLETS: &[Applet] = include!(concat!(env!("OUT_DIR"), "/applets.rs"));
 
 fn run(raw_args: &[String]) -> i32 {
     match dispatch::resolve(APPLETS, raw_args) {
@@ -206,6 +39,7 @@ fn run(raw_args: &[String]) -> i32 {
 }
 
 fn main() {
+    zte_pon_omci::shm::home::register_apps(zte_sqm_ctl::home_snapshot::collect);
     let args: Vec<String> = std::env::args().collect();
     let code = run(&args);
     std::process::exit(code);
@@ -214,8 +48,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "cockpit")]
     use std::collections::HashSet;
 
+    #[cfg(not(feature = "native-os"))]
+    #[test]
+    fn production_has_no_alternate_init_or_flash_path() {
+        assert_eq!(APPLETS.len(), 22);
+        for name in ["init", "sysupgrade", "zwrt-netd", "zte-agentd", "zwrt-cockpit"] {
+            assert!(dispatch::find_applet(APPLETS, name).is_none());
+        }
+    }
+
+    #[cfg(feature = "cockpit")]
     #[test]
     fn registers_all_38_unique_applets_and_preserves_all_legacy_symlinks() {
         assert_eq!(APPLETS.len(), 38);
@@ -288,7 +133,9 @@ mod tests {
         assert_eq!(run(&["zte-core".into(), "--version".into()]), 0);
         assert_eq!(run(&["zwrt-core".into(), "--list".into()]), 0);
         assert_eq!(run(&["zte-core".into(), "--list".into()]), 0);
+        #[cfg(feature = "cockpit")]
         assert_eq!(run(&["/sbin/zwrt-cockpit".into(), "verify".into()]), 0);
+        #[cfg(feature = "native-os")]
         assert_eq!(
             run(&["/sbin/zwrt-core".into(), "zwrt-hal".into(), "boards".into(), "--json".into()]),
             0

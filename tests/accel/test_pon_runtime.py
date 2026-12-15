@@ -1,4 +1,4 @@
-"""Exercise the production connection counter and RPC field guards offline."""
+"""Exercise the RPC guards; full conntrack reader cases live with the production Rust sampler."""
 import json
 from pathlib import Path
 import subprocess
@@ -24,16 +24,17 @@ class OverviewTest(unittest.TestCase):
         rpc = (TOOLS / 'rpcd/rpcd_zte_pon.c').read_text()
         self.assertNotIn('nft_fullcone/refcnt', shm)
         self.assertNotIn('"fullcone_active"', rpc)
-        sample = shm[shm.index('static void shm_sample_conntrack('):
-                     shm.index('static void shm_sample_npu_and_system(')]
+        self.assertNotIn('zx279133-flows-', shm)
+        self.assertNotIn('/proc/net/nf_conntrack', shm)
+        self.assertIn('/offload_summary', shm)
         emit = rpc[rpc.index('if (snap.npu_conntrack_total'):rpc.index('blobmsg_add_u8(&g_rbuf, "qos_enabled"')]
         source = '''#include <stdio.h>
 #include "zte_pon_shm.h"
 #define blobmsg_add_u32(buf, name, value) printf("%s=%u ", name, (unsigned)value)
-''' + sample + '''
 int main(void) {
     struct zte_pon_shm snap = {0};
-    shm_sample_conntrack(&snap, "fixture");
+    if (scanf("%u %u", &snap.npu_conntrack_total, &snap.npu_conntrack_offload) != 2)
+        return 1;
 ''' + emit + '''
     return 0;
 }
@@ -42,21 +43,11 @@ int main(void) {
             exe = Path(tmp) / 'counter'
             subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-I', TOOLS / 'src',
                             '-x', 'c', '-', '-o', exe], input=source, text=True, check=True)
-
-            def read(rows=None):
-                if rows is not None:
-                    (Path(tmp) / 'fixture').write_text(rows)
-                return subprocess.check_output([exe], cwd=tmp, text=True).strip()
-
-            self.assertEqual(read(), '')
-            self.assertEqual(read(''), 'conntrack_total=0 conntrack_offload=0')
-            self.assertEqual(read('x [OFFLOAD]\nx [HW_OFFLOAD]\nx [OFFLOAD] [HW_OFFLOAD]\nx\n'),
-                             'conntrack_total=4 conntrack_offload=3')
-            self.assertEqual(read('x [HW_OFFLOAD]\n' * 8192),
-                             'conntrack_total=8192 conntrack_offload=8192')
-            self.assertEqual(read('x [HW_OFFLOAD]\n' * 8193), '')
-            self.assertEqual(read('x' * 1024 + ' [HW_OFFLOAD]\n'), '')
-            self.assertEqual(read('truncated [OFFLOAD]'), '')
+            def read(total, offload):
+                return subprocess.check_output([exe], input=f'{total} {offload}', text=True).strip()
+            self.assertEqual(read(4294967295, 4294967295), '')
+            self.assertEqual(read(0, 0), 'conntrack_total=0 conntrack_offload=0')
+            self.assertEqual(read(32768, 32767), 'conntrack_total=32768 conntrack_offload=32767')
 
 
 if __name__ == '__main__':

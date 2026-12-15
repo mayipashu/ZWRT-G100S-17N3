@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Pure telemetry parsing, sparkline ring updates, FTTR/ZX201 mapping, and
-//! conntrack/firewall/system metric computation (100% parity with `pon_shm.c`).
+//! conntrack/firewall/system metric computation.
 
 use crate::ux3326s_fttr::FttrStatus;
 use std::io::BufRead;
@@ -95,32 +95,62 @@ pub fn parse_firewall_uci(text: &str) -> (u8, u8, u8) {
     (flow_sw, flow_hw, fullcone)
 }
 
-/// Streaming bounded conntrack sampler (matches `shm_sample_conntrack` in `pon_shm.c`):
-/// reads at most 8,192 lines with a bounded line buffer (zero large-table allocation).
-/// Rejects truncated lines (missing `\n` or >= 1024B) or tables >= 8,192 entries by
-/// returning `(u32::MAX, u32::MAX)`.
-pub fn sample_conntrack_reader<R: BufRead>(mut reader: R) -> (u32, u32) {
-    let mut total = 0u32;
-    let mut offload = 0u32;
-    let mut line = String::with_capacity(256);
+/// One kernel entry counts once, even if both flags are present.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Conntrack {
+    pub total: u32,
+    pub hw: u32,
+    pub sw: u32,
+}
 
+pub fn scan_conntrack<R: BufRead>(mut r: R, limit: u32) -> Option<Conntrack> {
+    use std::io::Read;
+    let mut counts = Conntrack::default();
+    let mut line = Vec::with_capacity(512);
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(n) => {
-                if total >= 8192 || n >= 1024 || !line.ends_with('\n') {
-                    return (u32::MAX, u32::MAX);
-                }
-                total += 1;
-                if line.contains("[HW_OFFLOAD]") || line.contains("[OFFLOAD]") {
-                    offload += 1;
-                }
-            }
-            Err(_) => return (u32::MAX, u32::MAX),
+        // A corrupt row must not grow the read buffer or yield partial percentages.
+        if (&mut r).take(4096).read_until(b'\n', &mut line).ok()? == 0 {
+            return Some(counts);
         }
+        if !line.ends_with(b"\n") || counts.total >= limit {
+            return None;
+        }
+        let mut sw = false;
+        let mut hw = false;
+        for word in line.split(|c| c.is_ascii_whitespace()) {
+            sw |= word == b"[OFFLOAD]";
+            hw |= word == b"[HW_OFFLOAD]";
+        }
+        counts.total += 1;
+        counts.hw += u32::from(hw);
+        counts.sw += u32::from(sw && !hw);
     }
-    (total, offload)
+}
+
+/// ABI v4 exposes the historical combined count, never a hardware hit ratio.
+pub fn sample_conntrack_reader<R: BufRead>(reader: R) -> (u32, u32) {
+    scan_conntrack(reader, 1_048_576)
+        .map(|c| (c.total, c.hw + c.sw))
+        .unwrap_or((u32::MAX, u32::MAX))
+}
+
+pub fn parse_offload_summary(line: &str) -> Option<u32> {
+    let value = |key: &str| -> Option<u64> {
+        let mut values = line.split_ascii_whitespace().filter_map(|t| {
+            let (k, v) = t.split_once('=')?;
+            (k == key).then_some(v)
+        });
+        let v = values.next()?.parse().ok()?;
+        values.next().is_none().then_some(v)
+    };
+    if value("version")? != 1 || value("ready")? != 1 {
+        return None;
+    }
+    value("generation")?;
+    let used = value("zcam_used")?;
+    let capacity = value("zcam_capacity")?;
+    (capacity > 0 && used <= capacity && capacity < u32::MAX as u64).then_some(used as u32)
 }
 
 /// Convenience wrapper over [`sample_conntrack_reader`] for in-memory text fixtures.
