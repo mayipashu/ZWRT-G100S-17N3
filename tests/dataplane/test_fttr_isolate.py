@@ -138,6 +138,26 @@ class FttrClientIsolateTests(unittest.TestCase):
         self.assertIn('if (!capable(CAP_NET_ADMIN))', store_fn)
         self.assertIn('kstrtobool(buf, &isolate)', store_fn)
         self.assertIn('WRITE_ONCE(priv->client_isolate, isolate);', store_fn)
+        self.assertIn('synchronize_rcu();', store_fn)
+        self.assertLess(
+            store_fn.index('synchronize_rcu();'),
+            store_fn.index('spin_lock_bh(&eth->fttr_mac_lock);'),
+        )
+        # Scrub is in-place with zero dynamic allocations (immune to GFP_ATOMIC OOM loss)
+        for forbidden in ('kmalloc', 'kzalloc', 'kmemdup', 'kvcalloc'):
+            self.assertNotIn(forbidden, store_fn)
+
+        upper_fn = extract_func(self.netdev_c, 'static bool zx279133_fttr_upper_matches_mac_rcu(')
+        self.assertIn('netdev_for_each_upper_dev_rcu(dev, upper, iter)', upper_fn)
+        self.assertIn('depth > 4', upper_fn)
+
+        learn_fn = extract_func(self.netdev_c, 'void zx279133_fttr_learn_sa(')
+        self.assertIn('READ_ONCE(priv->client_isolate)', learn_fn)
+        self.assertIn('zx279133_fttr_is_local_mac(eth, fndev, mac)', learn_fn)
+        self.assertLess(
+            learn_fn.index('spin_lock_bh(&eth->fttr_mac_lock);'),
+            learn_fn.index('READ_ONCE(priv->client_isolate)'),
+        )
 
         stats_fn = extract_func(self.netdev_c, 'static ssize_t fttr_isolate_stats_show(')
         self.assertIn('enabled=%u tx_drops=%llu rx_drops=%llu total_drops=%llu\\n', stats_fn)
@@ -176,12 +196,13 @@ class FttrClientIsolateTests(unittest.TestCase):
             '\t\t\t\t   struct net_device *fndev,\n'
             '\t\t\t\t   const struct sk_buff *skb, u16 gem_id);\n',
             extract_func(self.hdr, 'static inline int zx279133_fttr_rx_check('),
+            extract_func(self.netdev_c, 'static bool zx279133_fttr_upper_matches_mac_rcu('),
+            extract_func(self.netdev_c, 'static bool zx279133_fttr_is_local_mac('),
+            extract_func(self.netdev_c, 'static void zx279133_fttr_learn_sa_locked('),
             extract_func(self.netdev_c, 'void zx279133_fttr_learn_sa('),
             extract_func(self.netdev_c, 'static u16 zx279133_fttr_lookup_mac('),
             extract_func(self.netdev_c, 'static bool zx279133_fttr_gem_in_list('),
             extract_func(self.netdev_c, 'static u16 zx279133_fttr_lookup_mac_locked('),
-            extract_func(self.netdev_c, 'static void zx279133_fttr_learn_sa_locked('),
-            extract_func(self.netdev_c, 'static bool zx279133_fttr_is_local_mac('),
             extract_func(self.netdev_c, 'int zx279133_fttr_rx_isolate_learn('),
             extract_func(self.netdev_c, 'static ssize_t fttr_client_isolate_show('),
             extract_func(self.netdev_c, 'static ssize_t fttr_client_isolate_store('),
@@ -236,12 +257,16 @@ static inline void atomic64_inc(atomic64_t *v) { v->counter++; }
 
 struct device { void *ndev_ptr; };
 struct device_attribute { int unused; };
+struct list_head {
+    struct list_head *next;
+    struct net_device *dev;
+};
 struct net_device {
     struct device dev;
     u8 dev_addr[ETH_ALEN];
     bool running;
     void *priv;
-    struct net_device *master;
+    struct list_head uppers;
     unsigned long tx_dropped;
     unsigned long rx_dropped;
 };
@@ -266,7 +291,9 @@ struct zx279133_eth {
 static unsigned long jiffies = 1000UL;
 static bool g_cap_net_admin = true;
 static unsigned int g_mac_locks = 0;
+static unsigned int g_active_mac_locks = 0;
 static unsigned int g_rcu_depth = 0;
+static unsigned int g_sync_rcu_calls = 0;
 static unsigned int g_skb_copies = 0;
 
 struct tx_record {
@@ -280,14 +307,19 @@ static unsigned int g_tx_count = 0;
 static inline void *netdev_priv(const struct net_device *dev) { return dev->priv; }
 static inline struct net_device *to_net_dev(struct device *dev) { return (struct net_device *)dev->ndev_ptr; }
 static inline bool netif_running(const struct net_device *dev) { return dev && dev->running; }
-static inline struct net_device *netdev_master_upper_dev_get_rcu(struct net_device *dev) {
-    assert(g_rcu_depth > 0);
-    return dev->master;
-}
+#define netdev_for_each_upper_dev_rcu(dev, up, iter) \
+    for ((iter) = (assert(g_rcu_depth > 0), (dev)->uppers.next); \
+         (iter) != NULL && (((up) = (iter)->dev) != NULL); \
+         (iter) = (iter)->next)
 static inline void dev_core_stats_tx_dropped_inc(struct net_device *dev) { dev->tx_dropped++; }
 static inline void dev_core_stats_rx_dropped_inc(struct net_device *dev) { dev->rx_dropped++; }
 static inline void rcu_read_lock(void) { g_rcu_depth++; }
 static inline void rcu_read_unlock(void) { assert(g_rcu_depth > 0); g_rcu_depth--; }
+static inline void synchronize_rcu(void) {
+    assert(g_rcu_depth == 0);
+    assert(g_active_mac_locks == 0);
+    g_sync_rcu_calls++;
+}
 #define rcu_dereference(p) (assert(g_rcu_depth > 0), (p))
 #define rcu_access_pointer(p) (p)
 
@@ -295,10 +327,13 @@ static inline void spin_lock_bh(int *lock) {
     assert(*lock == 0);
     *lock = 1;
     g_mac_locks++;
+    g_active_mac_locks++;
 }
 static inline void spin_unlock_bh(int *lock) {
     assert(*lock == 1);
     *lock = 0;
+    assert(g_active_mac_locks > 0);
+    g_active_mac_locks--;
 }
 
 static inline bool capable(int cap) {
@@ -406,27 +441,38 @@ int main(void)
     struct zx279133_eth eth = { 0 };
     struct net_device wan_ndev = { .running = true };
     struct net_device br_ndev = { .running = true };
-    struct net_device fttr_ndev = { .running = true, .master = &br_ndev };
+    struct net_device vlan100_ndev = { .running = true };
+    struct net_device br_cam_ndev = { .running = true };
+    struct net_device fttr_ndev = { .running = true };
+    struct list_head fttr_up_br = { .next = NULL, .dev = &br_ndev };
+    struct list_head fttr_up_vlan = { .next = &fttr_up_br, .dev = &vlan100_ndev };
+    struct list_head vlan_up_brcam = { .next = NULL, .dev = &br_cam_ndev };
     struct zx279133_fttr_priv priv = { .eth = &eth, .client_isolate = false };
     struct zx279133_fttr_gems gems = { .count = 3, .gems = { 256, 257, 258 } };
     struct device_attribute attr = { 0 };
     char buf[256];
 
-    const u8 mac_gw[6]   = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x01 };
-    const u8 mac_br[6]   = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x02 };
-    const u8 mac_fttr[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x03 };
-    const u8 mac_nvr[6]  = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01 };
-    const u8 mac_cam_a[6]= { 0x02, 0xca, 0x00, 0x00, 0x00, 0x01 };
-    const u8 mac_cam_b[6]= { 0x02, 0xca, 0x00, 0x00, 0x00, 0x02 };
-    const u8 mac_cam_c[6]= { 0x02, 0xca, 0x00, 0x00, 0x00, 0x03 };
-    const u8 mac_unk[6]  = { 0x02, 0xde, 0xad, 0xbe, 0xef, 0x99 };
-    const u8 mac_bcast[6]= { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
-    const u8 mac_mcast[6]= { 0x01, 0x00, 0x5e, 0x7f, 0xff, 0xfa };
-    const u8 mac_zero[6] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    const u8 mac_gw[6]     = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x01 };
+    const u8 mac_br[6]     = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x02 };
+    const u8 mac_fttr[6]   = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x03 };
+    const u8 mac_vlan100[6]= { 0x02, 0x11, 0x22, 0x33, 0x44, 0x10 };
+    const u8 mac_br_cam[6] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x20 };
+    const u8 mac_nvr[6]    = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01 };
+    const u8 mac_cam_a[6]  = { 0x02, 0xca, 0x00, 0x00, 0x00, 0x01 };
+    const u8 mac_cam_b[6]  = { 0x02, 0xca, 0x00, 0x00, 0x00, 0x02 };
+    const u8 mac_cam_c[6]  = { 0x02, 0xca, 0x00, 0x00, 0x00, 0x03 };
+    const u8 mac_unk[6]    = { 0x02, 0xde, 0xad, 0xbe, 0xef, 0x99 };
+    const u8 mac_bcast[6]  = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    const u8 mac_mcast[6]  = { 0x01, 0x00, 0x5e, 0x7f, 0xff, 0xfa };
+    const u8 mac_zero[6]   = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 
     ether_addr_copy(wan_ndev.dev_addr, mac_gw);
     ether_addr_copy(br_ndev.dev_addr, mac_br);
+    ether_addr_copy(vlan100_ndev.dev_addr, mac_vlan100);
+    ether_addr_copy(br_cam_ndev.dev_addr, mac_br_cam);
     ether_addr_copy(fttr_ndev.dev_addr, mac_fttr);
+    fttr_ndev.uppers.next = &fttr_up_vlan;
+    vlan100_ndev.uppers.next = &vlan_up_brcam;
     fttr_ndev.dev.ndev_ptr = &fttr_ndev;
     fttr_ndev.priv = &priv;
     atomic64_set(&priv.isolate_tx_drops, 0);
@@ -477,18 +523,47 @@ int main(void)
     assert(zx279133_fttr_xmit(&skb, &fttr_ndev) == NETDEV_TX_OK);
     assert(g_tx_count == 2 && g_tx_log[0].gem_id == 257 && g_tx_log[1].gem_id == 258);
 
-    /* Pre-poison bridge MAC while isolate==0; enabling isolate=1 must purge it */
+    /* Pre-poison direct bridge, VLAN upper (fttr0.100), and bridge behind VLAN upper
+     * while isolate==0; enabling isolate=1 must call synchronize_rcu() and purge all three.
+     */
     zx279133_fttr_learn_sa(&eth, mac_br, 256);
+    zx279133_fttr_learn_sa(&eth, mac_vlan100, 257);
+    zx279133_fttr_learn_sa(&eth, mac_br_cam, 258);
     assert(zx279133_fttr_lookup_mac(&eth, mac_br) == 256);
+    assert(zx279133_fttr_lookup_mac(&eth, mac_vlan100) == 257);
+    assert(zx279133_fttr_lookup_mac(&eth, mac_br_cam) == 258);
+    g_sync_rcu_calls = 0;
     assert(fttr_client_isolate_store(&fttr_ndev.dev, &attr, "1\n", 2) == 2);
+    assert(g_sync_rcu_calls == 1);
     assert(zx279133_fttr_lookup_mac(&eth, mac_br) == 0);
+    assert(zx279133_fttr_lookup_mac(&eth, mac_vlan100) == 0);
+    assert(zx279133_fttr_lookup_mac(&eth, mac_br_cam) == 0);
     assert(zx279133_fttr_lookup_mac(&eth, mac_cam_a) == 256);
     assert(fttr_client_isolate_show(&fttr_ndev.dev, &attr, buf) > 0);
     assert(strcmp(buf, "1\n") == 0);
 
+    /* Concurrent in-flight RX race check: calling zx279133_fttr_learn_sa() after
+     * isolate=1 must atomically reject local, VLAN upper, and upper-bridge MACs
+     * under fttr_mac_lock while still permitting normal ONU MACs.
+     */
+    zx279133_fttr_learn_sa(&eth, mac_gw, 256);
+    zx279133_fttr_learn_sa(&eth, mac_br, 256);
+    zx279133_fttr_learn_sa(&eth, mac_fttr, 256);
+    zx279133_fttr_learn_sa(&eth, mac_vlan100, 256);
+    zx279133_fttr_learn_sa(&eth, mac_br_cam, 256);
+    assert(zx279133_fttr_lookup_mac(&eth, mac_gw) == 0);
+    assert(zx279133_fttr_lookup_mac(&eth, mac_br) == 0);
+    assert(zx279133_fttr_lookup_mac(&eth, mac_fttr) == 0);
+    assert(zx279133_fttr_lookup_mac(&eth, mac_vlan100) == 0);
+    assert(zx279133_fttr_lookup_mac(&eth, mac_br_cam) == 0);
+    zx279133_fttr_learn_sa(&eth, mac_cam_c, 258);
+    assert(zx279133_fttr_lookup_mac(&eth, mac_cam_c) == 258);
+
     /* 3. RX isolation with isolate==1 */
-    /* 3a. Camera A -> Main Router (gw/br/fttr), NVR, ARP broadcast, mcast MUST PASS */
-    const u8 *allowed_rx_das[] = { mac_gw, mac_br, mac_fttr, mac_nvr, mac_bcast, mac_mcast };
+    /* 3a. Camera A -> Main Router (gw/br/fttr/vlan100/br_cam), NVR, ARP bcast, mcast MUST PASS */
+    const u8 *allowed_rx_das[] = {
+        mac_gw, mac_br, mac_fttr, mac_vlan100, mac_br_cam, mac_nvr, mac_bcast, mac_mcast
+    };
     for (size_t i = 0; i < sizeof(allowed_rx_das) / sizeof(allowed_rx_das[0]); i++) {
         skb = make_frame(allowed_rx_das[i], mac_cam_a);
         g_mac_locks = 0;
@@ -514,8 +589,10 @@ int main(void)
     rcu_read_unlock();
     assert(atomic64_read(&priv.isolate_rx_drops) == 2);
 
-    /* 3d. Spoofed local router/bridge/fttr0/zero/mcast SA MUST DROP locklessly */
-    const u8 *spoof_sas[] = { mac_gw, mac_br, mac_fttr, mac_zero, mac_mcast };
+    /* 3d. Spoofed local router/bridge/VLAN-upper/upper-bridge/fttr0/zero/mcast SA MUST DROP locklessly */
+    const u8 *spoof_sas[] = {
+        mac_gw, mac_br, mac_fttr, mac_vlan100, mac_br_cam, mac_zero, mac_mcast
+    };
     for (size_t i = 0; i < sizeof(spoof_sas) / sizeof(spoof_sas[0]); i++) {
         skb = make_frame(mac_bcast, spoof_sas[i]);
         g_mac_locks = 0;
@@ -524,22 +601,24 @@ int main(void)
         rcu_read_unlock();
         assert(g_mac_locks == 0);
     }
-    assert(atomic64_read(&priv.isolate_rx_drops) == 7);
+    assert(atomic64_read(&priv.isolate_rx_drops) == 9);
     assert(zx279133_fttr_lookup_mac(&eth, mac_gw) == 0);
     assert(zx279133_fttr_lookup_mac(&eth, mac_br) == 0);
     assert(zx279133_fttr_lookup_mac(&eth, mac_fttr) == 0);
+    assert(zx279133_fttr_lookup_mac(&eth, mac_vlan100) == 0);
+    assert(zx279133_fttr_lookup_mac(&eth, mac_br_cam) == 0);
 
     /* 3e. Spoofed NVR SA attacking Camera B MUST DROP and NOT poison mac_nvr */
     skb = make_frame(mac_cam_b, mac_nvr);
     rcu_read_lock();
     assert(zx279133_fttr_rx_check(&eth, &fttr_ndev, &skb, 256) == -1);
     rcu_read_unlock();
-    assert(atomic64_read(&priv.isolate_rx_drops) == 8);
+    assert(atomic64_read(&priv.isolate_rx_drops) == 10);
     assert(zx279133_fttr_lookup_mac(&eth, mac_nvr) == 0);
-    assert(fttr_ndev.rx_dropped == 8);
+    assert(fttr_ndev.rx_dropped == 10);
 
     /* 4. TX isolation with isolate==1 */
-    /* 4a. Uplink (Router / Bridge / NVR) -> Camera unicast MUST PASS in 1 lock */
+    /* 4a. Uplink (Router / Bridge / VLAN-upper Bridge / NVR) -> Camera unicast MUST PASS in 1 lock */
     g_tx_count = 0;
     g_mac_locks = 0;
     g_skb_copies = 0;
@@ -549,16 +628,26 @@ int main(void)
     assert(g_mac_locks == 1 && g_skb_copies == 0);
 
     g_tx_count = 0;
+    skb = make_frame(mac_cam_a, mac_br_cam);
+    assert(zx279133_fttr_xmit(&skb, &fttr_ndev) == NETDEV_TX_OK);
+    assert(g_tx_count == 1 && g_tx_log[0].gem_id == 256);
+
+    g_tx_count = 0;
     skb = make_frame(mac_cam_b, mac_nvr);
     assert(zx279133_fttr_xmit(&skb, &fttr_ndev) == NETDEV_TX_OK);
     assert(g_tx_count == 1 && g_tx_log[0].gem_id == 257);
 
-    /* 4b. Uplink (Router / NVR) -> Broadcast (ARP/DHCP Offer) & unknown-UC MUST PASS */
+    /* 4b. Uplink (Router / VLAN-upper Bridge / NVR) -> Broadcast & unknown-UC MUST PASS */
     g_tx_count = 0;
     skb = make_frame(mac_bcast, mac_br);
     assert(zx279133_fttr_xmit(&skb, &fttr_ndev) == NETDEV_TX_OK);
     assert(g_tx_count == 3 && g_tx_log[0].gem_id == 256 &&
            g_tx_log[1].gem_id == 257 && g_tx_log[2].gem_id == 258);
+
+    g_tx_count = 0;
+    skb = make_frame(mac_bcast, mac_br_cam);
+    assert(zx279133_fttr_xmit(&skb, &fttr_ndev) == NETDEV_TX_OK);
+    assert(g_tx_count == 3);
 
     g_tx_count = 0;
     skb = make_frame(mac_unk, mac_nvr);
@@ -598,11 +687,11 @@ int main(void)
 
     /* 5. Telemetry stats output & disable transition */
     assert(fttr_isolate_stats_show(&fttr_ndev.dev, &attr, buf) > 0);
-    assert(strcmp(buf, "enabled=1 tx_drops=7 rx_drops=8 total_drops=15\n") == 0);
+    assert(strcmp(buf, "enabled=1 tx_drops=7 rx_drops=10 total_drops=17\n") == 0);
 
     assert(fttr_client_isolate_store(&fttr_ndev.dev, &attr, "0\n", 2) == 2);
     assert(fttr_isolate_stats_show(&fttr_ndev.dev, &attr, buf) > 0);
-    assert(strcmp(buf, "enabled=0 tx_drops=7 rx_drops=8 total_drops=15\n") == 0);
+    assert(strcmp(buf, "enabled=0 tx_drops=7 rx_drops=10 total_drops=17\n") == 0);
 
     /* Lateral traffic resumes immediately after disabling isolation */
     g_tx_count = 0;

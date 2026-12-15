@@ -257,6 +257,7 @@ int main(void)
                                                 idm_c.index('ZX279133_ZX201_FTTR_TPID') + 1800])
 
         # Compile and unit-test real learn_sa / lookup_mac / gem_in_list C logic
+        learn_locked_fn = extract_func(netdev_c, 'static void zx279133_fttr_learn_sa_locked(')
         learn_fn = extract_func(netdev_c, 'void zx279133_fttr_learn_sa(')
         lookup_fn = extract_func(netdev_c, 'static u16 zx279133_fttr_lookup_mac(')
         gem_in_fn = extract_func(netdev_c, 'static bool zx279133_fttr_gem_in_list(')
@@ -280,7 +281,12 @@ typedef uint32_t u32;
 #define ZX279133_FTTR_MAX_GEMS 100U
 #define ZX279133_FTTR_GEM_MIN 1U
 #define ZX279133_FTTR_GEM_MAX 4095U
+#define likely(x) (x)
 #define unlikely(x) (x)
+#define READ_ONCE(x) (x)
+#define rcu_read_lock() do {} while (0)
+#define rcu_read_unlock() do {} while (0)
+#define rcu_dereference(p) (p)
 #define spin_lock_bh(l) ((void)(l))
 #define spin_unlock_bh(l) ((void)(l))
 #define time_after(a, b) ((long)((b) - (a)) < 0)
@@ -310,10 +316,30 @@ struct zx279133_fttr_gems {
     u16 count;
     u16 gems[ZX279133_FTTR_MAX_GEMS];
 };
+struct zx279133_fttr_priv {
+    bool client_isolate;
+};
+struct net_device {
+    struct zx279133_fttr_priv priv;
+};
+static inline struct zx279133_fttr_priv *netdev_priv(const struct net_device *dev)
+{
+    return (struct zx279133_fttr_priv *)&dev->priv;
+}
 struct zx279133_eth {
     int fttr_mac_lock;
     struct zx279133_fttr_mac_entry *fttr_mac_tbl;
+    struct net_device *fttr_ndev;
 };
+static bool zx279133_fttr_is_local_mac(const struct zx279133_eth *eth,
+                                       const struct net_device *fndev,
+                                       const u8 *mac)
+{
+    (void)eth;
+    (void)fndev;
+    (void)mac;
+    return false;
+}
 
 static u32 zx279133_fttr_mac_hash(const u8 *mac)
 {
@@ -321,7 +347,7 @@ static u32 zx279133_fttr_mac_hash(const u8 *mac)
         return 42U;
     return ((u32)mac[4] << 4 | mac[5]) & (ZX279133_FTTR_MAC_BUCKETS - 1U);
 }
-''' + learn_fn + lookup_fn + gem_in_fn + '''
+''' + learn_locked_fn + learn_fn + lookup_fn + gem_in_fn + '''
 int main(void)
 {
     struct zx279133_eth eth = { 0 };

@@ -275,6 +275,184 @@ int main(void)
 	assert(rd_be16(&tx[15]) == 0x0050U && tx[17] == 0x00U);
 	assert(tx[18 + 16] == 0x02U && tx[18 + 17] == 16U);
 
+	/* 9. Per-port (0x36/0x37) isolation: Port 1 vs Port 2 vs untouched Port 3 */
+	static const uint8_t set_ports[] = {
+		0x11, 0x11, 0x11, 0x03,
+		0x37, 0x00, 0x01, 0x04, 0x01, 0x00, 0x00, 0x01,
+		0xc7, 0x00, 0x12, 0x01, 0x01, /* Port 1 EthPortPause = 1 */
+		0x09, 0x00, 0x05, 0x04, 0x00, 0x00, 0x00, 0x01, /* Port 1 PHY = Deactivated */
+		0x37, 0x00, 0x01, 0x04, 0x01, 0x00, 0x00, 0x02,
+		0xc7, 0x00, 0x12, 0x01, 0x00, /* Port 2 EthPortPause = 0 */
+		0x09, 0x00, 0x05, 0x04, 0x00, 0x00, 0x00, 0x02, /* Port 2 PHY = Activated */
+		0xc7, 0x00, 0x21, 0x05, 0x01, 0x81, 0x00, 0x00, 0xc8, /* Port 2 Tag VID 200 */
+		0x00
+	};
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, set_ports, sizeof(set_ports));
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(tx[21] == 0x04U);
+
+	/* GET Port 1 via CTC 2.0 (0x36), Port 2 & untouched Port 3 via 0x37 */
+	static const uint8_t get_ports[] = {
+		0x11, 0x11, 0x11, 0x01,
+		0x36, 0x00, 0x01, 0x01, 0x01,
+		0xc7, 0x00, 0x12,
+		0xc7, 0x00, 0x11,
+		0x07, 0x00, 0x25,
+		0xc7, 0x00, 0x21,
+		0x37, 0x00, 0x01, 0x04, 0x01, 0x00, 0x00, 0x02,
+		0xc7, 0x00, 0x12,
+		0xc7, 0x00, 0x11,
+		0x07, 0x00, 0x25,
+		0xc7, 0x00, 0x21,
+		0x37, 0x00, 0x01, 0x04, 0x01, 0x00, 0x00, 0x03,
+		0xc7, 0x00, 0x21,
+		0x00
+	};
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, get_ports, sizeof(get_ports));
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	off = 22U;
+	/* Port 1 echo (5B): pause=1, link=Down(0), phy=Deactivated(1), vlan=Tag 1213 */
+	assert(tx[off] == 0x36U && tx[off + 3] == 1U && tx[off + 4] == 1U); off += 5U;
+	assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x0012U && tx[off + 3] == 1U && tx[off + 4] == 1U); off += 5U;
+	assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x0011U && tx[off + 3] == 1U && tx[off + 4] == 0U); off += 5U;
+	assert(tx[off] == 0x07U && rd_be16(&tx[off + 1]) == 0x0025U && tx[off + 3] == 4U && rd_be32(&tx[off + 4]) == 1U); off += 8U;
+	assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x0021U && tx[off + 3] == 5U && (rd_be16(&tx[off + 7]) & 0x0fffU) == 1213U); off += 9U;
+	/* Port 2 echo (8B): pause=0, link=Up(1), phy=Activated(2), vlan=Tag 200 */
+	assert(tx[off] == 0x37U && tx[off + 3] == 4U && tx[off + 7] == 2U); off += 8U;
+	assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x0012U && tx[off + 3] == 1U && tx[off + 4] == 0U); off += 5U;
+	assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x0011U && tx[off + 3] == 1U && tx[off + 4] == 1U); off += 5U;
+	assert(tx[off] == 0x07U && rd_be16(&tx[off + 1]) == 0x0025U && tx[off + 3] == 4U && rd_be32(&tx[off + 4]) == 2U); off += 8U;
+	assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x0021U && tx[off + 3] == 5U && (rd_be16(&tx[off + 7]) & 0x0fffU) == 200U); off += 9U;
+	/* Untouched Port 3: Transparent (1B 0x00), no cross-port leakage */
+	assert(tx[off] == 0x37U && tx[off + 3] == 4U && tx[off + 7] == 3U); off += 8U;
+	assert(tx[off] == 0xc7U && rd_be16(&tx[off + 1]) == 0x0021U && tx[off + 3] == 1U && tx[off + 4] == 0U);
+
+	/* 10. MulticastControl: incremental Add + dedup + capacity cap (0x87) + single-entry Delete */
+	static const uint8_t mc_e1[10] = { 0x00, 0x01, 0x01, 0x00, 0x5e, 0x00, 0x01, 0x01, 0x00, 50 };
+	static const uint8_t mc_e2[10] = { 0x00, 0x01, 0x01, 0x00, 0x5e, 0x00, 0x01, 0x02, 0x00, 60 };
+	uint8_t mc_set[32];
+	mc_set[0] = 0x11U; mc_set[1] = 0x11U; mc_set[2] = 0x11U; mc_set[3] = 0x03U;
+	mc_set[4] = 0xc7U; mc_set[5] = 0x00U; mc_set[6] = 0x44U; mc_set[7] = 13U;
+	mc_set[8] = 0x01U; mc_set[9] = 0x01U; mc_set[10] = 1U;
+	memcpy(&mc_set[11], mc_e1, 10); mc_set[21] = 0x00U;
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, mc_set, 22U);
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(tx[25] == 0x80U);
+
+	/* Second 1-entry Add merges with mc_e1 */
+	memcpy(&mc_set[11], mc_e2, 10);
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, mc_set, 22U);
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(tx[25] == 0x80U);
+
+	/* Duplicate Add of mc_e1 deduplicates cleanly */
+	memcpy(&mc_set[11], mc_e1, 10);
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, mc_set, 22U);
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(tx[25] == 0x80U);
+
+	static const uint8_t get_mc[] = { 0x11, 0x11, 0x11, 0x01, 0xc7, 0x00, 0x44, 0x00 };
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, get_mc, sizeof(get_mc));
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(tx[25] == 23U && tx[26] == 0x03U && tx[27] == 0x01U && tx[28] == 2U);
+	assert(memcmp(&tx[29], mc_e1, 10) == 0 && memcmp(&tx[39], mc_e2, 10) == 0);
+
+	/* Delete single record mc_e1 from 2-entry table leaves only mc_e2 */
+	mc_set[8] = 0x00U; /* Del */
+	memcpy(&mc_set[11], mc_e1, 10);
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, mc_set, 22U);
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(tx[25] == 0x80U);
+
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, get_mc, sizeof(get_mc));
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(tx[25] == 13U && tx[26] == 0x03U && tx[27] == 0x01U && tx[28] == 1U);
+	assert(memcmp(&tx[29], mc_e2, 10) == 0);
+
+	/* Fill to 12 entries (120B <= 124B), then 13th entry returns NO_RESOURCE (0x87) */
+	mc_set[8] = 0x01U; /* Add */
+	for (uint8_t idx = 3U; idx <= 13U; idx++) {
+		uint8_t rec[10] = { 0x00, 0x01, 0x01, 0x00, 0x5e, 0x00, 0x02, idx, 0x00, 80 };
+		memcpy(&mc_set[11], rec, 10);
+		rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, mc_set, 22U);
+		zte_oam_process_frame(ctx, rx, rx_len);
+		tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+		assert(tx[25] == 0x80U);
+	}
+	{
+		uint8_t over[10] = { 0x00, 0x01, 0x01, 0x00, 0x5e, 0x00, 0x02, 0xff, 0x00, 81 };
+		memcpy(&mc_set[11], over, 10);
+		rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, mc_set, 22U);
+		zte_oam_process_frame(ctx, rx, rx_len);
+		tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+		assert(tx[25] == 0x87U);
+	}
+
+	/* 11. Port VLAN >96B (101B = mode 2 with 12 translation pairs) full readback */
+	uint8_t vlan101[101];
+	uint8_t set_v101[128];
+	vlan101[0] = 0x02U;
+	vlan101[1] = 0x81U; vlan101[2] = 0x00U; vlan101[3] = 0x00U; vlan101[4] = 0x01U;
+	for (uint16_t i = 0; i < 12U; i++) {
+		size_t o = 5U + (size_t)i * 8U;
+		uint16_t uv = (uint16_t)(100U + i);
+		uint16_t av = (uint16_t)(200U + i);
+		vlan101[o + 0] = 0x81U; vlan101[o + 1] = 0x00U;
+		vlan101[o + 2] = (uint8_t)(uv >> 8); vlan101[o + 3] = (uint8_t)(uv & 0xffU);
+		vlan101[o + 4] = 0x81U; vlan101[o + 5] = 0x00U;
+		vlan101[o + 6] = (uint8_t)(av >> 8); vlan101[o + 7] = (uint8_t)(av & 0xffU);
+	}
+	off = 0U;
+	set_v101[off++] = 0x11U; set_v101[off++] = 0x11U; set_v101[off++] = 0x11U; set_v101[off++] = 0x03U;
+	set_v101[off++] = 0x37U; set_v101[off++] = 0x00U; set_v101[off++] = 0x01U; set_v101[off++] = 0x04U;
+	set_v101[off++] = 0x01U; set_v101[off++] = 0x00U; set_v101[off++] = 0x00U; set_v101[off++] = 0x01U;
+	set_v101[off++] = 0xc7U; set_v101[off++] = 0x00U; set_v101[off++] = 0x21U; set_v101[off++] = 101U;
+	memcpy(&set_v101[off], vlan101, 101U); off += 101U;
+	set_v101[off++] = 0x00U;
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, set_v101, off);
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(tx[33] == 0x80U);
+
+	static const uint8_t get_p1_vlan[] = {
+		0x11, 0x11, 0x11, 0x01,
+		0x37, 0x00, 0x01, 0x04, 0x01, 0x00, 0x00, 0x01,
+		0xc7, 0x00, 0x21,
+		0x00
+	};
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, get_p1_vlan, sizeof(get_p1_vlan));
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(tx[33] == 101U);
+	assert(memcmp(&tx[34], vlan101, 101U) == 0);
+
+	/* 12. Peer-initiated OAM rediscovery (flags=0x0008) wipes flows & CTC cache */
+	memset(body, 0, sizeof(body));
+	memcpy(body, olt_local_tlv, 16);
+	rx_len = build_olt_oam(rx, 0x0008U, 0x00U, body, 17);
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(ctx->flow_count == 0U && ctx->unicast_vid_cnt == 0U && ctx->mcast_vid_cnt == 0U);
+
+	/* Subsequent GET Port 1 VLAN & MulticastControl reflect clean reset state */
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, get_p1_vlan, sizeof(get_p1_vlan));
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(tx[33] == 1U && tx[34] == 0x00U);
+
+	rx_len = build_olt_oam(rx, 0x0050U, 0xfeU, get_mc, sizeof(get_mc));
+	zte_oam_process_frame(ctx, rx, rx_len);
+	tx_len = read_tx_frame(fds[1], tx, sizeof(tx));
+	assert(tx[25] == 3U && tx[26] == 0x03U && tx[28] == 0U);
+
 	close(fds[0]);
 	close(fds[1]);
 	free(ctx);

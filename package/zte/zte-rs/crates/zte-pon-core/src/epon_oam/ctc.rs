@@ -14,6 +14,7 @@ use crate::epon_oam::proto::{
 };
 use crate::types::{auth_meaning_str, PonRuntimeState, LOG_ERR, LOG_NOTICE, LOG_WARNING};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use zte_sys::uapi_pon::{
     zte_pon_epon_churning, zte_pon_epon_ctrl, zte_pon_flow, ZTE_PON_EPON_CTRL_F_FEC_TX,
     ZTE_PON_EPON_CTRL_F_SILENCE, ZTE_PON_EPON_CTRL_F_WAN_EN, ZTE_PON_MAX_FLOWS,
@@ -34,6 +35,13 @@ pub const CTC_VAR_IND_OK: u8 = 0x80;
 pub const CTC_VAR_IND_TOO_LONG: u8 = 0x81;
 pub const CTC_VAR_IND_BAD_PARAM: u8 = 0x86;
 pub const CTC_VAR_IND_NO_RESOURCE: u8 = 0x87;
+
+/// Maximum valid CTC variable container payload width (< 0x80; >= 0x80 are Indications).
+pub const CTC_MAX_VAR_WIDTH: usize = 0x7f;
+/// Maximum MulticastControl entry payload bytes (3B header + <= 124B entries = 127B).
+pub const CTC_MCAST_CTRL_MAX_BYTES: usize = CTC_MAX_VAR_WIDTH - 3;
+/// Cap distinct tracked UNI port contexts to bound memory on adversarial OAM inputs.
+const CTC_MAX_TRACKED_PORTS: usize = 64;
 
 // --- CTC Extended OAM Opcodes (OAM Code 0xFE, OUI 11:11:11) ---
 pub const CTC_OPCODE_EXT_VAR_REQ: u8 = 0x01;
@@ -236,6 +244,40 @@ pub fn decode_ddm_10b(raw: &[u8; 10]) -> OpticalDdmReading {
     }
 }
 
+/// Per-UNI-port CTC 3.0 / IEEE 802.3 Clause 30 attribute state isolated by
+/// `0x36`/`0x37` object context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CtcPortState {
+    pub eth_port_pause: u8,
+    pub port_loop_detect: u32,
+    pub phy_admin_state: u32,
+    pub autoneg_admin_state: u32,
+    pub vlan_raw: Vec<u8>,
+    pub mcast_tag_oper: Vec<u8>,
+    pub group_num_max: u8,
+}
+
+impl Default for CtcPortState {
+    fn default() -> Self {
+        Self {
+            eth_port_pause: 0,
+            port_loop_detect: CTC_ADMIN_DEACTIVATED,
+            phy_admin_state: CTC_ADMIN_ACTIVATED,
+            autoneg_admin_state: CTC_ADMIN_ACTIVATED,
+            vlan_raw: Vec::new(),
+            mcast_tag_oper: vec![CTC_MCAST_TAG_KEEP],
+            group_num_max: 64,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortContext {
+    Default,
+    Port(u16),
+    AllPorts,
+}
+
 /// Per-session CTC 3.0 runtime configuration state updated by OLT `Set` requests
 /// and reported back on subsequent `Get` queries. Reset on OAM session reset.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,9 +295,11 @@ pub struct CtcSessionState {
     pub mcast_switch: u8,
     pub mcast_ctrl_type: u8,
     pub mcast_ctrl_count: u8,
+    pub mcast_ctrl_entry_len: usize,
     pub mcast_ctrl_entries: Vec<u8>,
     pub group_num_max: u8,
     pub fast_leave_admin_state: u32,
+    pub ports: BTreeMap<u16, CtcPortState>,
 }
 
 impl Default for CtcSessionState {
@@ -274,9 +318,87 @@ impl Default for CtcSessionState {
             mcast_switch: CTC_MCAST_SWITCH_IGMP_SNOOPING,
             mcast_ctrl_type: 0,
             mcast_ctrl_count: 0,
+            mcast_ctrl_entry_len: 0,
             mcast_ctrl_entries: Vec::new(),
             group_num_max: 64,
             fast_leave_admin_state: CTC_ADMIN_DEACTIVATED,
+            ports: BTreeMap::new(),
+        }
+    }
+}
+
+impl CtcSessionState {
+    fn default_port_snapshot(&self) -> CtcPortState {
+        CtcPortState {
+            eth_port_pause: self.eth_port_pause,
+            port_loop_detect: self.port_loop_detect,
+            phy_admin_state: self.phy_admin_state,
+            autoneg_admin_state: self.autoneg_admin_state,
+            vlan_raw: self.vlan_raw.clone(),
+            mcast_tag_oper: self.mcast_tag_oper.clone(),
+            group_num_max: self.group_num_max,
+        }
+    }
+
+    fn port_snapshot(&self, pctx: PortContext) -> CtcPortState {
+        match pctx {
+            PortContext::Default => self.default_port_snapshot(),
+            PortContext::Port(id) => self.ports.get(&id).cloned().unwrap_or_default(),
+            PortContext::AllPorts => self
+                .ports
+                .get(&1)
+                .cloned()
+                .unwrap_or_else(|| self.default_port_snapshot()),
+        }
+    }
+
+    fn update_port<F>(&mut self, pctx: PortContext, ge_ports: u8, mut f: F) -> bool
+    where
+        F: FnMut(&mut CtcPortState),
+    {
+        match pctx {
+            PortContext::Default => {
+                let mut ps = self.default_port_snapshot();
+                f(&mut ps);
+                self.eth_port_pause = ps.eth_port_pause;
+                self.port_loop_detect = ps.port_loop_detect;
+                self.phy_admin_state = ps.phy_admin_state;
+                self.autoneg_admin_state = ps.autoneg_admin_state;
+                self.vlan_raw = ps.vlan_raw;
+                self.mcast_tag_oper = ps.mcast_tag_oper;
+                self.group_num_max = ps.group_num_max;
+                true
+            }
+            PortContext::Port(id) => {
+                if !self.ports.contains_key(&id) && self.ports.len() >= CTC_MAX_TRACKED_PORTS {
+                    return false;
+                }
+                let entry = self.ports.entry(id).or_default();
+                f(entry);
+                true
+            }
+            PortContext::AllPorts => {
+                let mut ps = self.default_port_snapshot();
+                f(&mut ps);
+                self.eth_port_pause = ps.eth_port_pause;
+                self.port_loop_detect = ps.port_loop_detect;
+                self.phy_admin_state = ps.phy_admin_state;
+                self.autoneg_admin_state = ps.autoneg_admin_state;
+                self.vlan_raw = ps.vlan_raw;
+                self.mcast_tag_oper = ps.mcast_tag_oper;
+                self.group_num_max = ps.group_num_max;
+                let count = u16::from(ge_ports.clamp(1, 8));
+                for id in 1..=count {
+                    let entry = self.ports.entry(id).or_default();
+                    f(entry);
+                }
+                for (&id, entry) in self.ports.iter_mut() {
+                    if id > count {
+                        f(entry);
+                    }
+                }
+                true
+            }
         }
     }
 }
@@ -333,6 +455,31 @@ fn oam_add_mcast_vid(ctx: &mut PonRuntimeState, vid: u16) {
 #[inline]
 fn is_obj_context(branch: u8) -> bool {
     branch == CTC_BRANCH_OBJ_CTX_20 || branch == CTC_BRANCH_OBJ_CTX_21
+}
+
+fn parse_obj_context(branch: u8, leaf: u16, data: &[u8]) -> PortContext {
+    if leaf != 0x0001 {
+        return PortContext::Default;
+    }
+    if branch == CTC_BRANCH_OBJ_CTX_20 && data.len() == 1 {
+        match data[0] {
+            0x00 => PortContext::Default,
+            0xff => PortContext::AllPorts,
+            p => PortContext::Port(u16::from(p)),
+        }
+    } else if branch == CTC_BRANCH_OBJ_CTX_21 && data.len() == 4 {
+        let raw = rd_be32(data);
+        let port_lo16 = (raw & 0xffff) as u16;
+        if port_lo16 == 0xffff || (data[2] == 0x00 && data[3] == 0xff) {
+            PortContext::AllPorts
+        } else if port_lo16 == 0 {
+            PortContext::Default
+        } else {
+            PortContext::Port(port_lo16)
+        }
+    } else {
+        PortContext::Default
+    }
 }
 
 fn handle_ctc_churning<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u8]) {
@@ -545,9 +692,10 @@ fn handle_ctc_auth<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[
 }
 
 fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u8]) {
-    let mut resp = [0u8; 1024];
+    let mut resp = [0u8; 1496];
     let mut roff = 4usize;
     let mut pos = 4usize;
+    let mut port_ctx = PortContext::Default;
     let ge_ports = if ctx.cfg.ge_ports != 0 {
         ctx.cfg.ge_ports
     } else {
@@ -559,7 +707,7 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
 
     let st = ctc_session_state();
 
-    while pos + 3 <= p.len() && roff + 128 < resp.len() {
+    while pos + 3 <= p.len() && roff + CTC_MAX_VAR_WIDTH + 5 < resp.len() {
         let branch = p[pos];
         if branch == 0x00 {
             break;
@@ -571,10 +719,12 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
             if pos < p.len() {
                 let w = p[pos] as usize;
                 if w < 0x80 && pos + 1 + w <= p.len() && roff + 4 + w < resp.len() {
+                    let obj_data = &p[pos + 1..pos + 1 + w];
+                    port_ctx = parse_obj_context(branch, leaf, obj_data);
                     resp[roff] = branch;
                     put_be16(&mut resp[roff + 1..roff + 3], leaf);
                     resp[roff + 3] = w as u8;
-                    resp[roff + 4..roff + 4 + w].copy_from_slice(&p[pos + 1..pos + 1 + w]);
+                    resp[roff + 4..roff + 4 + w].copy_from_slice(obj_data);
                     roff += 4 + w;
                     pos += 1 + w;
                     continue;
@@ -649,7 +799,7 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 roff += 10;
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_SERVICE_SLA) => {
-                if !st.service_sla_raw.is_empty() && st.service_sla_raw.len() <= 96 {
+                if !st.service_sla_raw.is_empty() && st.service_sla_raw.len() <= CTC_MAX_VAR_WIDTH {
                     let n = st.service_sla_raw.len();
                     resp[roff] = n as u8;
                     roff += 1;
@@ -710,9 +860,10 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_ETH_LINK_STATE) => {
                 // EthLinkState (1B): 0x00=Down, 0x01=Up
+                let pst = st.port_snapshot(port_ctx);
                 resp[roff] = 1;
                 roff += 1;
-                resp[roff] = if st.phy_admin_state == CTC_ADMIN_ACTIVATED {
+                resp[roff] = if pst.phy_admin_state == CTC_ADMIN_ACTIVATED {
                     0x01
                 } else {
                     0x00
@@ -720,25 +871,28 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 roff += 1;
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_ETH_PORT_PAUSE) => {
+                let pst = st.port_snapshot(port_ctx);
                 resp[roff] = 1;
                 roff += 1;
-                resp[roff] = st.eth_port_pause;
+                resp[roff] = pst.eth_port_pause;
                 roff += 1;
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_PORT_LOOP_DETECT) => {
+                let pst = st.port_snapshot(port_ctx);
                 resp[roff] = 4;
                 roff += 1;
-                put_be32(&mut resp[roff..roff + 4], st.port_loop_detect);
+                put_be32(&mut resp[roff..roff + 4], pst.port_loop_detect);
                 roff += 4;
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_VLAN) => {
-                if !st.vlan_raw.is_empty() && st.vlan_raw.len() <= 96 {
-                    let n = st.vlan_raw.len();
+                let pst = st.port_snapshot(port_ctx);
+                if !pst.vlan_raw.is_empty() && pst.vlan_raw.len() <= CTC_MAX_VAR_WIDTH {
+                    let n = pst.vlan_raw.len();
                     resp[roff] = n as u8;
                     roff += 1;
-                    resp[roff..roff + n].copy_from_slice(&st.vlan_raw);
+                    resp[roff..roff + n].copy_from_slice(&pst.vlan_raw);
                     roff += n;
-                } else if ctx.unicast_vids.len() == 1 {
+                } else if port_ctx == PortContext::Default && ctx.unicast_vids.len() == 1 {
                     resp[roff] = 5;
                     roff += 1;
                     resp[roff] = 0x01; // Tag mode
@@ -766,10 +920,13 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 }
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_MCAST_TAG_OPER) => {
-                let raw = if st.mcast_tag_oper.is_empty() || st.mcast_tag_oper.len() > 65 {
+                let pst = st.port_snapshot(port_ctx);
+                let raw = if pst.mcast_tag_oper.is_empty()
+                    || pst.mcast_tag_oper.len() > CTC_MAX_VAR_WIDTH
+                {
                     &[CTC_MCAST_TAG_KEEP][..]
                 } else {
-                    &st.mcast_tag_oper[..]
+                    &pst.mcast_tag_oper[..]
                 };
                 resp[roff] = raw.len() as u8;
                 roff += 1;
@@ -785,7 +942,7 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_MCAST_CONTROL) => {
                 // MulticastControl (GET -> Op=0x03 List, ControlType, NumEntries, entries...)
-                let elen = st.mcast_ctrl_entries.len().min(96);
+                let elen = st.mcast_ctrl_entries.len().min(CTC_MCAST_CTRL_MAX_BYTES);
                 let width = 3 + elen;
                 resp[roff] = width as u8;
                 roff += 1;
@@ -800,9 +957,10 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_GROUP_NUM_MAX) => {
                 // GroupNumMax (1B u8)
+                let pst = st.port_snapshot(port_ctx);
                 resp[roff] = 1;
                 roff += 1;
-                resp[roff] = st.group_num_max;
+                resp[roff] = pst.group_num_max;
                 roff += 1;
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_FAST_LEAVE_ABILITY) => {
@@ -845,15 +1003,17 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 roff += 4;
             }
             (IEEE_BRANCH_ATTR, IEEE_LEAF_PHY_ADMIN_STATE) => {
+                let pst = st.port_snapshot(port_ctx);
                 resp[roff] = 4;
                 roff += 1;
-                put_be32(&mut resp[roff..roff + 4], st.phy_admin_state);
+                put_be32(&mut resp[roff..roff + 4], pst.phy_admin_state);
                 roff += 4;
             }
             (IEEE_BRANCH_ATTR, IEEE_LEAF_AUTONEG_ADMIN_STATE) => {
+                let pst = st.port_snapshot(port_ctx);
                 resp[roff] = 4;
                 roff += 1;
-                put_be32(&mut resp[roff..roff + 4], st.autoneg_admin_state);
+                put_be32(&mut resp[roff..roff + 4], pst.autoneg_admin_state);
                 roff += 4;
             }
             (IEEE_BRANCH_ATTR, IEEE_LEAF_FEC_ABILITY) => {
@@ -889,6 +1049,12 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
     let mut resp = [0u8; 512];
     let mut roff = 4usize;
     let mut pos = 4usize;
+    let mut port_ctx = PortContext::Default;
+    let ge_ports = if ctx.cfg.ge_ports != 0 {
+        ctx.cfg.ge_ports
+    } else {
+        4
+    };
 
     resp[0..3].copy_from_slice(&p[0..3]);
     resp[3] = CTC_OPCODE_EXT_SET_RESP;
@@ -903,6 +1069,7 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
 
         if is_obj_context(branch) {
             if w < 0x80 && pos + 4 + w <= p.len() && roff + 4 + w < resp.len() {
+                port_ctx = parse_obj_context(branch, leaf, &p[pos + 4..pos + 4 + w]);
                 resp[roff..roff + 4 + w].copy_from_slice(&p[pos..pos + 4 + w]);
                 roff += 4 + w;
                 pos += 4 + w;
@@ -969,7 +1136,13 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 if w == 4 {
                     let v = rd_be32(val);
                     if v == CTC_ADMIN_DEACTIVATED || v == CTC_ADMIN_ACTIVATED {
-                        CTC_STATE.with(|s| s.borrow_mut().phy_admin_state = v);
+                        let ok = CTC_STATE.with(|s| {
+                            s.borrow_mut()
+                                .update_port(port_ctx, ge_ports, |ps| ps.phy_admin_state = v)
+                        });
+                        if !ok {
+                            status = CTC_VAR_IND_NO_RESOURCE;
+                        }
                     } else {
                         status = CTC_VAR_IND_BAD_PARAM;
                     }
@@ -984,7 +1157,13 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 if w == 4 {
                     let v = rd_be32(val);
                     if v == CTC_ADMIN_DEACTIVATED || v == CTC_ADMIN_ACTIVATED {
-                        CTC_STATE.with(|s| s.borrow_mut().autoneg_admin_state = v);
+                        let ok = CTC_STATE.with(|s| {
+                            s.borrow_mut()
+                                .update_port(port_ctx, ge_ports, |ps| ps.autoneg_admin_state = v)
+                        });
+                        if !ok {
+                            status = CTC_VAR_IND_NO_RESOURCE;
+                        }
                     } else {
                         status = CTC_VAR_IND_BAD_PARAM;
                     }
@@ -993,7 +1172,7 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 }
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_SERVICE_SLA) => {
-                if w >= 1 && (val[0] == 0x00 || val[0] == 0x01) && w <= 96 {
+                if w >= 1 && (val[0] == 0x00 || val[0] == 0x01) && w <= CTC_MAX_VAR_WIDTH {
                     CTC_STATE.with(|s| {
                         let mut st = s.borrow_mut();
                         if val[0] == 0x00 {
@@ -1036,7 +1215,13 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_ETH_PORT_PAUSE) => {
                 if w == 1 && val[0] <= 0x03 {
-                    CTC_STATE.with(|s| s.borrow_mut().eth_port_pause = val[0]);
+                    let ok = CTC_STATE.with(|s| {
+                        s.borrow_mut()
+                            .update_port(port_ctx, ge_ports, |ps| ps.eth_port_pause = val[0])
+                    });
+                    if !ok {
+                        status = CTC_VAR_IND_NO_RESOURCE;
+                    }
                 } else {
                     status = CTC_VAR_IND_BAD_PARAM;
                 }
@@ -1045,7 +1230,13 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 if w == 4 {
                     let v = rd_be32(val);
                     if v == CTC_ADMIN_DEACTIVATED || v == CTC_ADMIN_ACTIVATED {
-                        CTC_STATE.with(|s| s.borrow_mut().port_loop_detect = v);
+                        let ok = CTC_STATE.with(|s| {
+                            s.borrow_mut()
+                                .update_port(port_ctx, ge_ports, |ps| ps.port_loop_detect = v)
+                        });
+                        if !ok {
+                            status = CTC_VAR_IND_NO_RESOURCE;
+                        }
                     } else {
                         status = CTC_VAR_IND_BAD_PARAM;
                     }
@@ -1054,51 +1245,69 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 }
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_VLAN) => {
-                if w >= 1 {
+                if w >= 1 && w <= CTC_MAX_VAR_WIDTH {
                     let vmode = val[0];
-                    if w <= 96 {
-                        CTC_STATE.with(|s| s.borrow_mut().vlan_raw = val.to_vec());
-                    }
-                    if vmode == 0 {
-                        // Transparent mode
-                    } else if vmode == 1 && w >= 5 {
-                        let vid = rd_be16(&val[3..5]) & 0x0fff;
-                        if (1..=4094).contains(&vid) {
-                            if !ctx.unicast_vids.contains(&vid) && ctx.unicast_vids.len() < 16 {
-                                ctx.unicast_vids.push(vid);
+                    let valid_len = match vmode {
+                        0 => true,
+                        1 => w >= 5,
+                        2 => w >= 5 && (w - 5) % 8 == 0,
+                        3 => w >= 5,
+                        4 => w >= 5 && (w - 5) % 4 == 0,
+                        _ => false,
+                    };
+                    if !valid_len {
+                        status = CTC_VAR_IND_BAD_PARAM;
+                    } else {
+                        let stored = CTC_STATE.with(|s| {
+                            s.borrow_mut().update_port(port_ctx, ge_ports, |ps| {
+                                ps.vlan_raw = val.to_vec();
+                            })
+                        });
+                        if !stored {
+                            status = CTC_VAR_IND_NO_RESOURCE;
+                        } else {
+                            if vmode == 1 {
+                                let vid = rd_be16(&val[3..5]) & 0x0fff;
+                                if (1..=4094).contains(&vid) {
+                                    if !ctx.unicast_vids.contains(&vid)
+                                        && ctx.unicast_vids.len() < 16
+                                    {
+                                        ctx.unicast_vids.push(vid);
+                                    }
+                                    oam_add_flow(ctx, vid, vid, ZTE_PON_VLAN_PASS);
+                                }
+                            } else if vmode == 2 {
+                                let mut p_off = 5usize;
+                                while p_off + 8 <= w {
+                                    let u_vid = rd_be16(&val[p_off + 2..p_off + 4]) & 0x0fff;
+                                    let a_vid = rd_be16(&val[p_off + 6..p_off + 8]) & 0x0fff;
+                                    if (1..=4094).contains(&u_vid) && (1..=4094).contains(&a_vid) {
+                                        let act = if u_vid == a_vid {
+                                            ZTE_PON_VLAN_PASS
+                                        } else {
+                                            ZTE_PON_VLAN_TRANSLATE
+                                        };
+                                        oam_add_flow(ctx, u_vid, a_vid, act);
+                                    }
+                                    p_off += 8;
+                                }
+                            } else if vmode == 4 {
+                                let mut p_off = 5usize;
+                                while p_off + 4 <= w {
+                                    let vid = rd_be16(&val[p_off + 2..p_off + 4]) & 0x0fff;
+                                    if (1..=4094).contains(&vid) {
+                                        oam_add_flow(ctx, vid, vid, ZTE_PON_VLAN_PASS);
+                                    }
+                                    p_off += 4;
+                                }
                             }
-                            oam_add_flow(ctx, vid, vid, ZTE_PON_VLAN_PASS);
-                        }
-                    } else if vmode == 2 && w >= 9 {
-                        let mut p_off = 5usize;
-                        while p_off + 8 <= w {
-                            let u_vid = rd_be16(&val[p_off + 2..p_off + 4]) & 0x0fff;
-                            let a_vid = rd_be16(&val[p_off + 6..p_off + 8]) & 0x0fff;
-                            if (1..=4094).contains(&u_vid) && (1..=4094).contains(&a_vid) {
-                                let act = if u_vid == a_vid {
-                                    ZTE_PON_VLAN_PASS
-                                } else {
-                                    ZTE_PON_VLAN_TRANSLATE
-                                };
-                                oam_add_flow(ctx, u_vid, a_vid, act);
+                            if ctx.cfg.loid.is_empty() || ctx.auth_status == -1 {
+                                epon_maybe_mark_service_ready(ctx, tx, "ctc_vlan");
                             }
-                            p_off += 8;
-                        }
-                    } else if vmode == 4 && w >= 5 {
-                        let mut p_off = 5usize;
-                        while p_off + 4 <= w {
-                            let vid = rd_be16(&val[p_off + 2..p_off + 4]) & 0x0fff;
-                            if (1..=4094).contains(&vid) {
-                                oam_add_flow(ctx, vid, vid, ZTE_PON_VLAN_PASS);
-                            }
-                            p_off += 4;
+                            ctx.datapath_dirty = true;
+                            ctx.datapath_due_ms = tx.mono_ms().saturating_add(100);
                         }
                     }
-                    if ctx.cfg.loid.is_empty() || ctx.auth_status == -1 {
-                        epon_maybe_mark_service_ready(ctx, tx, "ctc_vlan");
-                    }
-                    ctx.datapath_dirty = true;
-                    ctx.datapath_due_ms = tx.mono_ms().saturating_add(100);
                 } else {
                     status = CTC_VAR_IND_BAD_PARAM;
                 }
@@ -1137,13 +1346,30 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_MCAST_TAG_OPER) => {
                 if w == 1 && (val[0] == CTC_MCAST_TAG_KEEP || val[0] == CTC_MCAST_TAG_STRIP) {
-                    CTC_STATE.with(|s| s.borrow_mut().mcast_tag_oper = vec![val[0]]);
-                } else if w >= 5 && val[0] == CTC_MCAST_TAG_TRANSLATE && (w - 1) % 4 == 0 && w <= 65
+                    let ok = CTC_STATE.with(|s| {
+                        s.borrow_mut()
+                            .update_port(port_ctx, ge_ports, |ps| ps.mcast_tag_oper = vec![val[0]])
+                    });
+                    if !ok {
+                        status = CTC_VAR_IND_NO_RESOURCE;
+                    }
+                } else if w >= 5
+                    && val[0] == CTC_MCAST_TAG_TRANSLATE
+                    && (w - 1) % 4 == 0
+                    && w <= CTC_MAX_VAR_WIDTH
                 {
-                    CTC_STATE.with(|s| s.borrow_mut().mcast_tag_oper = val.to_vec());
-                    for pair in val[1..].chunks_exact(4) {
-                        let mvid = rd_be16(&pair[0..2]) & 0x0fff;
-                        oam_add_mcast_vid(ctx, mvid);
+                    let ok = CTC_STATE.with(|s| {
+                        s.borrow_mut().update_port(port_ctx, ge_ports, |ps| {
+                            ps.mcast_tag_oper = val.to_vec();
+                        })
+                    });
+                    if !ok {
+                        status = CTC_VAR_IND_NO_RESOURCE;
+                    } else {
+                        for pair in val[1..].chunks_exact(4) {
+                            let mvid = rd_be16(&pair[0..2]) & 0x0fff;
+                            oam_add_mcast_vid(ctx, mvid);
+                        }
                     }
                 } else {
                     status = CTC_VAR_IND_BAD_PARAM;
@@ -1176,6 +1402,7 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                     CTC_STATE.with(|s| {
                         let mut st = s.borrow_mut();
                         st.mcast_ctrl_count = 0;
+                        st.mcast_ctrl_entry_len = 0;
                         st.mcast_ctrl_entries.clear();
                     });
                 } else if w >= 3
@@ -1184,35 +1411,101 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 {
                     let op = val[0];
                     let ctype = val[1];
-                    let cnt = val[2];
+                    let cnt = val[2] as usize;
                     let body = &val[3..];
-                    if op == CTC_MCAST_OP_ADD {
-                        if body.len() > 96 {
-                            status = CTC_VAR_IND_NO_RESOURCE;
+                    let entry_len = if cnt == 0 {
+                        if !body.is_empty() {
+                            status = CTC_VAR_IND_BAD_PARAM;
+                        }
+                        0
+                    } else if body.is_empty() || body.len() % cnt != 0 {
+                        status = CTC_VAR_IND_BAD_PARAM;
+                        0
+                    } else {
+                        let elen = body.len() / cnt;
+                        if (ctype == 0x00 || ctype == 0x01) && elen != 10 {
+                            status = CTC_VAR_IND_BAD_PARAM;
+                            0
                         } else {
-                            CTC_STATE.with(|s| {
+                            elen
+                        }
+                    };
+
+                    if status == CTC_VAR_IND_OK && op == CTC_MCAST_OP_ADD {
+                        if cnt > 0 {
+                            status = CTC_STATE.with(|s| {
                                 let mut st = s.borrow_mut();
+                                let same_table =
+                                    st.mcast_ctrl_count > 0 && st.mcast_ctrl_type == ctype;
+                                if same_table && st.mcast_ctrl_entry_len != entry_len {
+                                    return CTC_VAR_IND_BAD_PARAM;
+                                }
+                                let mut merged: Vec<u8> = if same_table {
+                                    st.mcast_ctrl_entries.clone()
+                                } else {
+                                    Vec::new()
+                                };
+                                let mut merged_cnt: usize = if same_table {
+                                    st.mcast_ctrl_count as usize
+                                } else {
+                                    0
+                                };
+                                for rec in body.chunks_exact(entry_len) {
+                                    if merged.chunks_exact(entry_len).any(|cur| cur == rec) {
+                                        continue;
+                                    }
+                                    if merged.len() + entry_len > CTC_MCAST_CTRL_MAX_BYTES
+                                        || merged_cnt >= usize::from(u8::MAX)
+                                    {
+                                        return CTC_VAR_IND_NO_RESOURCE;
+                                    }
+                                    merged.extend_from_slice(rec);
+                                    merged_cnt += 1;
+                                }
                                 st.mcast_ctrl_type = ctype;
-                                st.mcast_ctrl_count = cnt;
-                                st.mcast_ctrl_entries = body.to_vec();
+                                st.mcast_ctrl_entry_len = entry_len;
+                                st.mcast_ctrl_count = merged_cnt as u8;
+                                st.mcast_ctrl_entries = merged;
+                                CTC_VAR_IND_OK
                             });
-                            // Extract 10B (UserID:2 + MAC:6 + VID:2) entries when control_type is 0 or 1
-                            if (ctype == 0x00 || ctype == 0x01)
-                                && cnt > 0
-                                && body.len() == (cnt as usize) * 10
+                            if status == CTC_VAR_IND_OK
+                                && (ctype == 0x00 || ctype == 0x01)
+                                && entry_len == 10
                             {
                                 for ent in body.chunks_exact(10) {
                                     let vid = rd_be16(&ent[8..10]) & 0x0fff;
                                     oam_add_mcast_vid(ctx, vid);
                                 }
                             }
+                        } else {
+                            CTC_STATE.with(|s| {
+                                let mut st = s.borrow_mut();
+                                if st.mcast_ctrl_count == 0 {
+                                    st.mcast_ctrl_type = ctype;
+                                }
+                            });
                         }
-                    } else {
+                    } else if status == CTC_VAR_IND_OK && cnt > 0 {
                         CTC_STATE.with(|s| {
                             let mut st = s.borrow_mut();
-                            if body.is_empty() || st.mcast_ctrl_entries == body {
-                                st.mcast_ctrl_count = 0;
-                                st.mcast_ctrl_entries.clear();
+                            if st.mcast_ctrl_count == 0
+                                || st.mcast_ctrl_type != ctype
+                                || st.mcast_ctrl_entry_len != entry_len
+                            {
+                                return;
+                            }
+                            let mut kept = Vec::with_capacity(st.mcast_ctrl_entries.len());
+                            let mut kept_cnt: usize = 0;
+                            for cur in st.mcast_ctrl_entries.chunks_exact(entry_len) {
+                                if !body.chunks_exact(entry_len).any(|del_rec| del_rec == cur) {
+                                    kept.extend_from_slice(cur);
+                                    kept_cnt += 1;
+                                }
+                            }
+                            st.mcast_ctrl_entries = kept;
+                            st.mcast_ctrl_count = kept_cnt as u8;
+                            if kept_cnt == 0 {
+                                st.mcast_ctrl_entry_len = 0;
                             }
                         });
                     }
@@ -1222,7 +1515,13 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_GROUP_NUM_MAX) => {
                 if w == 1 {
-                    CTC_STATE.with(|s| s.borrow_mut().group_num_max = val[0]);
+                    let ok = CTC_STATE.with(|s| {
+                        s.borrow_mut()
+                            .update_port(port_ctx, ge_ports, |ps| ps.group_num_max = val[0])
+                    });
+                    if !ok {
+                        status = CTC_VAR_IND_NO_RESOURCE;
+                    }
                 } else {
                     status = CTC_VAR_IND_BAD_PARAM;
                 }

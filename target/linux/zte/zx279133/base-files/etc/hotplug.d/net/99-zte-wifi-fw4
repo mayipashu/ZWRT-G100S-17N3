@@ -77,6 +77,7 @@ zte_wifi_tune_irqs() {
 }
 
 zte_wifi_reload_lowlat() {
+	[ -e /tmp/g100s-lowlat.stopped ] && return 0
 	if [ -x /etc/init.d/g100s-lowlat ]; then
 		/etc/init.d/g100s-lowlat enabled 2>/dev/null && \
 			/etc/init.d/g100s-lowlat reload >/dev/null 2>&1 || true
@@ -89,27 +90,34 @@ zte_wifi_reload_lowlat
 : > /tmp/zte-wifi-fw4.rearm 2>/dev/null || true
 (
 	mkdir /tmp/zte-wifi-fw4.lock 2>/dev/null || exit 0
-	trap 'rm -f /tmp/zte-wifi-fw4.rearm 2>/dev/null; rmdir /tmp/zte-wifi-fw4.lock 2>/dev/null' EXIT INT TERM
-	rm -f /tmp/zte-wifi-fw4.rearm 2>/dev/null || true
-	sleep 4
-	if [ -x /sbin/fw4 ] && \
-	   [ "$(uci -q get firewall.@defaults[0].flow_offloading || echo 0)" = "1" ]; then
-		/etc/init.d/firewall enabled 2>/dev/null && fw4 reload >/dev/null 2>&1
-	fi
-	zte_wifi_tune_irqs
-	zte_wifi_reload_lowlat
-	# Re-apply after procd's 1000ms firewall/interface.* packet_steering
-	# trigger finishes (packet-steering.uc resets mt76-tx affinity mask to
-	# all CPUs when disabled or reassigns it when enabled).
-	sleep 6
-	zte_wifi_tune_irqs
-	zte_wifi_reload_lowlat
-	if [ -e /tmp/zte-wifi-fw4.rearm ]; then
+	trap 'rmdir /tmp/zte-wifi-fw4.lock 2>/dev/null || true' EXIT INT TERM
+	pass=0
+	while [ "$pass" -lt 4 ]; do
+		pass=$((pass + 1))
 		rm -f /tmp/zte-wifi-fw4.rearm 2>/dev/null || true
 		sleep 4
+		if [ -x /sbin/fw4 ] && \
+		   [ "$(uci -q get firewall.@defaults[0].flow_offloading || echo 0)" = "1" ]; then
+			/etc/init.d/firewall enabled 2>/dev/null && fw4 reload >/dev/null 2>&1
+		fi
 		zte_wifi_tune_irqs
 		zte_wifi_reload_lowlat
-	fi
+		# Re-apply after procd's 1000ms firewall/interface.* packet_steering
+		# trigger finishes (packet-steering.uc resets mt76-tx affinity mask to
+		# all CPUs when disabled or reassigns it when enabled).
+		sleep 6
+		zte_wifi_tune_irqs
+		zte_wifi_reload_lowlat
+		if [ -e /tmp/zte-wifi-fw4.rearm ]; then
+			continue
+		fi
+		rmdir /tmp/zte-wifi-fw4.lock 2>/dev/null || true
+		if [ -e /tmp/zte-wifi-fw4.rearm ] && \
+		   mkdir /tmp/zte-wifi-fw4.lock 2>/dev/null; then
+			continue
+		fi
+		break
+	done
 ) >/dev/null 2>&1 &
 
 exit 0

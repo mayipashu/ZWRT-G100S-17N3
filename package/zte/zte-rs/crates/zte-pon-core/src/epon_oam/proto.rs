@@ -305,7 +305,12 @@ pub fn oam_process_frame_with<T: OamTransport>(
             let local_bits: u16 = if (rx_flags & 0x0060) != 0 { 0x0010 } else { 0x0008 };
             let tx_flags = local_bits | remote_bits;
 
-            if ctx.oam_remote_stable || ctx.oam_discovery_complete || ctx.service_ready {
+            if ctx.oam_remote_stable
+                || ctx.oam_discovery_complete
+                || ctx.service_ready
+                || ctx.oam_ctc_supported
+                || !ctx.flows.is_empty()
+            {
                 ctx.oam_remote_stable = false;
                 ctx.oam_discovery_complete = false;
                 ctx.oam_ctc_supported = false;
@@ -334,11 +339,16 @@ pub fn oam_process_frame_with<T: OamTransport>(
                     ),
                     now,
                 );
-            } else if ctx.backend_state.is_empty()
-                || ctx.backend_state == "starting"
-                || ctx.backend_state == "waiting_link"
-            {
-                ctx.backend_state = String::from("oam_discovery");
+            } else {
+                if (rx_flags & 0x0008) != 0 {
+                    ctc_reset_state();
+                }
+                if ctx.backend_state.is_empty()
+                    || ctx.backend_state == "starting"
+                    || ctx.backend_state == "waiting_link"
+                {
+                    ctx.backend_state = String::from("oam_discovery");
+                }
             }
 
             if let Some(ei) = tx.get_epon_info(ctx) {

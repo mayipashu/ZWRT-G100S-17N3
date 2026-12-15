@@ -5,17 +5,18 @@
 use crate::epon_oam::ctc::{
     ctc_reset_state, ctc_session_state, decode_ddm_10b, encode_ddm_10b, encode_shm_ddm_10b,
     CTC_ACTION_FAST_LEAVE_ADMIN_CTRL, CTC_ACTION_RESET_ONU, CTC_ADMIN_ACTIVATED,
-    CTC_ADMIN_DEACTIVATED, CTC_BRANCH_EXT_ACTION, CTC_BRANCH_EXT_ATTR, CTC_LEAF_ACTIVE_PON_IF,
-    CTC_LEAF_ETH_LINK_STATE, CTC_LEAF_ETH_PORT_PAUSE, CTC_LEAF_FAST_LEAVE_ABILITY,
-    CTC_LEAF_FAST_LEAVE_ADMIN_STATE, CTC_LEAF_GROUP_NUM_MAX, CTC_LEAF_HOLDOVER_CFG,
-    CTC_LEAF_MCAST_CONTROL, CTC_LEAF_MCAST_SWITCH, CTC_LEAF_MCAST_TAG_OPER, CTC_LEAF_MCAST_VLAN,
-    CTC_LEAF_ONU_CAP3, CTC_LEAF_OPTICAL_DIAG, CTC_LEAF_PORT_LOOP_DETECT, CTC_LEAF_PWR_SAVE_CAP,
-    CTC_LEAF_SERVICE_SLA, CTC_LEAF_VLAN, CTC_MCAST_OP_ADD, CTC_MCAST_OP_CLEAR, CTC_MCAST_OP_DEL,
-    CTC_MCAST_OP_LIST, CTC_MCAST_SWITCH_CTC_CONTROLLABLE, CTC_MCAST_SWITCH_IGMP_SNOOPING,
-    CTC_MCAST_TAG_KEEP, CTC_MCAST_TAG_STRIP, CTC_MCAST_TAG_TRANSLATE, CTC_OPCODE_CHURNING,
-    CTC_OPCODE_EXT_SET_REQ, CTC_OPCODE_EXT_SET_RESP, CTC_OPCODE_EXT_VAR_REQ,
-    CTC_OPCODE_EXT_VAR_RESP, CTC_OPCODE_ONU_AUTH, CTC_VAR_IND_BAD_PARAM, CTC_VAR_IND_OK,
-    DEFAULT_OPTICAL_DDM_RAW, IEEE_BRANCH_ACTION, IEEE_BRANCH_ATTR, IEEE_LEAF_AUTONEG_ADMIN_CTRL,
+    CTC_ADMIN_DEACTIVATED, CTC_BRANCH_EXT_ACTION, CTC_BRANCH_EXT_ATTR, CTC_BRANCH_OBJ_CTX_20,
+    CTC_BRANCH_OBJ_CTX_21, CTC_LEAF_ACTIVE_PON_IF, CTC_LEAF_ETH_LINK_STATE,
+    CTC_LEAF_ETH_PORT_PAUSE, CTC_LEAF_FAST_LEAVE_ABILITY, CTC_LEAF_FAST_LEAVE_ADMIN_STATE,
+    CTC_LEAF_GROUP_NUM_MAX, CTC_LEAF_HOLDOVER_CFG, CTC_LEAF_MCAST_CONTROL, CTC_LEAF_MCAST_SWITCH,
+    CTC_LEAF_MCAST_TAG_OPER, CTC_LEAF_MCAST_VLAN, CTC_LEAF_ONU_CAP3, CTC_LEAF_OPTICAL_DIAG,
+    CTC_LEAF_PORT_LOOP_DETECT, CTC_LEAF_PWR_SAVE_CAP, CTC_LEAF_SERVICE_SLA, CTC_LEAF_VLAN,
+    CTC_MCAST_OP_ADD, CTC_MCAST_OP_CLEAR, CTC_MCAST_OP_DEL, CTC_MCAST_OP_LIST,
+    CTC_MCAST_SWITCH_CTC_CONTROLLABLE, CTC_MCAST_SWITCH_IGMP_SNOOPING, CTC_MCAST_TAG_KEEP,
+    CTC_MCAST_TAG_STRIP, CTC_MCAST_TAG_TRANSLATE, CTC_OPCODE_CHURNING, CTC_OPCODE_EXT_SET_REQ,
+    CTC_OPCODE_EXT_SET_RESP, CTC_OPCODE_EXT_VAR_REQ, CTC_OPCODE_EXT_VAR_RESP, CTC_OPCODE_ONU_AUTH,
+    CTC_VAR_IND_BAD_PARAM, CTC_VAR_IND_NO_RESOURCE, CTC_VAR_IND_OK, DEFAULT_OPTICAL_DDM_RAW,
+    IEEE_BRANCH_ACTION, IEEE_BRANCH_ATTR, IEEE_LEAF_AUTONEG_ADMIN_CTRL,
     IEEE_LEAF_AUTONEG_ADMIN_STATE, IEEE_LEAF_AUTONEG_RESTART, IEEE_LEAF_PHY_ADMIN_CTRL,
     IEEE_LEAF_PHY_ADMIN_STATE,
 };
@@ -494,4 +495,205 @@ fn test_decode_epon_oam_all_codes_framings_and_gpon_omci_disjointness() {
     omci_ext[0..10].copy_from_slice(&[0x03, 0x00, 0x49, 0x0b, 0x00, 0x02, 0x00, 0x00, 0x00, 0x10]);
     omci_ext[12..15].copy_from_slice(&[0x88, 0x09, 0x03]);
     assert!(decode_epon_oam(&omci_ext).is_none());
+}
+
+#[test]
+fn test_ctc30_per_port_context_isolation_0x36_and_0x37() {
+    let mut ctx = make_ctx(0x30);
+    let mut tr = TestOamTransport::new(None);
+
+    // 1. Port 1 (0x37): EthPortPause=1, PHY=Deactivated(1), VLAN=Tag 100
+    //    Port 2 (0x37): EthPortPause=0, PHY=Activated(2), VLAN=Tag 200
+    let set_ports = [
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_SET_REQ,
+        CTC_BRANCH_OBJ_CTX_21, 0x00, 0x01, 4, 0x01, 0x00, 0x00, 0x01,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x12, 1, 0x01,
+        IEEE_BRANCH_ACTION, 0x00, 0x05, 4, 0x00, 0x00, 0x00, 0x01,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x21, 5, 0x01, 0x81, 0x00, 0x00, 100,
+        CTC_BRANCH_OBJ_CTX_21, 0x00, 0x01, 4, 0x01, 0x00, 0x00, 0x02,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x12, 1, 0x00,
+        IEEE_BRANCH_ACTION, 0x00, 0x05, 4, 0x00, 0x00, 0x00, 0x02,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x21, 5, 0x01, 0x81, 0x00, 0x00, 200,
+        0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &set_ports));
+    let tx_set = tr.pop_tx();
+    assert_eq!(tx_set[21], CTC_OPCODE_EXT_SET_RESP);
+
+    // 2. GET Port 1 via CTC 2.0 (0x36) and Port 2 / untouched Port 3 via 0x37
+    let get_ports = [
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_VAR_REQ,
+        CTC_BRANCH_OBJ_CTX_20, 0x00, 0x01, 1, 0x01,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x12,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x11,
+        IEEE_BRANCH_ATTR, 0x00, 0x25,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x21,
+        CTC_BRANCH_OBJ_CTX_21, 0x00, 0x01, 4, 0x01, 0x00, 0x00, 0x02,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x12,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x11,
+        IEEE_BRANCH_ATTR, 0x00, 0x25,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x21,
+        CTC_BRANCH_OBJ_CTX_21, 0x00, 0x01, 4, 0x01, 0x00, 0x00, 0x03,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x21,
+        0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &get_ports));
+    let tx_get = tr.pop_tx();
+    let dec = decode_epon_oam(&tx_get).expect("valid per-port GET response");
+    assert_eq!(dec.variables.len(), 12);
+    // Port 1: pause=0x01, link=Down(0), phy=Deactivated(1), vlan=Tag 100
+    assert!(dec.variables[1].detail.contains("0x01"));
+    assert!(dec.variables[2].detail.contains("Down(0)"));
+    assert!(dec.variables[3].detail.contains("Deactivated(1)"));
+    assert!(dec.variables[4].detail.contains("vid=100"));
+    // Port 2: pause=0x00, link=Up(1), phy=Activated(2), vlan=Tag 200
+    assert!(dec.variables[6].detail.contains("0x00"));
+    assert!(dec.variables[7].detail.contains("Up(1)"));
+    assert!(dec.variables[8].detail.contains("Activated(2)"));
+    assert!(dec.variables[9].detail.contains("vid=200"));
+    // Port 3 (never configured): Transparent(0), does NOT leak Port 1/2 VIDs
+    assert!(dec.variables[11].detail.contains("Transparent(0)"));
+    ctc_reset_state();
+}
+
+#[test]
+fn test_ctc30_mcast_control_incremental_add_dedup_cap_and_individual_delete() {
+    let mut ctx = make_ctx(0x30);
+    let mut tr = TestOamTransport::new(None);
+
+    let e1: [u8; 10] = [0x00, 0x01, 0x01, 0x00, 0x5e, 0x00, 0x01, 0x01, 0x00, 50];
+    let e2: [u8; 10] = [0x00, 0x01, 0x01, 0x00, 0x5e, 0x00, 0x01, 0x02, 0x00, 60];
+    let e3: [u8; 10] = [0x00, 0x02, 0x01, 0x00, 0x5e, 0x00, 0x01, 0x03, 0x00, 70];
+
+    let build_mc_set = |op: u8, ctype: u8, recs: &[[u8; 10]]| -> Vec<u8> {
+        let mut p = vec![
+            0x11,
+            0x11,
+            0x11,
+            CTC_OPCODE_EXT_SET_REQ,
+            CTC_BRANCH_EXT_ATTR,
+            0x00,
+            0x44,
+            (3 + recs.len() * 10) as u8,
+            op,
+            ctype,
+            recs.len() as u8,
+        ];
+        for r in recs {
+            p.extend_from_slice(r);
+        }
+        p.push(0x00);
+        p
+    };
+
+    // 1. Two successive 1-entry Add requests merge rather than overwrite
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &build_mc_set(CTC_MCAST_OP_ADD, 0x01, &[e1])));
+    assert_eq!(tr.pop_tx()[25], CTC_VAR_IND_OK);
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &build_mc_set(CTC_MCAST_OP_ADD, 0x01, &[e2])));
+    assert_eq!(tr.pop_tx()[25], CTC_VAR_IND_OK);
+    // Duplicate Add of e1 deduplicates cleanly
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &build_mc_set(CTC_MCAST_OP_ADD, 0x01, &[e1])));
+    assert_eq!(tr.pop_tx()[25], CTC_VAR_IND_OK);
+
+    let st = ctc_session_state();
+    assert_eq!(st.mcast_ctrl_count, 2);
+    assert_eq!(st.mcast_ctrl_entries.len(), 20);
+    assert_eq!(&st.mcast_ctrl_entries[0..10], &e1);
+    assert_eq!(&st.mcast_ctrl_entries[10..20], &e2);
+
+    // 2. Delete single record e1 from 2-entry table leaves only e2
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &build_mc_set(CTC_MCAST_OP_DEL, 0x01, &[e1])));
+    assert_eq!(tr.pop_tx()[25], CTC_VAR_IND_OK);
+    let get_mc = [0x11, 0x11, 0x11, CTC_OPCODE_EXT_VAR_REQ, CTC_BRANCH_EXT_ATTR, 0x00, 0x44, 0x00];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &get_mc));
+    let tx_get = tr.pop_tx();
+    assert_eq!((tx_get[25], tx_get[26], tx_get[27], tx_get[28]), (13, CTC_MCAST_OP_LIST, 0x01, 1));
+    assert_eq!(&tx_get[29..39], &e2);
+
+    // 3. Add e3 + fill up to 12 entries (120B <= 124B); 13th entry MUST fail with NO_RESOURCE (0x87)
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &build_mc_set(CTC_MCAST_OP_ADD, 0x01, &[e3])));
+    assert_eq!(tr.pop_tx()[25], CTC_VAR_IND_OK);
+    assert_eq!(ctc_session_state().mcast_ctrl_count, 2);
+
+    for idx in 4u8..=13u8 {
+        let rec = [0x00, 0x01, 0x01, 0x00, 0x5e, 0x00, 0x02, idx, 0x00, 80];
+        oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &build_mc_set(CTC_MCAST_OP_ADD, 0x01, &[rec])));
+        assert_eq!(tr.pop_tx()[25], CTC_VAR_IND_OK);
+    }
+    assert_eq!(ctc_session_state().mcast_ctrl_count, 12);
+    assert_eq!(ctc_session_state().mcast_ctrl_entries.len(), 120);
+
+    let overflow_rec = [0x00, 0x01, 0x01, 0x00, 0x5e, 0x00, 0x02, 0xff, 0x00, 81];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &build_mc_set(CTC_MCAST_OP_ADD, 0x01, &[overflow_rec])));
+    assert_eq!(tr.pop_tx()[25], CTC_VAR_IND_NO_RESOURCE);
+    assert_eq!(ctc_session_state().mcast_ctrl_count, 12);
+    ctc_reset_state();
+}
+
+#[test]
+fn test_ctc30_vlan_over_96b_readback_and_peer_rediscovery_clears_cache() {
+    let mut ctx = make_ctx(0x30);
+    let mut tr = TestOamTransport::new(None);
+
+    // 1. First install a short 5-byte Tag VLAN (VID 100) on Port 1
+    let set_short = [
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_SET_REQ,
+        CTC_BRANCH_OBJ_CTX_21, 0x00, 0x01, 4, 0x01, 0x00, 0x00, 0x01,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x21, 5, 0x01, 0x81, 0x00, 0x00, 100,
+        0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &set_short));
+    let _ = tr.pop_tx();
+
+    // 2. Replace with a valid 101-byte mode-2 Translation payload (12 pairs = 5 + 12*8 = 101B)
+    let mut vlan_101 = Vec::with_capacity(101);
+    vlan_101.extend_from_slice(&[0x02, 0x81, 0x00, 0x00, 0x01]);
+    for i in 0u16..12u16 {
+        let u_vid = 100 + i;
+        let a_vid = 200 + i;
+        vlan_101.extend_from_slice(&[0x81, 0x00]);
+        vlan_101.extend_from_slice(&u_vid.to_be_bytes());
+        vlan_101.extend_from_slice(&[0x81, 0x00]);
+        vlan_101.extend_from_slice(&a_vid.to_be_bytes());
+    }
+    assert_eq!(vlan_101.len(), 101);
+
+    let mut set_101 = vec![
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_SET_REQ,
+        CTC_BRANCH_OBJ_CTX_21, 0x00, 0x01, 4, 0x01, 0x00, 0x00, 0x01,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x21, 101,
+    ];
+    set_101.extend_from_slice(&vlan_101);
+    set_101.push(0x00);
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &set_101));
+    let tx_set = tr.pop_tx();
+    assert_eq!(tx_set[33], CTC_VAR_IND_OK);
+
+    // 3. GET Port 1 VLAN MUST return the exact 101B payload (never stale 5B Tag 100!)
+    let get_p1 = [
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_VAR_REQ,
+        CTC_BRANCH_OBJ_CTX_21, 0x00, 0x01, 4, 0x01, 0x00, 0x00, 0x01,
+        CTC_BRANCH_EXT_ATTR, 0x00, 0x21,
+        0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &get_p1));
+    let tx_get = tr.pop_tx();
+    assert_eq!(tx_get[33], 101);
+    assert_eq!(&tx_get[34..34 + 101], vlan_101.as_slice());
+
+    // 4. Peer-initiated OAM rediscovery (Information PDU with flags=0x0008) MUST wipe CTC cache
+    let olt_local_tlv: [u8; 17] = [
+        0x01, 16, 0x01, 0x00, 0x02, 0x00, 0x15, 0x05, 0xee,
+        0x11, 0x11, 0x11, 0x00, 0x01, 0x02, 0x03, 0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0008, 0x00, &olt_local_tlv));
+    let _ = tr.pop_tx();
+    assert!(ctx.flows.is_empty());
+    assert!(ctc_session_state().ports.is_empty());
+
+    // Subsequent GET Port 1 VLAN returns clean Transparent [0x00]
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &get_p1));
+    let tx_after = tr.pop_tx();
+    assert_eq!((tx_after[33], tx_after[34]), (1, 0x00));
+    ctc_reset_state();
 }
