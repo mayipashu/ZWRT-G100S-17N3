@@ -46,12 +46,12 @@
 		<script>
 			(function() {
 				try {
-					var saved = window.localStorage ? window.localStorage.getItem('zwrt_theme') : null;
-					var dark = (saved === 'dark');
 					var root = document.documentElement;
-					root.classList.toggle('dark', dark);
-					root.classList.toggle('light', !dark);
-					root.setAttribute('data-darkmode', dark ? 'true' : 'false');
+					root.classList.remove('dark');
+					root.classList.add('light');
+					root.setAttribute('data-darkmode', 'false');
+					if (window.localStorage && window.localStorage.getItem('zwrt_theme') === 'dark')
+						window.localStorage.removeItem('zwrt_theme');
 				} catch (e) {}
 			})();
 		</script>
@@ -69,14 +69,6 @@
 	</head>
 
 	<body class="zwrt-theme lang_{{ dispatcher.lang }} {{ entityencode(striptags(node?.title ?? ''), true) }}" data-page="{{ entityencode(join('-', ctx.request_path), true) }}" data-zwrt-version="{{ entityencode(zwrt_ver_clean, true) }}" theme="light">
-		<script>
-			(function() {
-				try {
-					if (document.documentElement.classList.contains('dark'))
-						document.body.setAttribute('theme', 'dark');
-				} catch (e) {}
-			})();
-		</script>
 
 		{% if (!blank_page): %}
 		<div class="zwrt-shell" id="zwrtShell">
@@ -144,9 +136,6 @@
 							<svg class="zwrt-ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.4"></circle><path d="m16 16 5 5"></path></svg>
 							<span>搜索功能或插件</span>
 							<kbd>&#8984; K</kbd>
-						</button>
-						<button type="button" class="zwrt-icon-btn" id="zwrtThemeToggle" aria-label="切换深色模式" title="切换深色模式">
-							<svg class="zwrt-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 13A9.3 9.3 0 0 1 11 3a9.3 9.3 0 1 0 10 10Z"></path></svg>
 						</button>
 						{% if (has_logout): %}
 						<a class="zwrt-icon-btn zwrt-logout-btn" href="{{ dispatcher.build_url('admin/logout') }}" aria-label="退出登录" title="退出登录">

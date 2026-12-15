@@ -82,6 +82,7 @@ class MruUpgradeMigrationTest(unittest.TestCase):
 
         state = root / 'uci_state.txt'
         kv = dict(uci_kv or {})
+        kv.setdefault('system.@system[0].g100s_wifi_lowlat_v213', '1')
         state.write_text(
             ''.join(f'{k}={v}\n' for k, v in kv.items()),
             encoding='utf-8',

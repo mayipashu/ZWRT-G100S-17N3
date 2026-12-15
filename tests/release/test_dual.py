@@ -195,7 +195,8 @@ class ReleaseTests(unittest.TestCase):
     def test_luci_runtime_dependencies(self):
         helpers = VERIFY["HELPERS"]
         listing = "\n".join(f"-rwxr-xr-x 0/0 100 2026-01-01 00:00 squashfs-root/{p}"
-                            for p in (*helpers, VERIFY["CORE"]))
+                            for p in (*helpers, VERIFY["CORE"], VERIFY["TTYD_BIN"]))
+        listing += "\nlrwxrwxrwx 0/0 14 2026-01-01 00:00 squashfs-root/etc/rc.d/S99ttyd -> ../init.d/ttyd"
         for name in VERIFY["CORE_LINKS"]:
             listing += f"\nlrwxrwxrwx 0/0 8 2026-01-01 00:00 squashfs-root/{name} -> zte-core"
         for name in VERIFY["CORE_REL_LINKS"]:
@@ -207,17 +208,45 @@ class ReleaseTests(unittest.TestCase):
             b"/var/run/sqm-npu-time-synced oam_churning_cnt cpupin "
             b"zte-wifi7-v2 original_aps_ready offload_summary zcam_used zte-home-stats.json"
         )
+        files[VERIFY["TTYD_BIN"]] = elf_hdr + b"ld-musl-aarch64.so.1 libwebsockets.so.19"
+        files["etc/init.d/ttyd"] += (
+            b"USE_PROCD=1\nprocd_add_reload_trigger ttyd\n"
+            b'[ -n "$interface" ] || return 1\n'
+            b"/usr/libexec/zwrt-ttyd-reload check || exit 1\n"
+        )
+        files["usr/libexec/zwrt-ttyd-reload"] += b"resolve_logical_device\n/etc/init.d/ttyd reload\n"
+        files["usr/libexec/rpcd/luci.zwrt-ttyd"] += b"apply_action listener_available port_conflict\n"
+        files["etc/config/ttyd"] = b"config ttyd\n\toption interface '@lan'\n\toption command '/bin/login'\n"
+        files["usr/share/ucitrack/zwrt-ttyd.json"] = b'{"config":"ttyd","exec":"/usr/libexec/zwrt-ttyd-reload"}\n'
+        files["usr/share/luci/menu.d/luci-app-ttyd.json"] = b'{"admin/services/ttyd":{"title":"Terminal"}}\n'
+        files["usr/share/luci/menu.d/zwrt-ttyd.json"] = (
+            b'{"admin/services/ttyd/ttyd":{"action":{"type":"view","path":"ttyd/zwrt-term"}},'
+            b'"admin/services/ttyd/config":{"action":{"type":"view","path":"ttyd/zwrt-config"}}}\n'
+        )
+        files["usr/share/rpcd/acl.d/luci-app-ttyd.json"] = b'{"luci-app-ttyd":{"read":{"uci":["ttyd"]}}}\n'
+        files["usr/share/rpcd/acl.d/zwrt-ttyd.json"] = (
+            b'{"zwrt-ttyd":{"read":{"ubus":{"luci.zwrt-ttyd":["status"]}},'
+            b'"write":{"ubus":{"luci.zwrt-ttyd":["apply_action"]}}}}\n'
+        )
+        files["www/luci-static/resources/view/ttyd/term.js"] = b"return view.extend({});\n"
+        files["www/luci-static/resources/view/ttyd/config.js"] = b"m = new form.Map('ttyd');\n"
+        files["www/luci-static/resources/view/ttyd/zwrt-term.js"] = b"luci.zwrt-ttyd mixed_content\n"
+        files["www/luci-static/resources/view/ttyd/zwrt-config.js"] = b"luci.zwrt-ttyd handleSaveApply\n"
+        files["etc/uci-defaults/09_istoreos"] = b"is_zte_g100_router g100s-17n3 g100p-17n3-256m\n"
         files["etc/init.d/cpufreq"] += b"scaling_max_freq scaling_min_freq 1200000"
         files["etc/init.d/g100s-lowlat"] += b"cpupin aql_txq_limit zx279133-pon"
         files["sbin/cpuinfo"] += b"zx279133_pvt"
         files["etc/hotplug.d/ntp/30-sqm-npu-time-synced"] = b"date +%s > /var/run/sqm-npu-time-synced\n"
         files["etc/config/sqm-npu"] = b"option autorate_reflectors '223.5.5.5 119.29.29.29 114.114.114.114'\n"
         files["etc/hotplug.d/net/99-zte-wifi-fw4"] = b"case \"$INTERFACE\" in phy*-ap*|zte-mld[0-9]*) ;; esac\nzx279133-pon g100s-lowlat\n"
-        files["etc/uci-defaults/95-g100s-17n3-defaults"] = b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.1.2/packages.adb\n/etc/init.d/g100s-lowlat enable\n"
+        files["etc/uci-defaults/95-g100s-17n3-defaults"] = (
+            b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.2.0/packages.adb\n"
+            b"g100s-lowlat zwrt-ttyd-reload ucitrack ksmbd smartd g100s_dns_init\n"
+        )
         files["etc/apk/repositories.d/distfeeds.list"] = (
             b"https://downloads.openwrt.org/releases/25.12.6/packages/aarch64_cortex-a53/base/packages.adb\n"
         )
-        files["etc/zwrt_version"] = b"2.1.2\n"
+        files["etc/zwrt_version"] = b"2.2.0\n"
         files["usr/share/luci/menu.d/luci-app-zte-home.json"] = b'{"admin/zwrt-home":{"action":{"type":"view","path":"zte-home/index"}}}\n'
         files["www/luci-static/resources/view/network/zte-sqm.js"] = b"range(1,500) range(1,1000)"
         files["etc/modules.d/mt7996e"] = b"mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1 zte_mru=1\n"
@@ -272,6 +301,15 @@ class ReleaseTests(unittest.TestCase):
             check(listing.replace("-rwxr-xr-x 0/0 100 2026-01-01 00:00 squashfs-root/usr/libexec/rpcd/luci.zte-ota",
                                   "-rw-r--r-- 0/0 100 2026-01-01 00:00 squashfs-root/usr/libexec/rpcd/luci.zte-ota"),
                   files.__getitem__)
+        with self.subTest(case="missing_s99ttyd"), self.assertRaisesRegex(ValueError, "S99ttyd"):
+            check(listing.replace("etc/rc.d/S99ttyd -> ../init.d/ttyd", "etc/rc.d/S99other -> ../init.d/other"),
+                  files.__getitem__)
+        with self.subTest(case="95_disables_ttyd_init"), self.assertRaisesRegex(ValueError, "must not disable /etc/init.d/ttyd"):
+            check(listing, {**files, "etc/uci-defaults/95-g100s-17n3-defaults":
+                            files["etc/uci-defaults/95-g100s-17n3-defaults"] + b"/etc/init.d/ttyd disable\n"}.__getitem__)
+        with self.subTest(case="wildcard_zwrt_ttyd_acl"), self.assertRaisesRegex(ValueError, "wildcard"):
+            check(listing, {**files, "usr/share/rpcd/acl.d/zwrt-ttyd.json":
+                            b'{"zwrt-ttyd":{"read":{"ubus":{"*":["*"]}}}}'}.__getitem__)
         files[VERIFY["CORE"]] += b"\nssid=example-MLO"
         with self.assertRaises(ValueError):
             check(listing, files.__getitem__)
@@ -338,35 +376,40 @@ class ReleaseTests(unittest.TestCase):
 
     def test_lan1_manifest(self):
         _, packages = self.companion_fixture()
-        packages["kernel"] = "7.3.8~" + "a" * 32 + "-r15"
-        packages["kmod-zte-zx279201"] = "7.3.8-r15"
+        packages["kernel"] = "7.3.8~" + "a" * 32 + "-r16"
+        packages["kmod-zte-zx279201"] = "7.3.8-r16"
         for name, ver in (
             ("kmod-mt7996e", "7.3.8.2026.03.19~39c960c3-r18"),
-            ("kmod-zte-npu", "7.3.8-r15"),
-            ("kmod-zte-npu-pon", "7.3.8-r15"),
-            ("kmod-nf-flow", "7.3.8-r15"),
-            ("kmod-nft-offload", "7.3.8-r15"),
+            ("kmod-zte-npu", "7.3.8-r16"),
+            ("kmod-zte-npu-pon", "7.3.8-r16"),
+            ("kmod-nf-flow", "7.3.8-r16"),
+            ("kmod-nft-offload", "7.3.8-r16"),
             ("kmod-mac80211", "7.3.8.6.18.55-r10"),
             ("wpad-openssl", "2025.08.26-r9"),
             ("usteer", "2025.10.04-r4"),
-            ("zte-core", "2.1.2-r25"),
-            ("zte-miniolt", "1.0.0-r3"),
-            ("kmod-npu-tun", "7.3.8-r15"),
-            ("luci-app-zte-home", "2.1.2-r1"),
-            ("luci-theme-zwrt", "2.1.2-r1"),
-            ("luci-app-zte-pon", "4.0.0-r9"),
-            ("luci-app-zte-sqm", "2.1.2-r13"),
-            ("luci-app-zte-roam", "1.0.0-r4"),
+            ("zte-core", "2.2.0-r26"),
+            ("zte-miniolt", "1.0.0-r4"),
+            ("kmod-npu-tun", "7.3.8-r16"),
+            ("luci-app-zte-home", "2.2.0-r2"),
+            ("luci-theme-zwrt", "2.2.0-r2"),
+            ("luci-app-zte-pon", "4.0.0-r10"),
+            ("luci-app-zte-sqm", "2.2.0-r14"),
+            ("luci-app-zte-roam", "1.0.0-r5"),
             ("luci-app-zte-iptv", "2.0.0-r12"),
             ("zte-iptv-omcproxy", "1.0.0-r3"),
             ("sqm-npu-policy", "27"),
             ("zte-pon-tools", "2.1-r14"),
             ("zte-iptv-msd", "1.0.0-r4"),
             ("luci-app-store", "1-r1"), ("usign", "1-r1"), ("curl", "8-r1"), ("ca-bundle", "1-r1"),
-            ("btrfs-progs", "1-r1"), ("kmod-fs-btrfs", "7.3.8-r15"),
+            ("btrfs-progs", "1-r1"), ("kmod-fs-btrfs", "7.3.8-r16"),
             ("ksmbd-server", "3.5.3-r1"),
-            ("kmod-fs-ksmbd", "7.3.8-r15"),
+            ("kmod-fs-ksmbd", "7.3.8-r16"),
             ("luci-app-ksmbd", "25.12-r1"),
+            ("ttyd", "1.7.7-r1"),
+            ("luci-app-ttyd", "25.12-r1"),
+            ("luci-i18n-ttyd-zh-cn", "25.12-r1"),
+            ("libwebsockets-full", "4.3.3-r1"),
+            ("luci-ssl-openssl", "25.12-r1"),
         ):
             packages[name] = ver
         path = self.directory / "mock.manifest"
@@ -392,7 +435,9 @@ class ReleaseTests(unittest.TestCase):
             path.write_text("".join(f"{n} - {v}\n" for n, v in stale.items()))
             with self.assertRaisesRegex(ValueError, "Stale package kmod-mt7996e"):
                 VERIFY["manifest"](path)
-        for required_v2 in ("luci-app-zte-home", "luci-theme-zwrt", "ksmbd-server", "kmod-fs-ksmbd", "luci-app-ksmbd"):
+        for required_v2 in ("luci-app-zte-home", "luci-theme-zwrt", "ksmbd-server", "kmod-fs-ksmbd",
+                            "luci-app-ksmbd", "ttyd", "luci-app-ttyd", "luci-i18n-ttyd-zh-cn",
+                            "libwebsockets-full", "luci-ssl-openssl"):
             with self.subTest(missing=required_v2):
                 path.write_text("".join(f"{n} - {v}\n" for n, v in packages.items() if n != required_v2))
                 with self.assertRaisesRegex(ValueError, f"Missing package {required_v2}"):

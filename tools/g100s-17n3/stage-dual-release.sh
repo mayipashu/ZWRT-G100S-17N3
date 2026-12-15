@@ -116,7 +116,7 @@ for name, compat in zip(sys.argv[4:], ("2.0", "1.0")):
                row.endswith(" squashfs-root/usr/libexec/rpcd/luci.zte-ota")
                for row in listing.splitlines()):
         sys.exit(f"Missing or non-executable usr/libexec/rpcd/luci.zte-ota in {board}")
-    if read("etc/zwrt_version").strip() != "2.1.2":
+    if read("etc/zwrt_version").strip() != "2.2.0":
         sys.exit(f"Missing or invalid etc/zwrt_version in {board}")
     home_menu = json.loads(read("usr/share/luci/menu.d/luci-app-zte-home.json"))
     if "admin/zwrt-home" not in home_menu:
@@ -130,8 +130,8 @@ for name, compat in zip(sys.argv[4:], ("2.0", "1.0")):
         sys.exit(f"No build manifest matches {board}")
     (dest / (name + ".manifest")).write_text("\n".join(sorted(lines)) + "\n")
     defaults = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.1.2/packages.adb" not in defaults:
-        sys.exit(f"Missing v2.1.2 feed in {board}")
+    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.2.0/packages.adb" not in defaults:
+        sys.exit(f"Missing v2.2.0 feed in {board}")
     distfeeds = read("etc/apk/repositories.d/distfeeds.list")
     if "/targets/zte/zx279133/" in distfeeds or "/base/packages.adb" not in distfeeds:
         sys.exit(f"Invalid ROM distfeeds.list in {board}")

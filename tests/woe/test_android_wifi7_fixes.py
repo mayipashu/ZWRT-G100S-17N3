@@ -469,29 +469,35 @@ int main(void)
             vals = [props[f"he_mu_edca_ac_{ac}_{field}"]["default"] for ac in ("vo", "vi", "be", "bk")]
             self.assertEqual(vals, sorted(vals), f"Global schema WMM inversion on {field}: {vals}")
 
-        # Device-scoped G100S/G100P monotonic VO < VI < BE < BK tuning lives in 96-g100s-wifi-mesh.
+        # Device-scoped G100S/G100P dynamic-radio monotonic VO <= VI <= BE <= BK tuning in 96-g100s-wifi-mesh.
         mesh_src = WIFI_MESH_96.read_text()
         expected_g100 = {
-            "vo": {"aifsn": 2, "ecwmin": 3, "ecwmax": 4, "timer": 4},
-            "vi": {"aifsn": 3, "ecwmin": 4, "ecwmax": 5, "timer": 4},
-            "be": {"aifsn": 6, "ecwmin": 5, "ecwmax": 7, "timer": 8},
+            "vo": {"aifsn": 2, "ecwmin": 3, "ecwmax": 4, "timer": 2},
+            "vi": {"aifsn": 3, "ecwmin": 4, "ecwmax": 5, "timer": 2},
+            "be": {"aifsn": 3, "ecwmin": 4, "ecwmax": 7, "timer": 2},
             "bk": {"aifsn": 15, "ecwmin": 6, "ecwmax": 9, "timer": 8},
         }
         for ac, exp in expected_g100.items():
             for field, exp_val in exp.items():
-                self.assertIn(f"wireless.radio1.he_mu_edca_ac_{ac}_{field} {exp_val}", mesh_src)
+                self.assertRegex(
+                    mesh_src,
+                    rf'set_or_upgrade_wifi_opt\s+"wireless\.\$\{{_dev\}}\.he_mu_edca_ac_{ac}_{field}"\s+{exp_val}\b',
+                )
             self.assertGreaterEqual(exp["timer"], 1)
             self.assertLessEqual(exp["timer"], 255)
             self.assertLessEqual(exp["ecwmin"], exp["ecwmax"])
             self.assertLessEqual(exp["ecwmax"], 15)
             self.assertTrue(2 <= exp["aifsn"] <= 15)
-        for field in ("aifsn", "ecwmin", "ecwmax"):
+        for field in ("aifsn", "ecwmin", "ecwmax", "timer"):
             vals = [expected_g100[ac][field] for ac in ("vo", "vi", "be", "bk")]
-            self.assertTrue(vals[0] < vals[1] < vals[2] < vals[3], f"Non-monotonic {field}: {vals}")
-        timers = [expected_g100[ac]["timer"] for ac in ("vo", "vi", "be", "bk")]
-        self.assertTrue(timers[0] <= timers[1] <= timers[2] <= timers[3])
-        self.assertIn("wireless.default_radio1.dtim_period 1", mesh_src)
-        self.assertIn("wireless.default_radio1.uapsd='0'", mesh_src)
+            self.assertEqual(vals, sorted(vals), f"Non-monotonic {field}: {vals}")
+        ecwmax_vals = [expected_g100[ac]["ecwmax"] for ac in ("vo", "vi", "be", "bk")]
+        self.assertTrue(ecwmax_vals[0] < ecwmax_vals[1] < ecwmax_vals[2] < ecwmax_vals[3])
+        self.assertIn('append_hostapd_option_if_absent "$_dev" he_twt_responder 0', mesh_src)
+        self.assertIn('uci -q set "wireless.${_dev}.tx_burst=0"', mesh_src)
+        self.assertIn('set_wifi_default "wireless.${_dev}.vht_txop_ps" 0', mesh_src)
+        self.assertIn('set_wifi_default "wireless.${_iface}.dtim_period" 1', mesh_src)
+        self.assertIn('uci -q set "wireless.${_iface}.uapsd=0"', mesh_src)
 
     def test_p2_2_modparams_zte_mru_and_driver_default_consistency(self):
         params = extract_modparams_mt7996e(MT76_MAKEFILE.read_text())

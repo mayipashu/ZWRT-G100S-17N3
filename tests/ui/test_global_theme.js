@@ -87,7 +87,7 @@ assert.match(headerSrc, /id="zwrtTopbar"/);
 assert.match(headerSrc, /id="zwrtBreadcrumb"/);
 assert.match(headerSrc, /id="indicators"/);
 assert.match(headerSrc, /id="zwrtQuickSearch"/);
-assert.match(headerSrc, /id="zwrtThemeToggle"/);
+assert.doesNotMatch(headerSrc, /id="zwrtThemeToggle"/, 'light-only ZWRT theme must not render dark-mode toggle');
 assert.match(headerSrc, /id="maincontent"/);
 assert.match(headerSrc, /id="tabmenu"/);
 assert.doesNotMatch(headerSrc, />2\.0</, 'header.ut must never hardcode version 2.0');
@@ -105,10 +105,11 @@ assert.match(sysauthSrc, /name="luci_username"/);
 assert.match(sysauthSrc, /name="luci_password"/);
 assert.match(sysauthSrc, /if\s*\(fuser\)/);
 
-// CSS integrity (balanced braces, clean tokens, zero Argon purple, zero external URLs)
+// CSS integrity (balanced braces, clean light-only tokens, zero Argon purple, zero external URLs)
 assert.equal((cascadeSrc.match(/\{/g) || []).length, (cascadeSrc.match(/\}/g) || []).length, 'cascade.css braces must balance');
 assert.doesNotMatch(cascadeSrc, /https?:\/\/(?!www\.w3\.org\/2000\/svg)/i, 'cascade.css must contain zero external URLs');
 assert.doesNotMatch(cascadeSrc, /#5e72e4|#313961|#6777ef|argon/i, 'cascade.css must contain zero Argon purple remnants');
+assert.doesNotMatch(cascadeSrc, /:root\.dark|data-darkmode="true"|body\[theme="dark"\]/i, 'cascade.css must enforce clean light-only theme without dark overrides');
 assert.match(cascadeSrc, /--zwrt-bg:\s*#f3f6fa/i);
 assert.match(cascadeSrc, /--zwrt-blue:\s*#1464f7/i);
 assert.match(cascadeSrc, /--zwrt-hl:\s*#e9f1ff/i);
@@ -365,7 +366,6 @@ function createShellDom(version) {
 	topbar.appendChild(makeId('div', 'zwrtBreadcrumb', 'zwrt-breadcrumb'));
 	topbar.appendChild(makeId('div', 'indicators', 'zwrt-indicators'));
 	topbar.appendChild(makeId('button', 'zwrtQuickSearch', 'zwrt-search-btn'));
-	topbar.appendChild(makeId('button', 'zwrtThemeToggle', 'zwrt-icon-btn'));
 
 	const maincontent = makeId('div', 'maincontent', 'zwrt-content');
 	const tabmenu = makeId('div', 'tabmenu', 'zwrt-tabmenu');
@@ -542,11 +542,11 @@ function getChildrenSorted(node) {
 		.sort((a, b) => (a.order || 999) - (b.order || 999));
 }
 
-function runMenuModule(domEnv, dispatchpath) {
+function runMenuModule(domEnv, dispatchpath, loadImpl) {
 	const tree = makeMenuTree();
 	const ui = {
 		menu: {
-			load: () => Promise.resolve(tree),
+			load: loadImpl || (() => Promise.resolve(tree)),
 			getChildren: getChildrenSorted
 		}
 	};
@@ -609,7 +609,7 @@ async function testDynamicMenuAndThirdPartyPlugins() {
 	nav.querySelector('[data-group-trigger="services"]').click();
 	assert.equal(svcGroup.classList.contains('is-open'), false);
 
-	// Verify Cmd+K global quick search finds third-party plugin
+	// Verify Cmd+K global quick search finds third-party plugin AND deeper 3rd-level routes recursively
 	dom.document.getElementById('zwrtQuickSearch').click();
 	const searchModal = dom.document.getElementById('zwrtSearchModal');
 	assert.ok(searchModal && searchModal.classList.contains('is-open'), 'quick search modal must open');
@@ -620,17 +620,47 @@ async function testDynamicMenuAndThirdPartyPlugins() {
 	assert.equal(rows.length, 1);
 	assert.equal(rows[0].getAttribute('href'), '/cgi-bin/luci/admin/services/openclash');
 
-	// Verify light/dark theme toggle syncs html/body/localStorage
-	const themeBtn = dom.document.getElementById('zwrtThemeToggle');
-	themeBtn.click();
-	assert.equal(dom.document.documentElement.classList.contains('dark'), true);
-	assert.equal(dom.document.documentElement.getAttribute('data-darkmode'), 'true');
-	assert.equal(dom.document.body.getAttribute('theme'), 'dark');
-	assert.equal(dom.window.localStorage.getItem('zwrt_theme'), 'dark');
-	themeBtn.click();
-	assert.equal(dom.document.documentElement.classList.contains('dark'), false);
-	assert.equal(dom.document.documentElement.classList.contains('light'), true);
-	assert.equal(dom.document.body.getAttribute('theme'), 'light');
+	input.value = '端口转发';
+	input.dispatchEvent({ type: 'input' });
+	const deepRows = dom.document.querySelectorAll('.zwrt-cmd-row');
+	assert.equal(deepRows.length, 1, 'recursive search index must discover 3rd-level menu routes');
+	assert.equal(deepRows[0].getAttribute('href'), '/cgi-bin/luci/admin/network/firewall/forwards');
+	assert.equal(deepRows[0].querySelector('.zwrt-cmd-group').textContent, '网络 / 防火墙');
+
+	// Verify light-only theme enforcement clears stale dark-mode state from previous versions
+	const darkDom = createShellDom('2.1.3');
+	darkDom.document.documentElement.classList.add('dark');
+	darkDom.document.documentElement.classList.remove('light');
+	darkDom.document.documentElement.setAttribute('data-darkmode', 'true');
+	darkDom.document.body.setAttribute('theme', 'dark');
+	darkDom.window.localStorage.setItem('zwrt_theme', 'dark');
+	runMenuModule(darkDom, ['admin', 'zwrt-home']);
+	await flush();
+	assert.equal(darkDom.document.documentElement.classList.contains('dark'), false);
+	assert.equal(darkDom.document.documentElement.classList.contains('light'), true);
+	assert.equal(darkDom.document.documentElement.getAttribute('data-darkmode'), 'false');
+	assert.equal(darkDom.document.body.getAttribute('theme'), 'light');
+	assert.equal(darkDom.window.localStorage.getItem('zwrt_theme'), null);
+
+	// Verify menu load failure renders retryable Chinese error and recovers on retry
+	const errDom = createShellDom('2.1.3');
+	let loadAttempt = 0;
+	runMenuModule(errDom, ['admin', 'zwrt-home'], () => {
+		loadAttempt++;
+		if (loadAttempt === 1)
+			return Promise.reject(new Error('rpc timeout'));
+		return Promise.resolve(makeMenuTree());
+	});
+	await flush();
+	const errBox = errDom.document.querySelector('.zwrt-nav-error');
+	assert.ok(errBox, 'failed ui.menu.load() must render .zwrt-nav-error instead of blank sidebar');
+	assert.match(errBox.textContent, /菜单加载失败/);
+	const retryBtn = errDom.document.querySelector('.zwrt-nav-retry');
+	assert.ok(retryBtn, 'failed menu load must provide retry button');
+	retryBtn.click();
+	await flush();
+	assert.equal(errDom.document.querySelector('.zwrt-nav-error'), null, 'retry must clear error box once menu loads');
+	assert.ok(errDom.document.querySelector('[data-menu-slug="zwrt-home"]'), 'retry must render full sidebar menu');
 
 	// Verify mobile drawer toggle
 	dom.document.getElementById('zwrtMenuToggle').click();

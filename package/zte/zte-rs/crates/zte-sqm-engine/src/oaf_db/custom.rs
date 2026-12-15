@@ -1026,6 +1026,47 @@ pub fn build_sqm_cmds_with_root(
     enable_custom: bool,
     write_tmpfs: bool,
 ) -> Result<BuiltSqmOaf, OafError> {
+    build_sqm_cmds_inner(
+        root_override,
+        db_path,
+        enable_builtin,
+        custom_path,
+        enable_custom,
+        write_tmpfs,
+        false,
+    )
+}
+
+/// Transactional variant wrapping generated OAF rules in kernel `oaf begin` / `oaf commit`
+/// staging so multi-chunk ioctl delivery never clears active rules before the entire set validates.
+pub fn build_staged_sqm_cmds_with_root(
+    root_override: Option<&Path>,
+    db_path: Option<&str>,
+    enable_builtin: bool,
+    custom_path: Option<&str>,
+    enable_custom: bool,
+    write_tmpfs: bool,
+) -> Result<BuiltSqmOaf, OafError> {
+    build_sqm_cmds_inner(
+        root_override,
+        db_path,
+        enable_builtin,
+        custom_path,
+        enable_custom,
+        write_tmpfs,
+        true,
+    )
+}
+
+fn build_sqm_cmds_inner(
+    root_override: Option<&Path>,
+    db_path: Option<&str>,
+    enable_builtin: bool,
+    custom_path: Option<&str>,
+    enable_custom: bool,
+    write_tmpfs: bool,
+    staged: bool,
+) -> Result<BuiltSqmOaf, OafError> {
     let mut stats = OafLoadStats::default();
     let mut cat = OafCatalog::new();
     let mut dt = DnsDomainTable::default();
@@ -1114,8 +1155,14 @@ pub fn build_sqm_cmds_with_root(
     }
 
     let mut cmd_text = String::with_capacity(stage_cmds.len() + 32);
-    cmd_text.push_str("domain clear\nsig clear\n");
-    cmd_text.push_str(&stage_cmds);
+    if staged {
+        cmd_text.push_str("oaf begin\n");
+        cmd_text.push_str(&stage_cmds);
+        cmd_text.push_str("oaf commit\n");
+    } else {
+        cmd_text.push_str("domain clear\nsig clear\n");
+        cmd_text.push_str(&stage_cmds);
+    }
 
     let mut dnsmasq_text = String::new();
     dt.emit_dnsmasq(&mut dnsmasq_text);

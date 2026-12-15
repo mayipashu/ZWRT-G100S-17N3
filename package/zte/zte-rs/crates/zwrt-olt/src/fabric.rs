@@ -28,16 +28,40 @@ impl ChipProbeInfo {
     }
 }
 
-/// Probes ZX279201 silicon via `0x00004c` and verifies `(raw >> 16) == 0x201d`.
-pub fn probe_chip(bus: &dyn Zx279201Bus) -> Result<ChipProbeInfo> {
+/// Reset hold / post-reset RAM self-clear settle delay matching stock `osa_process_delay(1)`
+/// (`Drv_TaskDelay(1)` -> `usleep(10_000)` = 10 ms in `hw_reset_mac_*` / `soft_reset_mac_*`).
+#[inline]
+fn mac_reset_settle_delay() {
+    #[cfg(not(test))]
+    std::thread::sleep(std::time::Duration::from_millis(10));
+}
+
+/// Verifies ZX279201 SPI bus liveness by reading `REG_CHIP_ID` (`0x00004c`).
+///
+/// Explicitly flags `0x0000_0000` / `0xffff_ffff` as a total SPI bus hang or chip clock/reset
+/// collapse so upper layers immediately abort initialization and keep the laser safely OFF.
+pub fn check_chip_alive(bus: &dyn Zx279201Bus, stage: &str) -> Result<u32> {
     let raw_chip_id = bus.read32(top::REG_CHIP_ID)?;
+    if raw_chip_id == 0x0000_0000 || raw_chip_id == 0xffff_ffff {
+        return Err(OltError::Bus(format!(
+            "ZX279201 SPI 总线疑似全芯片挂死 ({stage}): chip_id(0x{:06x})=0x{raw_chip_id:08x}，已中止初始化以保持安全关光（需冷重启恢复芯片）",
+            top::REG_CHIP_ID
+        )));
+    }
     let chip_id = (raw_chip_id >> 16) as u16;
     if chip_id != top::CHIP_ID_ZX279201 {
         return Err(OltError::Bus(format!(
-            "未检测到兼容的光接入芯片: 读取 ID=0x{chip_id:04x} (原始值 0x{raw_chip_id:08x})，期望 0x{:04x}",
+            "未检测到兼容的光接入芯片 ({stage}): 读取 ID=0x{chip_id:04x} (原始值 0x{raw_chip_id:08x})，期望 0x{:04x}",
             top::CHIP_ID_ZX279201
         )));
     }
+    Ok(raw_chip_id)
+}
+
+/// Probes ZX279201 silicon via `0x00004c` and verifies `(raw >> 16) == 0x201d`.
+pub fn probe_chip(bus: &dyn Zx279201Bus) -> Result<ChipProbeInfo> {
+    let raw_chip_id = check_chip_alive(bus, "芯片探测")?;
+    let chip_id = (raw_chip_id >> 16) as u16;
     let version_data = bus.read32(top::REG_VERSION_DATA)?;
     let init_sta = bus.read32(top::REG_INIT_STA)?;
     let serdes_rst_state = bus.read32(top::REG_SERDES_RST_STATE)?;
@@ -52,13 +76,24 @@ pub fn probe_chip(bus: &dyn Zx279201Bus) -> Result<ChipProbeInfo> {
     })
 }
 
-/// Validates PON port index (`0..=15`).
+/// Rejects an all-ones (`0xffff_ffff`) SPI register read sentinel as a bus/chip hang before any
+/// readiness bitmask test can falsely interpret all bits as set.
+#[inline]
+pub fn reject_all_ones_spi(val: u32, addr: u32, stage: &str) -> Result<u32> {
+    if val == 0xffff_ffff {
+        return Err(OltError::Bus(format!(
+            "SPI 寄存器读到全 1 异常值 ({stage}): 0x{addr:06x}=0xffffffff，疑似总线浮空或芯片挂死"
+        )));
+    }
+    Ok(val)
+}
+
+/// Validates PON port index against the board-supported port set (G100S/G100P: port `0` only).
 #[inline]
 pub fn validate_pon_port(pon: u8) -> Result<()> {
-    if pon > regs::MAX_PON_PORT {
+    if !regs::is_supported_pon_port(pon) {
         return Err(OltError::InvalidArg(format!(
-            "PON 端口编号 {pon} 超出硬件范围 (0..={})",
-            regs::MAX_PON_PORT
+            "PON 端口编号 {pon} 不受当前硬件支持（板级仅支持端口 0）"
         )));
     }
     Ok(())
@@ -95,35 +130,27 @@ pub fn init_stage_a(bus: &dyn Zx279201Bus, pon: u8, family: PonFamily) -> Result
         family.clock_gate_reg_val(),
     )?;
 
-    // 4. Mode mux (`0x03004a` `xgpon_sel` + EPON/XEPON mode selectors when in EPON mode).
+    // 4. Mode mux (`0x03004a` `xgpon_sel` + XEPON mode selector for 10G-EPON).
+    // NOTE: Stock `fpp_dev_init` (`0x14e30..0x14e90`) & `plat_132.ko` `zx_pon_clk_init_201`
+    // always write `0x0f54` (`XGPON_SEL_GPON_DEFAULT`) for BOTH GPON and GPON-SYM on ZX279201
+    // (2.5G symmetric SerDes + 2x oversampling) and NEVER write `0x030018` (`EPON_GPON_CFG`).
     match family {
-        PonFamily::Gpon => {
-            bus.write32(
-                regs::pon_reg(greg::XGPON_SEL, pon),
-                greg::XGPON_SEL_GPON_DEFAULT & !greg::XGPON_SEL_GPON_SYM_SEL,
-            )?;
-            bus.write32(regs::pon_reg(greg::EPON_GPON_CFG, pon), 1)?;
-        }
-        PonFamily::GponSym => {
+        PonFamily::Gpon | PonFamily::GponSym => {
             bus.write32(
                 regs::pon_reg(greg::XGPON_SEL, pon),
                 greg::XGPON_SEL_GPON_DEFAULT,
             )?;
-            bus.write32(regs::pon_reg(greg::EPON_GPON_CFG, pon), 1)?;
         }
         PonFamily::XgPon | PonFamily::XgsPon => {
             bus.write32(
                 regs::pon_reg(greg::XGPON_SEL, pon),
                 greg::XGPON_SEL_XGPON_DEFAULT | greg::XGPON_SEL_PONMAC_RX_EN,
             )?;
-            bus.write32(regs::pon_reg(greg::EPON_GPON_CFG, pon), 1)?;
         }
         PonFamily::Epon1G => {
-            bus.write32(regs::pon_reg(greg::EPON_GPON_CFG, pon), 0)?;
             bus.write32(regs::pon_reg(greg::XGPON_SEL, pon), greg::XGPON_SEL_BIT_ORDER_EN)?;
         }
         PonFamily::Epon10G => {
-            bus.write32(regs::pon_reg(greg::EPON_GPON_CFG, pon), 0)?;
             bus.write32(regs::pon_reg(greg::XEPON_PON_SEL, pon), 0x0000_0002)?;
             bus.write32(
                 regs::pon_reg(greg::XGPON_SEL, pon),
@@ -132,10 +159,12 @@ pub fn init_stage_a(bus: &dyn Zx279201Bus, pon: u8, family: PonFamily) -> Result
         }
     }
 
+    check_chip_alive(bus, "Stage A 时钟与模式配置后")?;
     Ok(())
 }
 
-/// Pulses a PON family's hardware reset and soft reset registers (`1` -> `0`).
+/// Pulses a PON family's hardware reset and soft reset registers (`1` -> 10 ms -> `0` -> 10 ms),
+/// matching stock `hw_reset_mac_*` / `soft_reset_mac_*` (`osa_process_delay(1)` = 10 ms).
 pub fn pulse_mac_reset(bus: &dyn Zx279201Bus, pon: u8, family: PonFamily) -> Result<()> {
     let (hw_rst, soft_rst) = match family {
         PonFamily::Gpon | PonFamily::GponSym => (greg::GPON_GLRST_HW, greg::GPON_GLRST_SOFT),
@@ -147,42 +176,47 @@ pub fn pulse_mac_reset(bus: &dyn Zx279201Bus, pon: u8, family: PonFamily) -> Res
     let soft_addr = regs::pon_reg(soft_rst, pon);
 
     bus.write32(hw_addr, 1)?;
+    mac_reset_settle_delay();
     bus.write32(hw_addr, 0)?;
+    mac_reset_settle_delay();
     bus.write32(soft_addr, 1)?;
+    mac_reset_settle_delay();
     bus.write32(soft_addr, 0)?;
+    mac_reset_settle_delay();
+    check_chip_alive(bus, "Stage B MAC 复位后")?;
     Ok(())
 }
 
-/// Stage B — PUB clock gates/banks readiness, family MAC reset, MOPC enable, XMAC1 & URSM sizing.
+/// Stage B — Family MAC reset, MOPC enable, XMAC1 bridge & error mask, and URSM sizing.
+///
+/// **CRITICAL**:
+/// - Never write `top::REG_PON_IRQ_MASK` (`0x000003`): ZX279201 TOP `0x000000..0x0000ff` is
+///   4-byte-aligned (`0x000003 & ~3 == 0x000000`), so writing `0` zeroes TOP register `0x000000`
+///   (`0x40104051 -> 0`) and causes a permanent total SPI bus hang until cold power cycle.
+/// - Never write legacy PCIe FPP `0x041500..0x041502` (`PUB_IRAM_SOFT_RSTB` / clock gates),
+///   which have 0 callers in stock `xpondrvARM32.bin` and are absent from ZX279201's PUB map.
 pub fn init_stage_b(bus: &dyn Zx279201Bus, pon: u8, family: PonFamily) -> Result<()> {
     validate_pon_port(pon)?;
 
-    // 1. Ensure PUB MMCT/MPMG & URSM clock gates are enabled.
-    bus.write32(regs::ursm_reg(pub_fabric::PUB_MMCT_MPMG_CLK_GATE_EN, pon), 1)?;
-    bus.write32(regs::ursm_reg(pub_fabric::PUB_URSM_CLK_GATE_EN, pon), 1)?;
-
-    // Verify silicon PUB bank initialization completed (MMCT/MPMG banks auto-configured in FPP silicon).
-    let pub_done = bus.read32(regs::ursm_reg(pub_fabric::PUB_INIT_DONE, pon))?;
-    if (pub_done & 1) == 0 {
-        // Trigger soft reset release if PUB IRAM wasn't ready yet.
-        bus.write32(regs::ursm_reg(pub_fabric::PUB_IRAM_SOFT_RSTB, pon), 1)?;
-    }
-
-    // 2. Family-specific MAC HW + soft reset.
+    // 1. Family-specific MAC HW + soft reset (with 10 ms hold & post-reset settle).
     pulse_mac_reset(bus, pon, family)?;
 
-    // 3. Enable MOPC datapath (`0x040313 = 1`).
+    // 2. Enable MOPC datapath (`0x040313 = 1`).
     bus.write32(regs::ursm_reg(pub_fabric::MOPC_EN, pon), 1)?;
 
-    // 4. Configure XMAC1 short-frame thresholds & inner-port error mask (`0x050023`, `0x050036`, `0x0b0035`).
-    bus.write32(pub_fabric::BRIDGE_XMAC1_TX_SHORT_BYTENUM, 60)?;
-    bus.write32(pub_fabric::BRIDGE_XMAC1_RX_SHORT_BYTENUM, 60)?;
-    bus.write32(top::REG_XMAC_ERR_MASK1, 0x0000_0000)?;
+    // 3. Configure XMAC1 short-frame thresholds (`17` / `21` from `Drv_Mac_PreInitByLink` `0x25622c`)
+    //    and mask `err_type10`/`err_type4` via RMW (`0x0b0035 |= 0x0410` from `xmac_cfg_init` `0x25674c`).
+    bus.write32(
+        pub_fabric::BRIDGE_XMAC1_TX_SHORT_BYTENUM,
+        pub_fabric::BRIDGE_XMAC1_TX_SHORT_DEFAULT,
+    )?;
+    bus.write32(
+        pub_fabric::BRIDGE_XMAC1_RX_SHORT_BYTENUM,
+        pub_fabric::BRIDGE_XMAC1_RX_SHORT_DEFAULT,
+    )?;
+    bus.modify32(top::REG_XMAC_ERR_MASK1, 0, top::XMAC_ERR_MASK1_INIT_BITS)?;
 
-    // 5. Clear & unmask top-level PON IRQ mask (`0x000003`).
-    bus.write32(top::REG_PON_IRQ_MASK, 0x0000_0000)?;
-
-    // 6. Configure URSM frame length bounds (port 0 for GPON/EPON, port 1 for XG/XGS-PON).
+    // 4. Configure URSM frame length bounds (port 0 for GPON/EPON, port 1 for XG/XGS-PON).
     let (cfg_len_reg, omcfg_reg) = if family.is_xgpon() {
         (pub_fabric::URSM_RSM_CFG_LEN_1, pub_fabric::URSM_OMCFG_1)
     } else {
@@ -197,6 +231,7 @@ pub fn init_stage_b(bus: &dyn Zx279201Bus, pon: u8, family: PonFamily) -> Result
         pub_fabric::URSM_OMCFG_DEFAULT,
     )?;
 
+    check_chip_alive(bus, "Stage B PUB/Bridge/URSM 配置后")?;
     Ok(())
 }
 
@@ -211,7 +246,9 @@ pub fn init_stage_e_ursm_enable(bus: &dyn Zx279201Bus, pon: u8, family: PonFamil
     bus.write32(
         regs::ursm_reg(rsmcon, pon),
         pub_fabric::URSM_RSMCON_ENABLE,
-    )
+    )?;
+    check_chip_alive(bus, "Stage E URSM 使能后")?;
+    Ok(())
 }
 
 /// Programs a single GEM Port-ID (or EPON LLID) upstream destination into URSM `rsm_des_0/1`.
@@ -280,6 +317,8 @@ mod tests {
             PonFamily::Epon10G,
         ] {
             let bus = InMemoryBus::new_zx279201();
+            // Seed pre-existing XMAC error mask bits to verify RMW preservation.
+            bus.seed_reg(top::REG_XMAC_ERR_MASK1, 0x0000_0001);
             init_stage_a(&bus, 0, family).unwrap();
             init_stage_b(&bus, 0, family).unwrap();
             init_stage_e_ursm_enable(&bus, 0, family).unwrap();
@@ -288,7 +327,22 @@ mod tests {
                 bus.peek_reg(greg::PONMAC_CLK_GATING_CTRL),
                 family.clock_gate_reg_val()
             );
+            if matches!(family, PonFamily::Gpon | PonFamily::GponSym) {
+                assert_eq!(bus.peek_reg(greg::XGPON_SEL), greg::XGPON_SEL_GPON_DEFAULT);
+            }
             assert_eq!(bus.peek_reg(pub_fabric::MOPC_EN), 1);
+            assert_eq!(
+                bus.peek_reg(pub_fabric::BRIDGE_XMAC1_TX_SHORT_BYTENUM),
+                pub_fabric::BRIDGE_XMAC1_TX_SHORT_DEFAULT
+            );
+            assert_eq!(
+                bus.peek_reg(pub_fabric::BRIDGE_XMAC1_RX_SHORT_BYTENUM),
+                pub_fabric::BRIDGE_XMAC1_RX_SHORT_DEFAULT
+            );
+            assert_eq!(
+                bus.peek_reg(top::REG_XMAC_ERR_MASK1),
+                0x0000_0001 | top::XMAC_ERR_MASK1_INIT_BITS
+            );
             let expected_filter = if family.is_epon() {
                 pub_fabric::MOPC_FILTER_EPON_ENABLE
             } else {
@@ -306,7 +360,7 @@ mod tests {
             };
             assert_eq!(bus.peek_reg(rsmcon), pub_fabric::URSM_RSMCON_ENABLE);
 
-            // Ensure Stage A bridge writes executed
+            // Ensure Stage A bridge writes executed and NO forbidden TOP/legacy PUB registers were written.
             let ops = bus.ops();
             assert!(ops.contains(&BusOp::Write {
                 addr: pub_fabric::BRIDGE_CFG_11,
@@ -316,7 +370,63 @@ mod tests {
                 addr: pub_fabric::BRIDGE_CFG_09,
                 val: 0x1ff
             }));
+            for forbidden in [
+                top::REG_PON_IRQ_MASK,
+                top::REG_PON_IRQ_STA,
+                top::REG_OLT_LED0,
+                top::REG_OLT_LED1,
+                pub_fabric::PUB_IRAM_SOFT_RSTB,
+                pub_fabric::PUB_MMCT_MPMG_CLK_GATE_EN,
+                pub_fabric::PUB_URSM_CLK_GATE_EN,
+                greg::EPON_GPON_CFG,
+            ] {
+                assert!(
+                    !ops.iter().any(|op| matches!(op, BusOp::Write { addr, .. } if *addr == forbidden)),
+                    "家族 {family:?} 不应写入危险/非标寄存器 0x{forbidden:06x}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn check_chip_alive_flags_total_spi_hang_and_aborts_stages() {
+        for dead_id in [0x0000_0000u32, 0xffff_ffffu32] {
+            let bus = InMemoryBus::new_zx279201();
+            bus.seed_reg(top::REG_CHIP_ID, dead_id);
+
+            let err = check_chip_alive(&bus, "Stage B 测试").unwrap_err();
+            match err {
+                OltError::Bus(msg) => {
+                    assert!(msg.contains("挂死"), "unexpected msg: {msg}");
+                    assert!(
+                        msg.contains(&format!("0x{dead_id:08x}")),
+                        "expected dead id in msg: {msg}"
+                    );
+                }
+                other => panic!("expected OltError::Bus, got {other:?}"),
+            }
+
+            assert!(matches!(
+                init_stage_a(&bus, 0, PonFamily::Gpon),
+                Err(OltError::Bus(_))
+            ));
+            assert!(matches!(
+                init_stage_b(&bus, 0, PonFamily::Gpon),
+                Err(OltError::Bus(_))
+            ));
+            assert!(matches!(
+                init_stage_e_ursm_enable(&bus, 0, PonFamily::Gpon),
+                Err(OltError::Bus(_))
+            ));
+        }
+
+        // Wrong non-zero/non-all-ones chip ID must also fail cleanly
+        let bus = InMemoryBus::new_zx279201();
+        bus.seed_reg(top::REG_CHIP_ID, 0x1234_0001);
+        assert!(matches!(
+            check_chip_alive(&bus, "ID 不匹配"),
+            Err(OltError::Bus(_))
+        ));
     }
 
     #[test]

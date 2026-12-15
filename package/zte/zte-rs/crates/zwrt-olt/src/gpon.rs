@@ -426,21 +426,24 @@ impl GponMacHal {
         // 2. Wait for `dba_chs.ctrl2reg_ch_sel[0] == 1` (fallback to force_bwm if needed)
         let mut ack = false;
         for _ in 0..5_000 {
-            if (self.bus.read32(chs)? & 1) != 0 {
+            let v = fabric::reject_all_ones_spi(self.bus.read32(chs)?, chs, "GPON BWmap 授权等待")?;
+            if (v & 1) != 0 {
                 ack = true;
                 break;
             }
         }
         if !ack {
             self.bus.write32(cpu_ctrl, 0x0000_0003)?;
-            if (self.bus.read32(chs)? & 1) == 0 {
+            let v = fabric::reject_all_ones_spi(self.bus.read32(chs)?, chs, "GPON BWmap 强制授权")?;
+            if (v & 1) == 0 {
                 let _ = self.bus.write32(cpu_ctrl, 0);
                 return Err(OltError::Timeout("等待 GPON BWmap 总线授权超时".to_string()));
             }
         }
 
         // 3. Determine inactive Ping-Pong bank via `dba_cbas.actmap[16]`
-        let act_map_b = (self.bus.read32(cbas)? & (1 << 16)) != 0;
+        let cbas_val = fabric::reject_all_ones_spi(self.bus.read32(cbas)?, cbas, "GPON BWmap 活跃表读取")?;
+        let act_map_b = (cbas_val & (1 << 16)) != 0;
         let (target_sub, cyc_reg) = if act_map_b {
             (reg::SUB_TDBA_MAPA, regs::pon_reg(reg::TDBA_CYCMAPA_G, pon))
         } else {
@@ -472,10 +475,8 @@ impl GponMacHal {
 
     /// Stage C — Live-verified GPON optical, DTX, GURX delimiter/BCDR & rogue config.
     fn init_stage_c(&self, pon: u8) -> Result<()> {
-        let sym = self.family == PonFamily::GponSym;
-
         // Live-verified global GPON optical & rogue-detector safety config:
-        // 0x030064 = 1 (giant_frame_en), 0x030065 = 0x0b (opt_ctrl_cfg),
+        // 0x030064 = 1 (giant_frame_en), 0x030065 = 0x08 (opt_ctrl_cfg),
         // 0x030055 = 0 (greg_rogue_cfg0: avoid sd_test_en BIT31 hijack).
         self.bus
             .write32(regs::pon_reg(greg::GIANT_FRAME_EN, pon), 1)?;
@@ -509,9 +510,13 @@ impl GponMacHal {
             .write32(regs::pon_reg(reg::GURX_PON_POWER, pon), 1 << 30)?;
         self.bus
             .write32(regs::pon_reg(reg::GURX_PLM_CRC_FIL_EN, pon), 0x0000_0001)?;
-        self.bus.write32(
+        // Verified from `Drv_G_LinkCfgSet` (0x29ab50) -> `set_gpon_urx_pon_201(link, 1)` (0x2abf08):
+        // RMW sets `urx2urc_sym_mode_sel[18]=1` and `urxr2urc_sn_dual_allocid[13:0]=0x07ff`
+        // for both GPON and GPON-SYM on ZX279201 while preserving `tcont_id_sn_sym[29:19]` and `rg_rst_caltime[17:14]`.
+        self.bus.modify32(
             regs::pon_reg(reg::GURX_PON_201, pon),
-            ((sym as u32) << 16) | 0x07ff,
+            reg::GURX_PON_201_SYM_MODE_SEL | reg::GURX_PON_201_SN_DUAL_ALLOCID_MASK,
+            reg::GURX_PON_201_SYM_MODE_SEL | reg::GURX_PON_201_SN_DUAL_ALLOCID_DEFAULT,
         )?;
         self.bus.write32(
             regs::pon_reg(reg::GURX_OPT_RSTCFG, pon),
@@ -527,6 +532,35 @@ impl GponMacHal {
         )?;
         // Standard AES-128 mode (aesen_mode = 0)
         self.bus.write32(regs::pon_reg(reg::GURX_AES_SM4, pon), 0)?;
+
+        // Verify chip liveness before the first indirect RAM write so a hung SPI bus aborts
+        // immediately instead of burning ~1 s polling `0x030206`.
+        fabric::check_chip_alive(self.bus.as_ref(), "Stage C GURX 间接写入前")?;
+        // On ZX279201 silicon, GURX internal RAM self-clear sets `0x030236[1:0] == 0x3`.
+        // Reject `0xffff_ffff` (SPI bus hang/floating) BEFORE testing readiness bits, and
+        // return a hard timeout if readiness never arrives.
+        let init_done_addr = regs::pon_reg(reg::GURX_INIT_DONE, pon);
+        let mut gurx_ready = false;
+        for _ in 0..5 {
+            let done = fabric::reject_all_ones_spi(
+                self.bus.read32(init_done_addr)?,
+                init_done_addr,
+                "Stage C GURX 初始化等待",
+            )?;
+            if (done & reg::GURX_INIT_DONE_MASK) == reg::GURX_INIT_DONE_MASK {
+                gurx_ready = true;
+                break;
+            }
+            #[cfg(not(test))]
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if !gurx_ready {
+            fabric::check_chip_alive(self.bus.as_ref(), "Stage C GURX 初始化超时")?;
+            return Err(OltError::Timeout(format!(
+                "GPON GURX 内部 RAM 初始化未就绪超时 (0x{init_done_addr:06x} 未置位 0x{:x})",
+                reg::GURX_INIT_DONE_MASK
+            )));
+        }
 
         // Enable broadcast discovery Alloc-ID 0x00fe -> onu_id=0xfe in GURX T-CONT table
         let bcast_tcont = GponTcontEntry {
@@ -566,6 +600,7 @@ impl GponMacHal {
             0,
             greg::XGPON_SEL_BIT_ORDER_EN,
         )?;
+        fabric::check_chip_alive(self.bus.as_ref(), "Stage C GPON GURX/GDTX 配置后")?;
         Ok(())
     }
 
@@ -607,6 +642,7 @@ impl GponMacHal {
         self.bus.write32(cpu_ctrl, 1 << 0)?; // force_bwm = 1
         self.bus.write32(cbac, 0)?; // cbae = 0
 
+        fabric::check_chip_alive(self.bus.as_ref(), "Stage D TDBA 间接写入前")?;
         let empty = GponBwmapEntry::empty_terminator(false).encode_words();
         self.bus
             .pon_indir_write(IndirBase::GponTdba, pon, reg::SUB_TDBA_MAPA, 0, &empty)?;
@@ -619,7 +655,8 @@ impl GponMacHal {
         // Wait for cbardy_g[16] == 1, then enable CBA (cbae[0] = 1)
         let mut ready = false;
         for _ in 0..5_000 {
-            if (self.bus.read32(cbac)? & (1 << 16)) != 0 {
+            let v = fabric::reject_all_ones_spi(self.bus.read32(cbac)?, cbac, "Stage D TDBA CBA 等待")?;
+            if (v & (1 << 16)) != 0 {
                 ready = true;
                 break;
             }
@@ -633,6 +670,7 @@ impl GponMacHal {
         // Start periodical DBA clock timer (`0x030a45`: 0x0002_0000 -> 0x0002_0001)
         self.bus.write32(tmctrl, reg::TDBA_TMCTRL_RST)?;
         self.bus.write32(tmctrl, reg::TDBA_TMCTRL_EN)?;
+        fabric::check_chip_alive(self.bus.as_ref(), "Stage D GPON TDBA/BWmap 配置后")?;
         Ok(())
     }
 
@@ -773,7 +811,8 @@ impl PonMacHal for GponMacHal {
     fn poll_control(&self, pon: u8) -> Result<Option<(ControlMsg, RangingMeta)>> {
         fabric::validate_pon_port(pon)?;
         let sta_addr = regs::pon_reg(reg::GURX_UPPPFDTS, pon);
-        if (self.bus.read32(sta_addr)? & 1) == 0 {
+        let sta = fabric::reject_all_ones_spi(self.bus.read32(sta_addr)?, sta_addr, "GPON PLOAMu 状态读取")?;
+        if (sta & 1) == 0 {
             return Ok(None);
         }
 
@@ -1323,7 +1362,7 @@ mod tests {
 
         // Assert all live-verified GPON hardware register constants:
         assert_eq!(bus.peek_reg(greg::GIANT_FRAME_EN), 1);
-        assert_eq!(bus.peek_reg(greg::OPT_CTRL_CFG), 0x0000_000b);
+        assert_eq!(bus.peek_reg(greg::OPT_CTRL_CFG), 0x0000_0008);
         assert_eq!(bus.peek_reg(greg::ROGUE_CFG0), 0x0000_0000);
         assert_eq!(bus.peek_reg(reg::GDTX_PSYNC_CFG), 0xb6ab_31e0);
         assert_eq!(bus.peek_reg(reg::GURX_TRDIS), 0x1a00_0000);
@@ -1408,5 +1447,131 @@ mod tests {
         assert_eq!(qw2.start_time, 14_201);
         assert_eq!(qw2.stop_time, 14_213);
         assert!(qw3.last_of_burst && qw3.rang_win && qw3.end_of_frm && qw3.end_of_map);
+    }
+
+    #[test]
+    fn gpon_init_matches_stock_zx279201_and_never_writes_forbidden_regs() {
+        use crate::bus::BusOp;
+        use crate::regs::pub_fabric;
+
+        for family in [PonFamily::Gpon, PonFamily::GponSym] {
+            let bus = Arc::new(InMemoryBus::new_zx279201());
+            // Seed silicon reset defaults for GURX_PON_201 (tcont_id_sn_sym=0xff, rg_rst_caltime=4, dual_allocid=0x3fd)
+            bus.seed_reg(reg::GURX_PON_201, 0x07f9_03fd);
+            bus.seed_reg(reg::GURX_INIT_DONE, reg::GURX_INIT_DONE_MASK);
+            bus.seed_reg(top::REG_XMAC_ERR_MASK1, 0x0000_0002);
+
+            let hal = GponMacHal::new(bus.clone(), family).unwrap();
+            hal.init_link(0).unwrap();
+
+            assert_eq!(bus.peek_reg(greg::XGPON_SEL), 0x0000_0f54);
+            assert_eq!(bus.peek_reg(greg::OPT_CTRL_CFG), 0x0000_0008);
+            // Verify RMW on 0x030251 preserves [29:19]=0xff & [17:14]=4 while setting bit18=1 & [13:0]=0x7ff
+            assert_eq!(bus.peek_reg(reg::GURX_PON_201), 0x07fd_07ff);
+            assert_eq!(bus.peek_reg(pub_fabric::BRIDGE_XMAC1_TX_SHORT_BYTENUM), 17);
+            assert_eq!(bus.peek_reg(pub_fabric::BRIDGE_XMAC1_RX_SHORT_BYTENUM), 21);
+            assert_eq!(
+                bus.peek_reg(top::REG_XMAC_ERR_MASK1),
+                0x0000_0002 | top::XMAC_ERR_MASK1_INIT_BITS
+            );
+
+            let ops = bus.ops();
+            for forbidden in [
+                top::REG_PON_IRQ_MASK,
+                top::REG_PON_IRQ_STA,
+                top::REG_OLT_LED0,
+                top::REG_OLT_LED1,
+                pub_fabric::PUB_IRAM_SOFT_RSTB,
+                pub_fabric::PUB_MMCT_MPMG_CLK_GATE_EN,
+                pub_fabric::PUB_URSM_CLK_GATE_EN,
+                greg::EPON_GPON_CFG,
+            ] {
+                assert!(
+                    !ops.iter().any(|op| matches!(op, BusOp::Write { addr, .. } if *addr == forbidden)),
+                    "GPON ({family:?}) init 不应写入寄存器 0x{forbidden:06x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpon_init_aborts_immediately_on_spi_hang_before_indir_timeout() {
+        use crate::bus::BusOp;
+
+        struct HangOnWriteBus {
+            inner: Arc<InMemoryBus>,
+            trigger_addr: u32,
+            dead_chip_id: u32,
+        }
+
+        impl Zx279201Bus for HangOnWriteBus {
+            fn read32(&self, spi_word_addr: u32) -> Result<u32> {
+                self.inner.read32(spi_word_addr)
+            }
+
+            fn write32(&self, spi_word_addr: u32, val: u32) -> Result<()> {
+                self.inner.write32(spi_word_addr, val)?;
+                if spi_word_addr == self.trigger_addr {
+                    self.inner.seed_reg(top::REG_CHIP_ID, self.dead_chip_id);
+                }
+                Ok(())
+            }
+
+            fn is_laser_allowed(&self) -> bool {
+                self.inner.is_laser_allowed()
+            }
+        }
+
+        for dead_id in [0x0000_0000u32, 0xffff_ffffu32] {
+            let inner = Arc::new(InMemoryBus::new_zx279201());
+            let fault_bus: Arc<dyn Zx279201Bus> = Arc::new(HangOnWriteBus {
+                inner: inner.clone(),
+                trigger_addr: reg::GURX_AES_SM4,
+                dead_chip_id: dead_id,
+            });
+            let hal = GponMacHal::new(fault_bus, PonFamily::Gpon).unwrap();
+            let err = hal.init_link(0).unwrap_err();
+            match err {
+                OltError::Bus(msg) => {
+                    assert!(msg.contains("挂死"), "unexpected error: {msg}");
+                    assert!(
+                        msg.contains(&format!("0x{dead_id:08x}")),
+                        "expected dead chip_id in error: {msg}"
+                    );
+                }
+                other => panic!("expected immediate OltError::Bus on SPI hang, got {other:?}"),
+            }
+            // Must abort BEFORE touching GURX indirect command register `0x030205`
+            let ops = inner.ops();
+            assert!(!ops.iter().any(|op| matches!(
+                op,
+                BusOp::Write { addr, .. } if *addr == IndirBase::GponGurx.cmd_reg(0)
+            )));
+        }
+    }
+
+    #[test]
+    fn p1_gurx_init_done_rejects_all_ones_sentinel_times_out_when_unready_and_rejects_bad_port() {
+        // 1. All-ones sentinel 0xffff_ffff on GURX_INIT_DONE must return Bus error (never pass bitmask!)
+        let bus_ff = Arc::new(InMemoryBus::new_zx279201());
+        bus_ff.seed_reg(reg::GURX_INIT_DONE, 0xffff_ffff);
+        let hal_ff = GponMacHal::new(bus_ff, PonFamily::Gpon).unwrap();
+        assert!(matches!(hal_ff.init_link(0), Err(OltError::Bus(_))));
+
+        // 2. Unready GURX_INIT_DONE (0x0 or partial bit 0x1/0x2) must return Timeout (never silently proceed!)
+        for unready in [0x0000_0000u32, 0x0000_0001u32, 0x0000_0002u32] {
+            let bus_to = Arc::new(InMemoryBus::new_zx279201());
+            bus_to.seed_reg(reg::GURX_INIT_DONE, unready);
+            let hal_to = GponMacHal::new(bus_to, PonFamily::Gpon).unwrap();
+            assert!(
+                matches!(hal_to.init_link(0), Err(OltError::Timeout(_))),
+                "GURX_INIT_DONE=0x{unready:08x} must return Timeout"
+            );
+        }
+
+        // 3. Unsupported board port > 0 must be rejected
+        let bus_ok = Arc::new(InMemoryBus::new_zx279201());
+        let hal_ok = GponMacHal::new(bus_ok, PonFamily::Gpon).unwrap();
+        assert!(matches!(hal_ok.init_link(1), Err(OltError::InvalidArg(_))));
     }
 }

@@ -72,8 +72,8 @@ function staticResource(subpath) {
 
 function homeCssUrl() {
 	if (typeof L !== 'undefined' && L.env && typeof L.env.resource === 'string' && L.env.resource)
-		return L.env.resource.replace(/\/resources\/?$/, '') + '/zte-home/home.css?v=200';
-	return '/luci-static/zte-home/home.css?v=200';
+		return L.env.resource.replace(/\/resources\/?$/, '') + '/zte-home/home.css?v=201';
+	return '/luci-static/zte-home/home.css?v=201';
 }
 
 function resolveDefault(promise, fallback) {
@@ -832,30 +832,20 @@ function ensureCss() {
 	}
 }
 
-function detectInitialDark() {
-	try {
-		var saved = window.localStorage ? window.localStorage.getItem(THEME_STORAGE_KEY) : null;
-		if (saved === 'dark')
-			return true;
-		if (saved === 'light')
-			return false;
-	} catch (e) {}
-
+function enforceLightTheme() {
 	if (typeof document !== 'undefined') {
-		var bodyTheme = document.body ? String(document.body.getAttribute('theme') || '').toLowerCase() : '';
-		if (bodyTheme === 'dark')
-			return true;
-		if (bodyTheme === 'light')
-			return false;
-		if (document.documentElement && document.documentElement.classList.contains('dark'))
-			return true;
+		if (document.documentElement) {
+			document.documentElement.classList.remove('dark');
+			document.documentElement.classList.add('light');
+			document.documentElement.setAttribute('data-darkmode', 'false');
+		}
+		if (document.body)
+			document.body.setAttribute('theme', 'light');
 	}
-	if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-		try {
-			return window.matchMedia('(prefers-color-scheme: dark)').matches;
-		} catch (e) {}
-	}
-	return false;
+	try {
+		if (typeof window !== 'undefined' && window.localStorage && window.localStorage.getItem(THEME_STORAGE_KEY) === 'dark')
+			window.localStorage.removeItem(THEME_STORAGE_KEY);
+	} catch (e) {}
 }
 
 function hasGlobalZwrtTheme() {
@@ -888,29 +878,6 @@ function detectBrandVersion(homeData) {
 			return normalizeVerBadge(attr);
 	}
 	return '';
-}
-
-function applyTheme(dark, persist) {
-	var isDark = !!dark;
-	if (typeof document !== 'undefined') {
-		if (document.documentElement) {
-			document.documentElement.classList.toggle('dark', isDark);
-			document.documentElement.classList.toggle('light', !isDark);
-			document.documentElement.setAttribute('data-darkmode', isDark ? 'true' : 'false');
-		}
-		if (document.body)
-			document.body.setAttribute('theme', isDark ? 'dark' : 'light');
-	}
-	if (persist) {
-		try {
-			if (window.localStorage)
-				window.localStorage.setItem(THEME_STORAGE_KEY, isDark ? 'dark' : 'light');
-		} catch (e) {}
-		try {
-			if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function')
-				window.dispatchEvent(new CustomEvent('zwrt-theme-change', { detail: { dark: isDark } }));
-		} catch (e) {}
-	}
 }
 
 function readIconPack() {
@@ -961,7 +928,6 @@ return view.extend({
 
 		var state = {
 			disposed: false,
-			dark: detectInitialDark(),
 			rangeSec: 60,
 			probeIdx: 0,
 			chartMax: 10,
@@ -991,7 +957,7 @@ return view.extend({
 			finderKeys: []
 		};
 
-		applyTheme(state.dark, false);
+		enforceLightTheme();
 
 		/* ── Build Static Shell (1:1 GPT Layout, Safe DOM only) ───────── */
 
@@ -1104,14 +1070,6 @@ return view.extend({
 			el('kbd', { text: '\u2318 K' })
 		]);
 
-		refs.themeBtn = el('button', {
-			type: 'button',
-			'class': 'btn icon',
-			id: 'theme',
-			'aria-label': state.dark ? '切换浅色模式' : '切换深色模式',
-			title: state.dark ? '切换浅色模式' : '切换深色模式'
-		}, [ makeIcon(state.dark ? 'sun' : 'moon') ]);
-
 		refs.fullBtn = el('button', {
 			type: 'button',
 			'class': 'btn icon',
@@ -1130,7 +1088,6 @@ return view.extend({
 			el('div', { 'class': 'tools row' }, [
 				refs.otaPill,
 				refs.searchBtn,
-				refs.themeBtn,
 				refs.fullBtn
 			])
 		]);
@@ -1751,6 +1708,7 @@ return view.extend({
 			refs.devModelSide.textContent = model;
 			refs.devOsSide.textContent = osName;
 			refs.topoModel.textContent = model;
+			refs.topoModel.title = model;
 			refs.runtime.textContent = fmtUptime(dev.uptime_sec);
 
 			/* Header status pill */
@@ -1764,7 +1722,9 @@ return view.extend({
 			}
 
 			/* Topology Card */
-			refs.topoPonMode.textContent = fmtPonModeLabel(pon.mode);
+			var ponModeText = fmtPonModeLabel(pon.mode);
+			refs.topoPonMode.textContent = ponModeText;
+			refs.topoPonMode.title = ponModeText;
 			refs.topoPonRx.textContent = pon.rx_dbm != null ? fmtSigned(pon.rx_dbm, 2) : '--';
 			var ponWayState = shortPonState(pon);
 			if (ponOnline)
@@ -1797,7 +1757,9 @@ return view.extend({
 			refs.dlRate.textContent = rxMbps.toFixed(1);
 			refs.ulRate.textContent = txMbps.toFixed(1);
 			refs.dlTotal.textContent = '累计 ' + fmtBytes(wan.rx_bytes);
+			refs.dlTotal.title = refs.dlTotal.textContent;
 			refs.ulTotal.textContent = '累计 ' + fmtBytes(wan.tx_bytes);
+			refs.ulTotal.title = refs.ulTotal.textContent;
 			refs.rttVal.textContent = (wan.rtt_ms != null && isFinite(Number(wan.rtt_ms)) && Number(wan.rtt_ms) > 0)
 				? Number(wan.rtt_ms).toFixed(1)
 				: '--';
@@ -1977,11 +1939,13 @@ return view.extend({
 				var btn = el('button', {
 					type: 'button',
 					'class': 'app',
-					'data-detail': 'app' + i
+					'data-detail': 'app' + i,
+					title: item.name + ' · ' + item.devLabel,
+					'aria-label': item.name + '，' + item.devLabel
 				}, [
 					el('span', { 'class': 'app-ico-box' }, [ icoInner ]),
-					el('b', { text: item.name }),
-					el('small', { text: item.devLabel })
+					el('b', { title: item.name, text: item.name }),
+					el('small', { title: item.devLabel, text: item.devLabel })
 				]);
 				refs.appsGrid.appendChild(btn);
 			}
@@ -2998,12 +2962,6 @@ return view.extend({
 			}
 		});
 
-		refs.themeBtn.addEventListener('click', function() {
-			state.dark = !state.dark;
-			applyTheme(state.dark, true);
-			setBtnIcon(refs.themeBtn, state.dark ? 'sun' : 'moon', state.dark ? '切换浅色模式' : '切换深色模式');
-		});
-
 		refs.fullBtn.addEventListener('click', function() {
 			if (document.fullscreenElement) {
 				if (document.exitFullscreen)
@@ -3131,14 +3089,6 @@ return view.extend({
 			}
 		}
 
-		function onGlobalThemeChange(ev) {
-			var dark = (ev && ev.detail && typeof ev.detail.dark === 'boolean')
-				? ev.detail.dark
-				: !!(document.documentElement && document.documentElement.classList.contains('dark'));
-			state.dark = dark;
-			setBtnIcon(refs.themeBtn, dark ? 'sun' : 'moon', dark ? '切换浅色模式' : '切换深色模式');
-		}
-
 		function cleanup() {
 			state.disposed = true;
 
@@ -3152,7 +3102,6 @@ return view.extend({
 				window.removeEventListener('resize', onResize);
 				window.removeEventListener('pagehide', cleanup);
 				window.removeEventListener('beforeunload', cleanup);
-				window.removeEventListener('zwrt-theme-change', onGlobalThemeChange);
 			}
 			if (typeof document !== 'undefined') {
 				document.removeEventListener('keydown', onKeyDown);
@@ -3176,7 +3125,6 @@ return view.extend({
 			window.addEventListener('resize', onResize);
 			window.addEventListener('pagehide', cleanup);
 			window.addEventListener('beforeunload', cleanup);
-			window.addEventListener('zwrt-theme-change', onGlobalThemeChange);
 		}
 		if (typeof document !== 'undefined') {
 			document.addEventListener('keydown', onKeyDown);

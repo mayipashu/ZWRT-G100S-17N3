@@ -17,11 +17,12 @@ use zte_sys::uapi_npu::{
     ZTE_NPU_SQM_MAX_FCAP_BATCH,
 };
 
+use crate::actions::update_effective_host_limit;
 use crate::hist::{
     hist_clear_range, hist_clear_today_mac, hist_flush_live, hist_lock_acquire, hist_today_ymd,
     parse_ymd, prev_ymd, SQM_HIST_BASE_PATH, SQM_HIST_FLAG_PATH, SQM_HIST_MAX_MACS,
 };
-use crate::io_adapter::{box_zeroed, errno_desc, vec_zeroed, CtlIo};
+use crate::io_adapter::{acquire_policy_lock, box_zeroed, errno_desc, vec_zeroed, CtlIo};
 use crate::json_views::{append_app_limits_json, load_arp_table, load_dhcp_leases, SQM_UCI_PATH};
 use crate::oaf::load_oaf_catalog_tmpfs;
 use crate::parse::{
@@ -360,21 +361,37 @@ pub fn cmd_flow_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
     0
 }
 
-fn uci_persist_host_limit(io: &dyn CtlIo, mac: &[u8; 6], ip: &str, up_k: u32, dn_k: u32) {
-    if io.root_prefix().is_some() || !io.path_executable("/sbin/uci") {
-        return;
+fn commit_host_limit(
+    io: &dyn CtlIo,
+    mut cmds: Vec<String>,
+    mac: Option<&[u8; 6]>,
+    replacement: &str,
+) -> i32 {
+    if !cmds.is_empty() && io.root_prefix().is_none() && io.path_executable("/sbin/uci") {
+        cmds.push("commit sqm-npu".to_string());
+        if let Err(e) = uci_run_batch(io, &cmds) {
+            io.write_stderr(&format!("sqm-npu-ctl: host-limit commit failed: {}\n", errno_desc(e)));
+            return 1;
+        }
     }
+    if let Err(e) = update_effective_host_limit(io, mac, replacement) {
+        io.write_stderr(&format!(
+            "sqm-npu-ctl: failed to save effective host limit: {}\n",
+            errno_desc(e)
+        ));
+        return 1;
+    }
+    0
+}
+
+fn uci_persist_host_limit(io: &dyn CtlIo, mac: &[u8; 6], ip: &str, up_k: u32, dn_k: u32) -> i32 {
     let sec_id = format!(
         "hl_{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     );
     if up_k == 0 && dn_k == 0 {
-        let cmds = vec![
-            format!("delete sqm-npu.{sec_id}"),
-            "commit sqm-npu".to_string(),
-        ];
-        let _ = uci_run_batch(io, &cmds);
-        return;
+        let cmds = vec![format!("delete sqm-npu.{sec_id}")];
+        return commit_host_limit(io, cmds, Some(mac), "");
     }
     let mac_s = format_mac_str(mac);
     let safe_ip = if !ip.is_empty() && valid_ip_or_cidr(ip, false) {
@@ -388,15 +405,29 @@ fn uci_persist_host_limit(io: &dyn CtlIo, mac: &[u8; 6], ip: &str, up_k: u32, dn
         format!("set sqm-npu.{sec_id}.ip='{safe_ip}'"),
         format!("set sqm-npu.{sec_id}.up_kbps='{up_k}'"),
         format!("set sqm-npu.{sec_id}.down_kbps='{dn_k}'"),
-        "commit sqm-npu".to_string(),
     ];
-    let _ = uci_run_batch(io, &cmds);
+    let entry = format!(
+        "config host_limit '{sec_id}'\n\toption mac '{mac_s}'\n\toption ip '{safe_ip}'\n\
+         \toption up_kbps '{up_k}'\n\toption down_kbps '{dn_k}'\n"
+    );
+    commit_host_limit(io, cmds, Some(mac), &entry)
 }
 
 pub fn cmd_host_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
     if args.len() < 3 {
         return 2;
     }
+
+    let _lock = match acquire_policy_lock(io) {
+        Ok(g) => g,
+        Err(e) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: acquire policy writer lock failed: {}\n",
+                errno_desc(e)
+            ));
+            return 1;
+        }
+    };
 
     if args[2] == "clear" {
         let mut resp = box_zeroed::<zte_npu_clients_resp>();
@@ -439,14 +470,7 @@ pub fn cmd_host_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
                 }
             }
         }
-        if !batch_cmds.is_empty()
-            && io.root_prefix().is_none()
-            && io.path_executable("/sbin/uci")
-        {
-            batch_cmds.push("commit sqm-npu".to_string());
-            let _ = uci_run_batch(io, &batch_cmds);
-        }
-        return 0;
+        return commit_host_limit(io, batch_cmds, None, "");
     }
 
     if args[2] == "del" && args.len() >= 4 {
@@ -466,8 +490,10 @@ pub fn cmd_host_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
             &mut req as *mut _ as *mut c_void,
             true,
         );
-        uci_persist_host_limit(io, &mac, &ip_s, 0, 0);
-        return if rc.is_ok() || rc == Err(ENOENT) { 0 } else { 1 };
+        if rc.is_err() && rc != Err(ENOENT) {
+            return 1;
+        }
+        return uci_persist_host_limit(io, &mac, &ip_s, 0, 0);
     }
 
     if args[2] == "set" && args.len() >= 6 {
@@ -524,8 +550,7 @@ pub fn cmd_host_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
                 return 1;
             }
         }
-        uci_persist_host_limit(io, &mac, &ip_s, up_k, dn_k);
-        return 0;
+        return uci_persist_host_limit(io, &mac, &ip_s, up_k, dn_k);
     }
 
     io.write_stderr("Usage: sqm-npu-ctl host-limit <set|del|clear> ...\n");

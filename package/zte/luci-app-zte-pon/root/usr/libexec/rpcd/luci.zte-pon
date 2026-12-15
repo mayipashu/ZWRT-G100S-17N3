@@ -8,7 +8,9 @@
 MGR="${ZTE_PON_MGR:-/usr/sbin/zte-pon-mgr}"
 ZWRT_OLT_BIN="${ZWRT_OLT_BIN:-/usr/sbin/zwrt-olt}"
 ZWRT_OLT_INIT="${ZWRT_OLT_INIT:-/etc/init.d/zwrt-olt}"
+ZTE_MINIOLT_INIT="${ZTE_MINIOLT_INIT:-/etc/init.d/zte-miniolt}"
 ZWRT_OLT_STATE_FILE="${ZWRT_OLT_STATE_FILE:-/var/run/zwrt-olt/state.json}"
+ZWRT_OLT_FAULT_FILE="${ZWRT_OLT_FAULT_FILE:-$(dirname "$ZWRT_OLT_STATE_FILE")/fault.json}"
 ZWRT_OLT_SYSFS_DIR="${ZWRT_OLT_SYSFS_DIR:-/sys/class/net/fttr0}"
 ZWRT_OLT_CONFIG_FILE="${ZWRT_OLT_CONFIG_FILE:-/etc/config/zwrt-olt}"
 UCI_BIN="${UCI_BIN:-uci}"
@@ -214,13 +216,18 @@ json_extract_scalar() {
 	[ -n "$input" ] || return 0
 	nl='
 '
-	if command -v jsonfilter >/dev/null 2>&1; then
-		raw="$(printf '%s' "$input" | jsonfilter -e "@.${key}" 2>/dev/null; printf 'x')"
-		raw="${raw%x}"
-		raw="${raw%"$nl"}"
-		printf '%s' "$raw"
-		return 0
-	fi
+	case "$key" in
+	*[!A-Za-z0-9_]*) ;;
+	*)
+		if command -v jsonfilter >/dev/null 2>&1; then
+			raw="$(printf '%s' "$input" | jsonfilter -e "@.${key}" 2>/dev/null; printf 'x')"
+			raw="${raw%x}"
+			raw="${raw%"$nl"}"
+			printf '%s' "$raw"
+			return 0
+		fi
+		;;
+	esac
 
 	printf '%s' "$input" | LC_ALL=C awk -v target="$key" '
 		function skip_ws(    c) {
@@ -397,6 +404,172 @@ json_extract_scalar() {
 	'
 }
 
+json_extract_object() {
+	local input="$1"
+	local key="$2"
+
+	[ -n "$input" ] || return 0
+	printf '%s' "$input" | LC_ALL=C awk -v target="$key" '
+		function skip_ws(    c) {
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (index(ws, c) == 0) break
+				pos++
+			}
+		}
+		function read_string(    c, out, i) {
+			if (pos > len || substr(s, pos, 1) != dq) { ok = 0; return "" }
+			pos++
+			out = ""
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (c == dq) {
+					pos++
+					return out
+				}
+				if (c == bs) {
+					pos++
+					if (pos > len) { ok = 0; return "" }
+					c = substr(s, pos, 1)
+					if (c == dq || c == bs || c == "/") { out = out c; pos++ }
+					else if (c == "n") { out = out "\n"; pos++ }
+					else if (c == "r") { out = out "\r"; pos++ }
+					else if (c == "t") { out = out "\t"; pos++ }
+					else if (c == "b") { out = out "\b"; pos++ }
+					else if (c == "f") { out = out "\f"; pos++ }
+					else if (c == "u") {
+						pos++
+						for (i = 0; i < 4; i++) {
+							if (pos > len || index(hex, substr(s, pos, 1)) == 0) { ok = 0; return "" }
+							pos++
+						}
+						out = out "?"
+					} else { ok = 0; return "" }
+				} else if (index(ctrl, c) > 0) {
+					ok = 0; return ""
+				} else {
+					out = out c
+					pos++
+				}
+			}
+			ok = 0
+			return ""
+		}
+		function read_number(    c) {
+			if (pos <= len && substr(s, pos, 1) == "-") pos++
+			if (pos > len) { ok = 0; return }
+			c = substr(s, pos, 1)
+			if (c == "0") {
+				pos++
+			} else if (index(digits19, c) > 0) {
+				pos++
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			} else { ok = 0; return }
+			if (pos <= len && substr(s, pos, 1) == ".") {
+				pos++
+				if (pos > len || index(digits, substr(s, pos, 1)) == 0) { ok = 0; return }
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			}
+			if (pos <= len && (substr(s, pos, 1) == "e" || substr(s, pos, 1) == "E")) {
+				pos++
+				if (pos <= len && (substr(s, pos, 1) == "+" || substr(s, pos, 1) == "-")) pos++
+				if (pos > len || index(digits, substr(s, pos, 1)) == 0) { ok = 0; return }
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			}
+		}
+		function skip_value(depth,    c) {
+			if (!ok || depth > 32 || pos > len) { ok = 0; return }
+			c = substr(s, pos, 1)
+			if (c == dq) { read_string(); return }
+			if (c == "-" || index(digits, c) > 0) { read_number(); return }
+			if (substr(s, pos, 4) == "true") { pos += 4; return }
+			if (substr(s, pos, 5) == "false") { pos += 5; return }
+			if (substr(s, pos, 4) == "null") { pos += 4; return }
+			if (c == "[") {
+				pos++; skip_ws()
+				if (pos <= len && substr(s, pos, 1) == "]") { pos++; return }
+				while (ok) {
+					skip_value(depth + 1); skip_ws()
+					if (pos > len) { ok = 0; return }
+					c = substr(s, pos, 1)
+					if (c == "]") { pos++; return }
+					if (c != ",") { ok = 0; return }
+					pos++; skip_ws()
+				}
+				return
+			}
+			if (c == "{") {
+				pos++; skip_ws()
+				if (pos <= len && substr(s, pos, 1) == "}") { pos++; return }
+				while (ok) {
+					read_string(); skip_ws()
+					if (!ok || pos > len || substr(s, pos, 1) != ":") { ok = 0; return }
+					pos++; skip_ws()
+					skip_value(depth + 1); skip_ws()
+					if (pos > len) { ok = 0; return }
+					c = substr(s, pos, 1)
+					if (c == "}") { pos++; return }
+					if (c != ",") { ok = 0; return }
+					pos++; skip_ws()
+				}
+				return
+			}
+			ok = 0
+		}
+		BEGIN {
+			bs = sprintf("%c", 92)
+			dq = sprintf("%c", 34)
+			ws = " \t\r\n"
+			digits = "0123456789"
+			digits19 = "123456789"
+			hex = "0123456789abcdefABCDEF"
+			ctrl = ""
+			for (i = 1; i < 32; i++) ctrl = ctrl sprintf("%c", i)
+			ok = 1
+			found = 0
+			result = ""
+		}
+		{
+			if (NR > 1) s = s "\n" $0
+			else s = $0
+		}
+		END {
+			len = length(s)
+			pos = 1
+			skip_ws()
+			if (pos > len || substr(s, pos, 1) != "{") exit 0
+			pos++
+			skip_ws()
+			if (pos <= len && substr(s, pos, 1) == "}") exit 0
+			while (ok) {
+				k = read_string()
+				skip_ws()
+				if (!ok || pos > len || substr(s, pos, 1) != ":") break
+				pos++
+				skip_ws()
+				if (k == target && substr(s, pos, 1) == "{") {
+					vstart = pos
+					skip_value(1)
+					if (ok) {
+						result = substr(s, vstart, pos - vstart)
+						found = 1
+					}
+				} else {
+					skip_value(1)
+				}
+				skip_ws()
+				if (!ok || pos > len) break
+				c = substr(s, pos, 1)
+				if (c == "}") break
+				if (c != ",") { ok = 0; break }
+				pos++
+				skip_ws()
+			}
+			if (ok && found) printf "%s", result
+		}
+	'
+}
+
 olt_mode_valid() {
 	case "$1" in
 	gpon|gpon-sym|xgpon|xgspon|epon-1g|epon-10g) return 0 ;;
@@ -425,6 +598,10 @@ olt_is_running() {
 	return 1
 }
 
+oem_olt_running() {
+	[ -x "$ZTE_MINIOLT_INIT" ] && "$ZTE_MINIOLT_INIT" running >/dev/null 2>&1
+}
+
 olt_parse_isolate_stats() {
 	printf '%s' "$1" | LC_ALL=C awk '
 		BEGIN { tx = 0; rx = 0; total = -1 }
@@ -449,10 +626,64 @@ olt_parse_isolate_stats() {
 	'
 }
 
+olt_read_fault_error() {
+	local raw failed_flag msg
+	[ -r "$ZWRT_OLT_FAULT_FILE" ] || return 1
+	raw="$(cat "$ZWRT_OLT_FAULT_FILE" 2>/dev/null || true)"
+	[ -n "$raw" ] && is_valid_json_object "$raw" || return 1
+	failed_flag="$(json_extract_scalar "$raw" failed)"
+	[ "$failed_flag" = "true" ] || return 1
+	msg="$(json_extract_scalar "$raw" error)"
+	printf '%s' "$msg"
+	return 0
+}
+
+olt_snapshot_is_live() {
+	local pid updated now
+	pid="$(json_extract_scalar "$1" pid)"
+	updated="$(json_extract_scalar "$1" updated_at)"
+	case "$pid" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+	case "$updated" in ''|0*|*[!0-9]*) return 1 ;; esac
+	[ "${#pid}" -le 7 ] && [ "${#updated}" -le 10 ] || return 1
+	# The slowest idle poll is 10s. Allow three polls, never a future timestamp.
+	now="$(date +%s 2>/dev/null)" || return 1
+	[ "$updated" -le "$now" ] && [ "$updated" -ge "$((now - 30))" ] || return 1
+	kill -0 "$pid" 2>/dev/null || return 1
+	# kill -0 alone also accepts a zombie while its parent is reaping it.
+	if [ -d /proc/self ]; then
+		awk '/^State:/ { live = ($2 !~ /^[ZX]$/) } END { exit !live }' "/proc/$pid/status" 2>/dev/null || return 1
+	fi
+	return 0
+}
+
+olt_snapshot_runtime_state() {
+	local snap="$1"
+	local snap_running st_obj fault_flag run_state_val initialized
+	snap_running="$(json_extract_scalar "$snap" running)"
+	st_obj="$(json_extract_object "$snap" status)"
+	if [ -n "$st_obj" ]; then
+		fault_flag="$(json_extract_scalar "$st_obj" '故障状态')"
+		run_state_val="$(json_extract_scalar "$st_obj" '运行状态')"
+		if [ "$fault_flag" = "true" ] || [ "$run_state_val" = "failed" ]; then
+			printf 'failed'
+			return 0
+		fi
+		initialized="$(json_extract_scalar "$st_obj" '已初始化')"
+	fi
+	if [ "$snap_running" = true ] && [ "$initialized" = true ] &&
+	   [ "$run_state_val" = running ] && [ "$fault_flag" = false ] && olt_snapshot_is_live "$snap"; then
+		printf 'running'
+		return 0
+	fi
+	printf 'starting'
+	return 0
+}
+
 olt_handle_overview() {
 	local enabled raw_mode raw_policy mode policy
 	local sysfs_present iso_raw iso_val stats_raw tx_drops rx_drops total_drops
-	local running bin_avail source snap_raw diag_raw status_raw hw_err
+	local running init_avail bin_avail source service_state snap_raw diag_raw status_raw
+	local hw_err fault_err st_obj extracted_diag owner_present=false
 	local tmpdir
 
 	enabled="$("$UCI_BIN" -q get zwrt-olt.main.enabled 2>/dev/null || echo 0)"
@@ -485,75 +716,102 @@ olt_handle_overview() {
 		fi
 	fi
 
-	running="false"
-	if olt_is_running; then
-		running="true"
-	fi
+	init_avail="false"
+	[ -x "$ZWRT_OLT_INIT" ] && init_avail="true"
 
 	bin_avail="false"
 	[ -x "$ZWRT_OLT_BIN" ] && bin_avail="true"
 
+	running="false"
 	source="unavailable"
+	service_state="unknown"
 	snap_raw="null"
 	diag_raw="null"
 	status_raw="null"
 	hw_err=""
+	fault_err=""
 
-	if [ "$running" = "true" ] && [ -r "$ZWRT_OLT_STATE_FILE" ]; then
-		snap_raw="$(cat "$ZWRT_OLT_STATE_FILE" 2>/dev/null || true)"
-		if [ -n "$snap_raw" ] && is_valid_json_object "$snap_raw"; then
-			source="snapshot"
+	if [ "$init_avail" != "true" ]; then
+		service_state="unknown"
+		hw_err="未检测到下联光口服务控制脚本"
+	elif olt_is_running; then
+		owner_present=true
+		if [ -r "$ZWRT_OLT_STATE_FILE" ]; then
+			snap_raw="$(cat "$ZWRT_OLT_STATE_FILE" 2>/dev/null || true)"
+			if [ -n "$snap_raw" ] && is_valid_json_object "$snap_raw"; then
+				service_state="$(olt_snapshot_runtime_state "$snap_raw")"
+				if [ "$service_state" = "running" ]; then
+					source="snapshot"
+					running=true
+				elif [ "$service_state" = "failed" ]; then
+					st_obj="$(json_extract_object "$snap_raw" status)"
+					fault_err="$(json_extract_scalar "$st_obj" '故障原因')"
+				fi
+				[ "$running" = true ] || snap_raw="null"
+			else
+				snap_raw="null"
+				service_state="starting"
+			fi
 		else
-			snap_raw="null"
+			# Process is alive but runtime snapshot is not yet published; do NOT spawn
+			# a second hardware-probing zwrt-olt process during startup.
+			service_state="starting"
+		fi
+	else
+		if fault_err="$(olt_read_fault_error)"; then
+			service_state="failed"
+		elif [ "$enabled" = "1" ]; then
+			service_state="configured"
+		else
+			service_state="stopped"
 		fi
 	fi
 
-	if [ "$source" != "snapshot" ] && [ "$bin_avail" = "true" ]; then
+	# Passive read-only query ONLY when service is NOT running; single lightweight `status` call
+	# (which embeds `光模块` diagnostics without full MTD scan or duplicate `diag` spawn).
+	if [ "$owner_present" = false ] && [ "$bin_avail" = true ] && ! oem_olt_running; then
 		umask 077
 		tmpdir="$(mktemp -d /tmp/zte-olt-rpc.XXXXXX 2>/dev/null || true)"
 		if [ -n "$tmpdir" ]; then
 			trap 'rm -rf "$tmpdir"' EXIT INT TERM
-			if "$ZWRT_OLT_BIN" --mode "$mode" diag </dev/null >"$tmpdir/diag.out" 2>"$tmpdir/diag.err"; then
-				diag_raw="$(cat "$tmpdir/diag.out" 2>/dev/null || true)"
-				if [ -n "$diag_raw" ] && is_valid_json_object "$diag_raw"; then
-					source="on-demand"
-				else
-					diag_raw="null"
-				fi
-			else
-				hw_err="$(head -n 1 "$tmpdir/diag.err" 2>/dev/null || true)"
-			fi
 			if "$ZWRT_OLT_BIN" --mode "$mode" status </dev/null >"$tmpdir/status.out" 2>"$tmpdir/status.err"; then
 				status_raw="$(cat "$tmpdir/status.out" 2>/dev/null || true)"
 				if [ -n "$status_raw" ] && is_valid_json_object "$status_raw"; then
 					source="on-demand"
+					extracted_diag="$(json_extract_object "$status_raw" '光模块')"
+					if [ -n "$extracted_diag" ] && is_valid_json_object "$extracted_diag"; then
+						diag_raw="$extracted_diag"
+					fi
 				else
 					status_raw="null"
 				fi
-			elif [ -z "$hw_err" ]; then
+			else
 				hw_err="$(head -n 1 "$tmpdir/status.err" 2>/dev/null || true)"
 			fi
 			rm -rf "$tmpdir"
 			trap - EXIT INT TERM
 		fi
-	elif [ "$bin_avail" = "false" ] && [ "$source" != "snapshot" ]; then
+	elif [ "$bin_avail" = "false" ] && [ "$source" != "snapshot" ] && [ -z "$hw_err" ]; then
 		hw_err="未检测到下联光口控制程序"
 	fi
 
-	printf '{"ok":true,"running":%s,"source":"%s","binary_available":%s,' "$running" "$source" "$bin_avail"
+	printf '{"ok":true,"running":%s,"service_state":"%s","init_available":%s,"source":"%s","binary_available":%s,' \
+		"$running" "$service_state" "$init_avail" "$source" "$bin_avail"
 	printf '"config":{"enabled":%s,"mode":"%s","policy_mode":"%s"},' "$enabled" "$mode" "$policy"
 	printf '"sysfs":{"present":%s,"client_isolate":%s,"isolate_drops":%s,"tx_drops":%s,"rx_drops":%s,"isolate_stats_raw":"%s"},' \
 		"$sysfs_present" "$iso_val" "$total_drops" "$tx_drops" "$rx_drops" "$(emit_json_escaped_str "$stats_raw")"
-	printf '"snapshot":%s,"diag":%s,"status":%s,"error":"%s"}\n' \
-		"$snap_raw" "$diag_raw" "$status_raw" "$(emit_json_escaped_str "$hw_err")"
+	printf '"snapshot":%s,"diag":%s,"status":%s,"fault_error":"%s","error":"%s"}\n' \
+		"$snap_raw" "$diag_raw" "$status_raw" "$(emit_json_escaped_str "$fault_err")" "$(emit_json_escaped_str "$hw_err")"
 }
 
 olt_handle_apply() {
-	local input enabled mode policy_mode iso_val sysfs_applied laser_off_called init_rc
+	local input enabled mode policy_mode iso_val sysfs_applied laser_off_called
+	local init_rc stop_rc laser_off_rc still_running service_state runtime_verified
+	local snap_raw snap_state err_msg iso_now state_dir oem_active=false
 
 	input="$(cat)"
 	if [ -z "$input" ] || ! is_valid_json_object "$input"; then
-		printf '{"ok":false,"error":"请求数据格式无效"}\n'
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"请求数据格式无效"}\n'
 		return 0
 	fi
 
@@ -565,16 +823,25 @@ olt_handle_apply() {
 	policy_mode="${policy_mode%x}"
 
 	if ! olt_enabled_valid "$enabled"; then
-		printf '{"ok":false,"error":"开关参数无效，仅允许 0 或 1"}\n'
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"开关参数无效，仅允许 0 或 1"}\n'
 		return 0
 	fi
 	if ! olt_mode_valid "$mode"; then
-		printf '{"ok":false,"error":"下联制式不在允许列表中"}\n'
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"下联制式不在允许列表中"}\n'
 		return 0
 	fi
 	if ! olt_policy_valid "$policy_mode"; then
-		printf '{"ok":false,"error":"组网隔离模式不在允许列表中"}\n'
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"组网隔离模式不在允许列表中"}\n'
 		return 0
+	fi
+
+	if oem_olt_running; then
+		if [ "$enabled" = 1 ]; then
+			printf '{"ok":false,"config_saved":false,"service_state":"failed","runtime_verified":false,"error":"下联光口正由原厂服务使用，无法启动"}\n'
+			return 0
+		fi
+		# Saving a disabled preference must not stop the OEM hardware owner.
+		oem_active=true
 	fi
 
 	if [ "$UCI_BIN" = "uci" ] && [ ! -f "$ZWRT_OLT_CONFIG_FILE" ] && [ -w "$(dirname "$ZWRT_OLT_CONFIG_FILE")" ]; then
@@ -586,50 +853,135 @@ olt_handle_apply() {
 	   ! "$UCI_BIN" set zwrt-olt.main.mode="$mode" >/dev/null 2>&1 || \
 	   ! "$UCI_BIN" set zwrt-olt.main.policy_mode="$policy_mode" >/dev/null 2>&1 || \
 	   ! "$UCI_BIN" commit zwrt-olt >/dev/null 2>&1; then
-		printf '{"ok":false,"error":"写入下联光口配置失败"}\n'
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"写入下联光口配置失败"}\n'
 		return 0
 	fi
 
 	iso_val="0"
 	[ "$policy_mode" = "surveillance" ] && iso_val="1"
 	sysfs_applied="false"
-	if [ -w "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" ]; then
-		if printf '%s\n' "$iso_val" > "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" 2>/dev/null; then
+	if [ "$oem_active" = true ]; then
+		if olt_is_running; then
+			printf '{"ok":false,"config_saved":true,"enabled":0,"service_state":"failed","runtime_verified":false,"error":"配置已禁用，但下联光口仍有服务在运行"}\n'
+		else
+			printf '{"ok":true,"config_saved":true,"enabled":0,"mode":"%s","policy_mode":"%s","sysfs_applied":false,"laser_off_called":false,"service_state":"stopped","runtime_verified":true}\n' "$mode" "$policy_mode"
+		fi
+		return 0
+	fi
+	# On start only the init script may write isolation, after taking ownership.
+	if [ "$enabled" = 0 ] && [ -w "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" ]; then
+		if echo "$iso_val" > "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" 2>/dev/null; then
 			sysfs_applied="true"
 		fi
 	fi
 
-	laser_off_called="false"
-	init_rc=0
-	if [ "$enabled" = "1" ]; then
-		if [ -x "$ZWRT_OLT_INIT" ]; then
-			if "$ZWRT_OLT_INIT" running >/dev/null 2>&1; then
-				"$ZWRT_OLT_INIT" restart >/dev/null 2>&1 || init_rc=$?
-			else
-				"$ZWRT_OLT_INIT" start >/dev/null 2>&1 || init_rc=$?
-			fi
-		fi
-		if [ "$init_rc" -ne 0 ]; then
-			printf '{"ok":false,"error":"启动下联光口服务失败，请检查硬件连接与系统日志"}\n'
-			return 0
-		fi
-	else
-		if [ -x "$ZWRT_OLT_INIT" ]; then
-			"$ZWRT_OLT_INIT" stop >/dev/null 2>&1 || true
-		fi
-		if [ -x "$ZWRT_OLT_BIN" ]; then
-			"$ZWRT_OLT_BIN" laser-off >/dev/null 2>&1 || true
-			laser_off_called="true"
-		fi
-		rm -f "$ZWRT_OLT_STATE_FILE" "$ZWRT_OLT_STATE_FILE.tmp" 2>/dev/null || true
+	if [ ! -x "$ZWRT_OLT_INIT" ]; then
+		printf '{"ok":false,"config_saved":true,"enabled":%s,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":false,"service_state":"unknown","runtime_verified":false,"error":"配置已保存，但未检测到可执行的服务控制脚本"}\n' \
+			"$enabled" "$mode" "$policy_mode" "$iso_val" "$sysfs_applied"
+		return 0
 	fi
 
-	printf '{"ok":true,"enabled":%s,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":%s}\n' \
-		"$enabled" "$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$laser_off_called"
+	laser_off_called="false"
+	runtime_verified="false"
+	service_state="unknown"
+	state_dir="$(dirname "$ZWRT_OLT_STATE_FILE")"
+
+	if [ "$enabled" = "1" ]; then
+		if [ ! -x "$ZWRT_OLT_BIN" ]; then
+			printf '{"ok":false,"config_saved":true,"enabled":1,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":false,"service_state":"failed","runtime_verified":false,"error":"配置已保存，但未检测到下联光口控制程序"}\n' \
+				"$mode" "$policy_mode" "$iso_val" "$sysfs_applied"
+			return 0
+		fi
+		rm -f "$ZWRT_OLT_FAULT_FILE" 2>/dev/null || true
+		init_rc=0
+		if "$ZWRT_OLT_INIT" running >/dev/null 2>&1; then
+			"$ZWRT_OLT_INIT" restart >/dev/null 2>&1 || init_rc=$?
+		else
+			"$ZWRT_OLT_INIT" start >/dev/null 2>&1 || init_rc=$?
+		fi
+
+		if [ "$sysfs_applied" != "true" ] && [ -r "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" ]; then
+			iso_now="$(cat "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" 2>/dev/null | tr -d ' \t\r\n')"
+			[ "$iso_now" = "$iso_val" ] && sysfs_applied="true"
+		fi
+
+		if [ "$init_rc" -ne 0 ]; then
+			err_msg="$(olt_read_fault_error || true)"
+			[ -n "$err_msg" ] || err_msg="配置已保存，但启动下联光口服务失败，请检查硬件连接与系统日志"
+			printf '{"ok":false,"config_saved":true,"enabled":1,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":false,"service_state":"failed","runtime_verified":false,"error":"%s"}\n' \
+				"$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$(emit_json_escaped_str "$err_msg")"
+			return 0
+		fi
+
+		if ! olt_is_running; then
+			err_msg="$(olt_read_fault_error || true)"
+			[ -n "$err_msg" ] || err_msg="配置已保存，但下联光口服务未进入运行态，请检查系统日志"
+			printf '{"ok":false,"config_saved":true,"enabled":1,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":false,"service_state":"failed","runtime_verified":false,"error":"%s"}\n' \
+				"$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$(emit_json_escaped_str "$err_msg")"
+			return 0
+		fi
+
+		service_state="starting"
+		runtime_verified="false"
+		if [ -r "$ZWRT_OLT_STATE_FILE" ]; then
+			snap_raw="$(cat "$ZWRT_OLT_STATE_FILE" 2>/dev/null || true)"
+			if [ -n "$snap_raw" ] && is_valid_json_object "$snap_raw"; then
+				snap_state="$(olt_snapshot_runtime_state "$snap_raw")"
+				if [ "$snap_state" = "failed" ]; then
+					err_msg="$(json_extract_scalar "$(json_extract_object "$snap_raw" status)" '故障原因')"
+					[ -n "$err_msg" ] || err_msg="下联光口服务已进入安全故障停机态"
+					printf '{"ok":false,"config_saved":true,"enabled":1,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":false,"service_state":"failed","runtime_verified":false,"error":"%s"}\n' \
+						"$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$(emit_json_escaped_str "$err_msg")"
+					return 0
+				elif [ "$snap_state" = "running" ]; then
+					service_state="running"
+					runtime_verified="true"
+				fi
+			fi
+		fi
+	else
+		stop_rc=0
+		"$ZWRT_OLT_INIT" stop >/dev/null 2>&1 || stop_rc=$?
+
+		laser_off_rc=0
+		if [ -x "$ZWRT_OLT_BIN" ]; then
+			laser_off_called="true"
+			"$ZWRT_OLT_BIN" laser-off >/dev/null 2>&1 || laser_off_rc=$?
+		else
+			laser_off_rc=127
+		fi
+
+		still_running="false"
+		if olt_is_running; then
+			still_running="true"
+		fi
+
+		if [ "$stop_rc" -ne 0 ] || [ "$laser_off_rc" -ne 0 ] || [ "$still_running" = "true" ]; then
+			if [ "$still_running" = "true" ]; then
+				err_msg="配置已保存，但下联光口服务仍在运行，停止校验未通过"
+			elif [ "$laser_off_rc" -ne 0 ]; then
+				err_msg="配置已保存，但执行安全关光校验失败，请检查硬件与系统日志"
+			else
+				err_msg="配置已保存，但停止下联光口服务返回异常"
+			fi
+			printf '{"ok":false,"config_saved":true,"enabled":0,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":%s,"service_state":"failed","runtime_verified":false,"error":"%s"}\n' \
+				"$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$laser_off_called" "$(emit_json_escaped_str "$err_msg")"
+			return 0
+		fi
+
+		rm -f "$ZWRT_OLT_STATE_FILE" "$ZWRT_OLT_STATE_FILE.tmp" \
+			"$state_dir/discover.req" "$state_dir/discover.active" "$state_dir/discover.resp" \
+			"$ZWRT_OLT_FAULT_FILE" 2>/dev/null || true
+		service_state="stopped"
+		runtime_verified="true"
+	fi
+
+	printf '{"ok":true,"config_saved":true,"enabled":%s,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":%s,"service_state":"%s","runtime_verified":%s}\n' \
+		"$enabled" "$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$laser_off_called" "$service_state" "$runtime_verified"
 }
 
 olt_handle_discover() {
-	local input req_mode mode tmpdir rc out err
+	local input req_mode mode tmpdir rc out err snap_raw snap_state
 
 	input="$(cat)"
 	req_mode=""
@@ -653,6 +1005,27 @@ olt_handle_discover() {
 		olt_mode_valid "$mode" || mode="gpon"
 	fi
 
+	# Single-owner lifecycle guard: strictly reject offline/unready scans without spawning
+	# a second hardware-owning zwrt-olt process.
+	if [ ! -x "$ZWRT_OLT_INIT" ] || ! olt_is_running; then
+		printf '{"ok":false,"mode":"%s","error":"下联光口服务未运行，拒绝离线扫描，请先开启服务"}\n' "$mode"
+		return 0
+	fi
+	if [ ! -r "$ZWRT_OLT_STATE_FILE" ]; then
+		printf '{"ok":false,"mode":"%s","error":"下联光口服务正在启动中，请稍候就绪后再扫描"}\n' "$mode"
+		return 0
+	fi
+	snap_raw="$(cat "$ZWRT_OLT_STATE_FILE" 2>/dev/null || true)"
+	if [ -z "$snap_raw" ] || ! is_valid_json_object "$snap_raw"; then
+		printf '{"ok":false,"mode":"%s","error":"下联光口运行快照未就绪，拒绝离线扫描"}\n' "$mode"
+		return 0
+	fi
+	snap_state="$(olt_snapshot_runtime_state "$snap_raw")"
+	if [ "$snap_state" != "running" ]; then
+		printf '{"ok":false,"mode":"%s","error":"下联光口未处于正常运行态（当前：%s），拒绝扫描"}\n' "$mode" "$snap_state"
+		return 0
+	fi
+
 	if [ ! -x "$ZWRT_OLT_BIN" ]; then
 		printf '{"ok":false,"error":"未检测到下联光口控制程序"}\n'
 		return 0
@@ -665,7 +1038,7 @@ olt_handle_discover() {
 	}
 	trap 'rm -rf "$tmpdir"' EXIT INT TERM
 
-	"$ZWRT_OLT_BIN" --mode "$mode" discover </dev/null >"$tmpdir/out" 2>"$tmpdir/err"
+	"$ZWRT_OLT_BIN" --mode "$mode" discover --state-file "$ZWRT_OLT_STATE_FILE" </dev/null >"$tmpdir/out" 2>"$tmpdir/err"
 	rc=$?
 	out="$(cat "$tmpdir/out" 2>/dev/null || true)"
 	err="$(head -n 1 "$tmpdir/err" 2>/dev/null || true)"

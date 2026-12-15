@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "zte-agentd"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-pon-core",
  "zte-sys",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "zte-core-bin"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-agentd",
  "zte-hal",
@@ -44,42 +44,42 @@ dependencies = [
 
 [[package]]
 name = "zte-hal"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zte-hw-utils"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zte-iptv"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zte-mcp"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zte-mesh"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zte-miniolt"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-pon-core",
  "zte-sys",
@@ -87,35 +87,35 @@ dependencies = [
 
 [[package]]
 name = "zte-npu-ctl"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zte-ota"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zte-pon-core"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zte-pon-mgr"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zte-pon-omci"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-pon-core",
  "zte-sys",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "zte-sqm-ctl"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sqm-engine",
  "zte-sys",
@@ -131,82 +131,82 @@ dependencies = [
 
 [[package]]
 name = "zte-sqm-engine"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zte-sqm-helpers"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zte-sys"
-version = "2.1.2"
+version = "2.2.0"
 
 [[package]]
 name = "zwrt-cockpit"
-version = "2.1.2"
+version = "2.2.0"
 
 [[package]]
 name = "zwrt-dnsdhcp"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zwrt-flight"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zwrt-fw"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zwrt-init"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zwrt-netd"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zwrt-olt"
-version = "2.1.2"
+version = "2.2.0"
 
 [[package]]
 name = "zwrt-sandbox"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zwrt-sysupgrade"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-sys",
 ]
 
 [[package]]
 name = "zwrt-txcfg"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-hal",
  "zte-sys",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "zwrt-wifid"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "zte-hw-utils",
  "zte-sys",

@@ -32,8 +32,9 @@ pub fn load_oaf_catalog_tmpfs(io: &dyn CtlIo) -> OafCatalog {
     OafCatalog::load_tmpfs(io.root_prefix().map(Path::new))
 }
 
-/// Build SQM kernel OAF commands + dnsmasq nftset config + refresh tmpfs Chinese app catalog
-/// by delegating directly to `zte_sqm_engine::oaf_db::build_sqm_cmds_with_root`.
+/// Build staged transactional SQM kernel OAF commands (`oaf begin` ... `oaf commit`) +
+/// dnsmasq nftset config + refresh tmpfs Chinese app catalog by delegating directly to
+/// `zte_sqm_engine::oaf_db::custom::build_staged_sqm_cmds_with_root`.
 pub fn oaf_build_sqm_cmds(
     io: &dyn CtlIo,
     db_path: Option<&str>,
@@ -43,7 +44,7 @@ pub fn oaf_build_sqm_cmds(
     cmd_out: &mut String,
     dnsmasq_out: Option<&mut String>,
 ) -> Result<OafLoadStats, i32> {
-    let mut built = zte_sqm_engine::oaf_db::build_sqm_cmds_with_root(
+    let mut built = zte_sqm_engine::oaf_db::custom::build_staged_sqm_cmds_with_root(
         io.root_prefix().map(Path::new),
         db_path,
         enable_builtin,

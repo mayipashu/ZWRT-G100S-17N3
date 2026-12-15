@@ -902,6 +902,7 @@ pub fn build_apply_kcmd_prefix(
     wan_l3: &str,
     tz_min: i32,
     pols: &[ParsedMacPol],
+    stage_enabled_zero: bool,
     stderr_cb: &mut dyn FnMut(&str),
 ) -> String {
     let mut kcmd = String::with_capacity(4096);
@@ -911,15 +912,17 @@ pub fn build_apply_kcmd_prefix(
         "auto"
     };
 
+    let enabled_clause = if stage_enabled_zero { " enabled=0" } else { "" };
     let _ = write!(
         kcmd,
-        "config wan_dev={} enabled=0 sensitivity={} obs_pkts={} \
+        "config wan_dev={}{} sensitivity={} obs_pkts={} \
          bw_up_kbps={} bw_down_kbps={} tz_offset_min={} \
          ds_bt_mode={} ds_bt_rate_kbps={} ds_bulk_rate_kbps={} \
          elephant_mb={} port_ttl={} p2p_ttl={} trust_dscp={} \
          wash_dscp_up={} wash_dscp_down={} udp_game_max_pps={} \
          ack_demote_ratio={}\nwhitelist clear\nmac-policy clear\n",
         safe_wan_l3,
+        enabled_clause,
         params.sens,
         wan.get_u32("obs_pkts", 12),
         params.upload,

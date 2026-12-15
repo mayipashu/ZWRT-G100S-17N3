@@ -10,7 +10,7 @@ pub const IFNAME: &str = "zte-mld0";
 pub const OWNER: &str = "zte-wifi7-v2";
 pub const LEGACY_OWNER: &str = "zte-wifi7-v1";
 
-pub const COPYABLE_OPTIONS: [&str; 9] = [
+pub const COPYABLE_OPTIONS: [&str; 12] = [
     "ocv",
     "ieee80211k",
     "bss_transition",
@@ -20,6 +20,9 @@ pub const COPYABLE_OPTIONS: [&str; 9] = [
     "rrm_neighbor_report",
     "rrm_beacon_report",
     "multicast_to_unicast",
+    "dtim_period",
+    "uapsd",
+    "uapsd_advertisement_enabled",
 ];
 
 pub fn is_allowed_ap_option(opt: &str) -> bool {
@@ -45,6 +48,9 @@ pub fn is_allowed_ap_option(opt: &str) -> bool {
             | "rrm_neighbor_report"
             | "rrm_beacon_report"
             | "multicast_to_unicast"
+            | "dtim_period"
+            | "uapsd"
+            | "uapsd_advertisement_enabled"
     )
 }
 
@@ -59,8 +65,26 @@ pub fn is_supported_htmode(ht: &str) -> bool {
     matches!(ht, "EHT20" | "EHT40" | "EHT80" | "EHT160" | "EHT320")
 }
 
+pub fn normalize_uci_bool(v: &str) -> Option<bool> {
+    match v {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 pub fn is_valid_copyable_bool_val(v: &str) -> bool {
-    matches!(v, "0" | "1" | "on" | "off" | "true" | "false" | "yes" | "no")
+    normalize_uci_bool(v).is_some()
+}
+
+pub fn parse_dtim_period(v: &str) -> Option<u16> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match v.parse::<u16>() {
+        Ok(n) if (1..=255).contains(&n) => Some(n),
+        _ => None,
+    }
 }
 
 pub fn has_control_bytes(s: &str) -> bool {
@@ -370,4 +394,41 @@ pub fn format_sha256_manifest(entries: &[(&str, &[u8])]) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_allowed_ap_option, is_valid_copyable_bool_val, normalize_uci_bool, parse_dtim_period,
+        COPYABLE_OPTIONS,
+    };
+
+    #[test]
+    fn test_lowlat_ap_options_allowed_and_validated() {
+        for opt in ["dtim_period", "uapsd", "uapsd_advertisement_enabled"] {
+            assert!(is_allowed_ap_option(opt), "{opt} must be allowed");
+            assert!(COPYABLE_OPTIONS.contains(&opt), "{opt} must be copyable");
+        }
+        assert!(!is_allowed_ap_option("macfilter"));
+        assert!(!is_allowed_ap_option("vlan_file"));
+
+        assert_eq!(parse_dtim_period("1"), Some(1));
+        assert_eq!(parse_dtim_period("2"), Some(2));
+        assert_eq!(parse_dtim_period("255"), Some(255));
+        for bad in ["", "0", "256", "99999", "-1", "+1", "1 2", "abc"] {
+            assert_eq!(parse_dtim_period(bad), None, "expected invalid: {bad}");
+        }
+
+        assert_eq!(normalize_uci_bool("1"), Some(true));
+        assert_eq!(normalize_uci_bool("true"), Some(true));
+        assert_eq!(normalize_uci_bool("on"), Some(true));
+        assert_eq!(normalize_uci_bool("yes"), Some(true));
+        assert_eq!(normalize_uci_bool("0"), Some(false));
+        assert_eq!(normalize_uci_bool("false"), Some(false));
+        assert_eq!(normalize_uci_bool("off"), Some(false));
+        assert_eq!(normalize_uci_bool("no"), Some(false));
+        assert_eq!(normalize_uci_bool("2"), None);
+        assert!(is_valid_copyable_bool_val("0"));
+        assert!(!is_valid_copyable_bool_val("invalid"));
+    }
 }

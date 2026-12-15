@@ -68,13 +68,6 @@ var MENU_ICONS = {
 		['circle', { cx: 10.5, cy: 10.5, r: 7.4 }],
 		['path', { d: 'm16 16 5 5' }]
 	],
-	moon: [
-		['path', { d: 'M21 13A9.3 9.3 0 0 1 11 3a9.3 9.3 0 1 0 10 10Z' }]
-	],
-	sun: [
-		['circle', { cx: 12, cy: 12, r: 4 }],
-		['path', { d: 'M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4M19 19l-1.4-1.4M5 19l1.4-1.4M19 5l-1.4 1.4' }]
-	],
 	x: [
 		['path', { d: 'M5 5l14 14M19 5 5 19' }]
 	]
@@ -217,48 +210,76 @@ function getRequestPath() {
 	return [];
 }
 
-function isDarkMode() {
-	if (typeof document === 'undefined')
-		return false;
-	return !!(document.documentElement && document.documentElement.classList.contains('dark'));
-}
-
-function applyGlobalTheme(dark, persist) {
-	var isDark = !!dark;
+function enforceLightTheme() {
 	if (typeof document !== 'undefined') {
 		if (document.documentElement) {
-			document.documentElement.classList.toggle('dark', isDark);
-			document.documentElement.classList.toggle('light', !isDark);
-			document.documentElement.setAttribute('data-darkmode', isDark ? 'true' : 'false');
+			document.documentElement.classList.remove('dark');
+			document.documentElement.classList.add('light');
+			document.documentElement.setAttribute('data-darkmode', 'false');
 		}
 		if (document.body)
-			document.body.setAttribute('theme', isDark ? 'dark' : 'light');
-	}
-	if (persist) {
-		try {
-			if (window.localStorage)
-				window.localStorage.setItem(THEME_STORAGE_KEY, isDark ? 'dark' : 'light');
-		} catch (e) {}
+			document.body.setAttribute('theme', 'light');
 	}
 	try {
-		if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function')
-			window.dispatchEvent(new CustomEvent('zwrt-theme-change', { detail: { dark: isDark } }));
+		if (typeof window !== 'undefined' && window.localStorage && window.localStorage.getItem(THEME_STORAGE_KEY) === 'dark')
+			window.localStorage.removeItem(THEME_STORAGE_KEY);
 	} catch (e) {}
 }
 
 return baseclass.extend({
 	__init__: function() {
-		var self = this;
 		this.searchEntries = [];
 		this.searchSelected = 0;
 		this.searchDialog = null;
+		this._quickSearchBound = false;
+		this._navClickBound = false;
 
-		this.initThemeToggle();
+		enforceLightTheme();
 		this.initMobileDrawer();
+		this.initQuickSearch();
+		this.loadMenu();
+	},
 
-		ui.menu.load().then(function(tree) {
+	loadMenu: function() {
+		var self = this;
+		var p;
+		try {
+			p = ui.menu.load();
+		} catch (err) {
+			this.renderMenuError(err);
+			return;
+		}
+		Promise.resolve(p).then(function(tree) {
+			if (!tree || typeof tree !== 'object')
+				throw new Error('菜单数据为空');
 			self.render(tree);
+		}).catch(function(err) {
+			self.renderMenuError(err);
 		});
+	},
+
+	renderMenuError: function() {
+		var self = this;
+		var nav = document.querySelector('#zwrtMainMenu');
+		if (!nav)
+			return;
+		clearNode(nav);
+
+		var retryBtn = el('button', {
+			type: 'button',
+			'class': 'zwrt-nav-retry',
+			text: '重新加载'
+		});
+		retryBtn.addEventListener('click', function() {
+			retryBtn.disabled = true;
+			retryBtn.textContent = '正在加载…';
+			self.loadMenu();
+		});
+
+		nav.appendChild(el('div', { 'class': 'zwrt-nav-error', role: 'alert' }, [
+			el('p', { 'class': 'zwrt-nav-error-text', text: '菜单加载失败，请检查设备连接后重试。' }),
+			retryBtn
+		]));
 	},
 
 	render: function(tree) {
@@ -281,8 +302,6 @@ return baseclass.extend({
 			if (node)
 				this.renderTabMenu(node, url, 0);
 		}
-
-		this.initQuickSearch();
 	},
 
 	renderModeMenu: function(tree) {
@@ -402,10 +421,13 @@ return baseclass.extend({
 			nav.appendChild(groupEl);
 		}
 
-		nav.addEventListener('click', function(ev) {
-			if (ev.target && ev.target.closest && ev.target.closest('a'))
-				self.setDrawerOpen(false);
-		});
+		if (!this._navClickBound) {
+			this._navClickBound = true;
+			nav.addEventListener('click', function(ev) {
+				if (ev.target && ev.target.closest && ev.target.closest('a'))
+					self.setDrawerOpen(false);
+			});
+		}
 	},
 
 	renderBreadcrumb: function(modeNode, modeUrl) {
@@ -485,42 +507,46 @@ return baseclass.extend({
 
 	collectSearchEntries: function(modeNode, modeUrl) {
 		var entries = [];
-		var topItems = ui.menu.getChildren(modeNode);
+		var seen = Object.create(null);
 
-		for (var i = 0; i < topItems.length; i++) {
-			var item = topItems[i];
-			if (!item || !item.name || item.name === 'logout')
-				continue;
-			var topTitle = tr(item.title || item.name);
-			var iconKey = iconKeyForSlug(item.name);
-			var subItems = ui.menu.getChildren(item);
+		function pushEntry(title, groups, pathParts, iconKey) {
+			var fullPath = pathParts.join('/');
+			if (seen[fullPath])
+				return;
+			seen[fullPath] = true;
+			var groupLabel = groups.join(' / ');
+			entries.push({
+				title: title,
+				group: groupLabel,
+				path: fullPath,
+				url: buildUrl.apply(null, pathParts),
+				icon: iconKey,
+				searchText: (groups.join(' ') + ' ' + title + ' ' + pathParts.slice(1).join(' ')).toLowerCase()
+			});
+		}
 
-			if (!subItems.length) {
-				entries.push({
-					title: topTitle,
-					group: '',
-					path: modeUrl + '/' + item.name,
-					url: buildUrl(modeUrl, item.name),
-					icon: iconKey,
-					searchText: (topTitle + ' ' + item.name).toLowerCase()
-				});
-			} else {
-				for (var j = 0; j < subItems.length; j++) {
-					var sub = subItems[j];
-					if (!sub || !sub.name)
-						continue;
-					var subTitle = tr(sub.title || sub.name);
-					entries.push({
-						title: subTitle,
-						group: topTitle,
-						path: modeUrl + '/' + item.name + '/' + sub.name,
-						url: buildUrl(modeUrl, item.name, sub.name),
-						icon: iconKey,
-						searchText: (topTitle + ' ' + subTitle + ' ' + item.name + ' ' + sub.name).toLowerCase()
-					});
+		function walk(node, pathParts, groups, inheritedIcon) {
+			var children = ui.menu.getChildren(node);
+			for (var i = 0; i < children.length; i++) {
+				var item = children[i];
+				if (!item || !item.name || item.satisfied === false || item.name === 'logout')
+					continue;
+				var itemTitle = tr(item.title || item.name);
+				var iconKey = inheritedIcon || iconKeyForSlug(item.name);
+				var nextParts = pathParts.concat([ item.name ]);
+				var subItems = ui.menu.getChildren(item);
+
+				if (!subItems.length) {
+					pushEntry(itemTitle, groups, nextParts, iconKey);
+				} else {
+					if (groups.length >= 1)
+						pushEntry(itemTitle, groups, nextParts, iconKey);
+					walk(item, nextParts, groups.concat([ itemTitle ]), iconKey);
 				}
 			}
 		}
+
+		walk(modeNode, [ modeUrl ], [], '');
 
 		this.searchEntries = entries;
 		if (typeof window !== 'undefined')
@@ -528,6 +554,9 @@ return baseclass.extend({
 	},
 
 	initQuickSearch: function() {
+		if (this._quickSearchBound)
+			return;
+		this._quickSearchBound = true;
 		var self = this;
 		var trigger = document.querySelector('#zwrtQuickSearch');
 
@@ -674,35 +703,6 @@ return baseclass.extend({
 				self.setDrawerOpen(false);
 			}
 		});
-	},
-
-	initThemeToggle: function() {
-		var btn = document.querySelector('#zwrtThemeToggle');
-		if (!btn)
-			return;
-
-		function syncButton(dark) {
-			var label = dark ? '切换浅色模式' : '切换深色模式';
-			btn.title = label;
-			btn.setAttribute('aria-label', label);
-			clearNode(btn);
-			btn.appendChild(makeIcon(dark ? 'sun' : 'moon'));
-		}
-
-		syncButton(isDarkMode());
-
-		btn.addEventListener('click', function() {
-			var next = !isDarkMode();
-			applyGlobalTheme(next, true);
-			syncButton(next);
-		});
-
-		if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-			window.addEventListener('zwrt-theme-change', function(ev) {
-				var dark = (ev && ev.detail && typeof ev.detail.dark === 'boolean') ? ev.detail.dark : isDarkMode();
-				syncButton(dark);
-			});
-		}
 	},
 
 	setDrawerOpen: function(open) {

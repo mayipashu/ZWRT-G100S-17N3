@@ -8,8 +8,8 @@
 'require form';
 'require tools.widgets as widgets';
 
-var CSS_ID = 'zont-stylesheet-v50';
-var CSS_HREF = L.resource('zte-pon/zte-pon.css') + '?v=50';
+var CSS_ID = 'zont-stylesheet-v52';
+var CSS_HREF = L.resource('zte-pon/zte-pon.css') + '?v=52';
 
 function ensureCss() {
 	if (typeof document === 'undefined' || !document.getElementById || !document.head || document.getElementById(CSS_ID))
@@ -103,12 +103,51 @@ function autorateStandbyReason() {
 	return '';
 }
 
+function checkSqmBandwidth(sqm, smart) {
+	var cfg = sqm.config;
+	var auto = smart && uci.get('sqm-npu', 'wan', 'autorate') === '1' &&
+		sqm.autorate && sqm.autorate.running === true;
+	if (!Array.isArray(sqm.shapers))
+		throw new Error('未能读取智能流控的端口限速状态。');
+
+	function matches(direction, dynamicRate) {
+		var limit = Number(uci.get('sqm-npu', 'wan', direction) || 0);
+		var effective = cfg['effective_' + direction];
+		if (effective != null && effective !== limit) return false;
+		// Q0 has its own safety cap; only port shapers carry the WAN/LAN limits.
+		var ports = sqm.shapers.filter(function(sh) {
+			return sh.queue === 'port' && (sh.iface === cfg.wan_phys) === (direction === 'upload');
+		});
+		if (limit === 0) return ports.length === 0;
+		if (!cfg.wan_phys || !ports.length) return false;
+		return ports.every(function(sh) {
+			// A dynamic rate is valid only for the last verified base limit.
+			return sh.iface && sh.iface !== 'detached' && sh.applied !== false && sh.uncertain !== true &&
+				(sh.rate_kbps === limit || (auto && effective === limit && dynamicRate > 0 && sh.rate_kbps === dynamicRate));
+		});
+	}
+
+	if (!matches('upload', auto && sqm.autorate.ul_kbps) || !matches('download', auto && sqm.autorate.dl_kbps))
+		throw new Error('智能流控的实际带宽上限与已保存的设置不一致。');
+}
+
 function checkSqm(sqm) {
 	var enabled = uci.get('sqm-npu', 'wan', 'enabled') === '1';
 	var smart = String(uci.get('sqm-npu', 'wan', 'profile') || '').toLowerCase() !== 'balanced';
-	if (!sqm.available || !sqm.config || sqm.experimental_sqm !== (enabled ? 'Y' : 'N') ||
+	if (!sqm || sqm.available !== true || sqm.qos_available === false || sqm.classifier_available === false ||
+	    !sqm.config || sqm.experimental_sqm !== (enabled ? 'Y' : 'N') ||
 	    sqm.config.enabled !== (enabled && smart ? 1 : 0))
 		throw new Error('智能流控启用状态未能确认。');
+	var domRules = sqm.config.domain_rules;
+	var sigRules = sqm.config.sig_rules;
+	if (typeof sqm.queue_split !== 'boolean' ||
+	    typeof domRules !== 'number' || !Number.isInteger(domRules) || domRules < 0 ||
+	    typeof sigRules !== 'number' || !Number.isInteger(sigRules) || sigRules < 0)
+		throw new Error('智能流控分流状态未能确认。');
+	var expectedSplit = enabled && smart && (domRules + sigRules > 0);
+	if (sqm.queue_split !== expectedSplit)
+		throw new Error('智能流控分流状态与当前模式或规则不一致。');
+	if (enabled) checkSqmBandwidth(sqm, smart);
 }
 
 function parseJsonSafe(raw, fallback) {
@@ -153,7 +192,9 @@ function fetchNpuStatus() {
 function fetchSqmStatus() {
 	return fs.exec_direct(SQM, ['status'], 'json').then(function(res) {
 		var data = parseJsonSafe(res, null);
-		return data && data.available === true && data.config && Array.isArray(data.queues) ? data : {};
+		return data && data.available === true &&
+			data.qos_available !== false && data.classifier_available !== false &&
+			data.config && Array.isArray(data.queues) ? data : {};
 	}).catch(function() { return {}; });
 }
 
@@ -219,20 +260,78 @@ return view.extend({
 	wifi7Data: null,
 	formMap: null,
 	pendingSys: null,
+	sqmNeedsApply: false,
+	sqmRetryContainer: null,
 
 	load: function() {
 		ensureCss();
 		return Promise.all([
 			uci.load('sqm-npu'),
 			fetchNpuStatus(),
-			fetchWifi7()
+			fetchWifi7(),
+			fetchSqmStatus()
 		]).then(function(res) {
 			if (!uci.get('sqm-npu', 'wan'))
 				uci.add('sqm-npu', 'wan', 'wan');
 			return {
 				npu: res[1] || {},
-				wifi7: res[2]
+				wifi7: res[2],
+				sqm: res[3] || {}
 			};
+		});
+	},
+
+	buildSqmRetryBanner: function() {
+		if (!this.sqmNeedsApply)
+			return '';
+		return E('div', {
+			'class': 'alert-message warning',
+			'style': 'display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;border-radius:12px;'
+		}, [
+			E('span', {}, '智能流控配置已保存，但尚未确认生效，请重新应用。'),
+			E('button', {
+				'type': 'button',
+				'class': 'zont-btn-outline',
+				'disabled': (this.applying || this.wifi7Busy) ? 'disabled' : null,
+				'click': ui.createHandlerFn(this, 'retrySqmApply')
+			}, '重试应用智能流控')
+		]);
+	},
+
+	renderSqmRetryBanner: function() {
+		if (this.sqmRetryContainer)
+			dom.content(this.sqmRetryContainer, this.buildSqmRetryBanner());
+	},
+
+	retrySqmApply: function() {
+		if (this.applying || this.wifi7Busy) {
+			notify('warning', '另一项设置正在应用，请稍后再试。');
+			return Promise.resolve();
+		}
+		var self = this;
+		self.applying = true;
+		self.renderSqmRetryBanner();
+		return Promise.resolve().then(function() {
+			return runChecked(SQM, ['apply']);
+		}).then(function() {
+			return self.refreshStatus();
+		}).then(function() {
+			checkSqm(self.sqmData);
+			self.sqmNeedsApply = false;
+			notify('info', '已重新应用并核对运行状态：智能流控。');
+			var standbyReason = autorateStandbyReason();
+			if (standbyReason) notify('warning', standbyReason);
+		}).catch(function(err) {
+			self.sqmNeedsApply = true;
+			notify('error', '重试应用智能流控未完成。' + (err.message || String(err)));
+			return Promise.resolve().then(function() {
+				return self.refreshStatus();
+			}).catch(function() {});
+		}).finally(function() {
+			self.applying = false;
+			self.renderSqmRetryBanner();
+			if (ui.changes && typeof ui.changes.init === 'function')
+				return ui.changes.init();
 		});
 	},
 
@@ -418,6 +517,14 @@ return view.extend({
 		this.sqmData = (data && data.sqm) || {};
 		this.wifi7Data = (data && data.wifi7) || {};
 		this.pendingSys = {};
+		this.sqmNeedsApply = false;
+		if (this.sqmData && this.sqmData.available === true) {
+			try {
+				checkSqm(this.sqmData);
+			} catch (e) {
+				this.sqmNeedsApply = true;
+			}
+		}
 		// Keep a clean baseline of loaded system settings for unsaved edit diffs.
 		this.formStatus = this.npuData;
 
@@ -790,7 +897,8 @@ return view.extend({
 
 		return m.render().then(function(mapNode) {
 			self.wifi7Container = E('div', {}, [self.buildWifi7()]);
-			var nodes = [headerEl, self.wifi7Container];
+			self.sqmRetryContainer = E('div', {}, [self.buildSqmRetryBanner()]);
+			var nodes = [headerEl, self.wifi7Container, self.sqmRetryContainer];
 			if (unavailableNotice)
 				nodes.push(unavailableNotice);
 			nodes.push(mapNode);
@@ -815,6 +923,7 @@ return view.extend({
 		var self = this;
 		this.pendingSys = {};
 		self.applying = true;
+		self.renderSqmRetryBanner();
 		var applied = [];
 		var checks = [];
 		var changedSqm = false;
@@ -827,20 +936,30 @@ return view.extend({
 		}
 
 		// Commit only this map. A global apply would include unrelated pending changes.
-		return this.formMap.save().then(function() {
+		return Promise.resolve().then(function() {
+			return self.formMap.save();
+		}).then(function() {
 			return uci.changes();
 		}).then(function(changes) {
 			var ps = self.pendingSys;
 			if (changes && changes.firewall && changes.firewall.length &&
 			    (ps.offload !== undefined || ps.fullcone !== undefined))
 				throw new Error('防火墙另有待应用的修改，请先应用或撤销后再更改卸载和 NAT。');
-			changedSqm = !!(changes && changes['sqm-npu'] && changes['sqm-npu'].length);
-			if (changedSqm)
+			var hasPendingSqm = !!(changes && changes['sqm-npu'] && changes['sqm-npu'].length);
+			changedSqm = hasPendingSqm || !!self.sqmNeedsApply;
+			if (hasPendingSqm) {
 				return commitConfig('sqm-npu').then(function() {
+					self.sqmNeedsApply = true;
 					return runChecked(SQM, ['apply']);
 				}).then(function() {
 					applied.push('智能流控');
 				});
+			}
+			if (self.sqmNeedsApply) {
+				return runChecked(SQM, ['apply']).then(function() {
+					applied.push('智能流控');
+				});
+			}
 		}).then(function() {
 			// The firewall setters share a UCI package and must run serially.
 			var ps = self.pendingSys;
@@ -884,7 +1003,10 @@ return view.extend({
 				if (!check.matches(self.npuData.offload || {}, self.npuData.system || {}))
 					throw new Error(check.label + ' 回读与请求不符或状态不可用。');
 			});
-			if (changedSqm) checkSqm(self.sqmData);
+			if (changedSqm) {
+				checkSqm(self.sqmData);
+				self.sqmNeedsApply = false;
+			}
 			if (typeof (self.npuData.offload || {}).flow_offloading === 'boolean') self.formStatus = self.npuData;
 			return self.formMap.reset();
 		}).then(function() {
@@ -895,10 +1017,14 @@ return view.extend({
 			}
 		}).catch(function(err) {
 			notify('error', '保存或应用未完成，部分设置可能已写入。' + (err.message || String(err)));
-			return self.refreshStatus();
-		}).then(function() {
+			return Promise.resolve().then(function() {
+				return self.refreshStatus();
+			}).catch(function() {});
+		}).finally(function() {
 			self.applying = false;
-			return ui.changes.init();
+			self.renderSqmRetryBanner();
+			if (ui.changes && typeof ui.changes.init === 'function')
+				return ui.changes.init();
 		});
 	}
 });

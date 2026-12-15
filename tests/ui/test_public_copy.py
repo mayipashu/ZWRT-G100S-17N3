@@ -99,6 +99,7 @@ class PublicCopy(unittest.TestCase):
             "下联光口",
             "连接旧光猫或监控光终端",
             "开关与模式",
+            "GPON-SYM 2.5G 对称（中兴 FTTR 从机）",
             "透明桥接",
             "客户端隔离",
             "光模块状态",

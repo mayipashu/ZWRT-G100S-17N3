@@ -8,8 +8,8 @@
 	--zp-card-elev: #ffffff;
 	--zp-ink: #141d31;
 	--zp-ink-2: #43516a;
-	--zp-muted: #617188;
-	--zp-faint: #6a7b93;
+	--zp-muted: #586880;
+	--zp-faint: #5b6b82;
 	--zp-border: #e3e9f2;
 	--zp-border-strong: #ced8e6;
 	--zp-line: #e9eef4;
@@ -25,7 +25,7 @@
 	--zp-2g5: #1464f7;
 	--zp-2g5-soft: #eaf4ff;
 	--zp-2g5-border: #c2d7ff;
-	--zp-ok: #008d69;
+	--zp-ok: #007a5a;
 	--zp-ok-dot: #0ec18c;
 	--zp-ok-soft: #e0f8f1;
 	--zp-ok-border: #b3ebd9;
@@ -66,104 +66,6 @@
 
 .zont-page *, .zont-page *::before, .zont-page *::after {
 	box-sizing: border-box;
-}
-
-@media (prefers-color-scheme: dark) {
-	:root:not(.light) body:not([theme="light"]) .zont-page {
-		color-scheme: dark;
-		--zp-canvas: #0d121c;
-		--zp-card: #161f2e;
-		--zp-card-elev: #1b2638;
-		--zp-ink: #f2f6ff;
-		--zp-ink-2: #c1cce0;
-		--zp-muted: #a1afc5;
-		--zp-faint: #95a6bf;
-		--zp-border: #263448;
-		--zp-border-strong: #354762;
-		--zp-line: #293749;
-		--zp-subtle: #1e2a3d;
-		--zp-hover: #1f3047;
-		--zp-muted-bg: #263448;
-		--zp-primary: #74aaff;
-		--zp-primary-hover: #90bdff;
-		--zp-primary-soft: #1c3559;
-		--zp-primary-border: #2e5084;
-		--zp-accent: #2271f6;
-		--zp-accent-fg: #ffffff;
-		--zp-2g5: #569cff;
-		--zp-2g5-soft: #152c4f;
-		--zp-2g5-border: #2c4e7e;
-		--zp-ok: #43d8b0;
-		--zp-ok-dot: #21d1ae;
-		--zp-ok-soft: #113d39;
-		--zp-ok-border: #1e5e56;
-		--zp-warn: #ffc06b;
-		--zp-warn-dot: #f5b041;
-		--zp-warn-soft: #362815;
-		--zp-warn-border: #5c4320;
-		--zp-err: #ff858d;
-		--zp-err-dot: #f25f68;
-		--zp-err-soft: #3a1a22;
-		--zp-err-border: #662d3a;
-		--zp-info: #74aaff;
-		--zp-info-soft: #1c3559;
-		--zp-info-border: #2e5084;
-		--zp-violet: #b09cff;
-		--zp-violet-soft: #261f47;
-		--zp-violet-border: #403573;
-		--zp-shadow: none;
-		--zp-shadow-sm: none;
-	}
-}
-
-:root.dark .zont-page,
-html.dark .zont-page,
-body[theme="dark"] .zont-page,
-body[data-theme="dark"] .zont-page,
-[data-darkmode="true"] .zont-page {
-	color-scheme: dark;
-	--zp-canvas: #0d121c;
-	--zp-card: #161f2e;
-	--zp-card-elev: #1b2638;
-	--zp-ink: #f2f6ff;
-	--zp-ink-2: #c1cce0;
-	--zp-muted: #a1afc5;
-	--zp-faint: #95a6bf;
-	--zp-border: #263448;
-	--zp-border-strong: #354762;
-	--zp-line: #293749;
-	--zp-subtle: #1e2a3d;
-	--zp-hover: #1f3047;
-	--zp-muted-bg: #263448;
-	--zp-primary: #74aaff;
-	--zp-primary-hover: #90bdff;
-	--zp-primary-soft: #1c3559;
-	--zp-primary-border: #2e5084;
-	--zp-accent: #2271f6;
-	--zp-accent-fg: #ffffff;
-	--zp-2g5: #569cff;
-	--zp-2g5-soft: #152c4f;
-	--zp-2g5-border: #2c4e7e;
-	--zp-ok: #43d8b0;
-	--zp-ok-dot: #21d1ae;
-	--zp-ok-soft: #113d39;
-	--zp-ok-border: #1e5e56;
-	--zp-warn: #ffc06b;
-	--zp-warn-dot: #f5b041;
-	--zp-warn-soft: #362815;
-	--zp-warn-border: #5c4320;
-	--zp-err: #ff858d;
-	--zp-err-dot: #f25f68;
-	--zp-err-soft: #3a1a22;
-	--zp-err-border: #662d3a;
-	--zp-info: #74aaff;
-	--zp-info-soft: #1c3559;
-	--zp-info-border: #2e5084;
-	--zp-violet: #b09cff;
-	--zp-violet-soft: #261f47;
-	--zp-violet-border: #403573;
-	--zp-shadow: none;
-	--zp-shadow-sm: none;
 }
 
 .zont-page button:focus-visible,
@@ -258,6 +160,8 @@ body[data-theme="dark"] .zont-page,
 	font-size: 13px !important;
 	line-height: 1.5 !important;
 	box-shadow: none !important;
+	overflow-wrap: anywhere;
+	word-break: break-word;
 }
 
 .zont-page .alert-message.error {
@@ -498,9 +402,8 @@ body[data-theme="dark"] .zont-page,
 	font-weight: 550;
 	color: var(--zp-muted);
 	line-height: 1.35;
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
+	white-space: normal;
+	overflow-wrap: anywhere;
 }
 
 .zont-kpi-val {
@@ -510,9 +413,8 @@ body[data-theme="dark"] .zont-page,
 	color: var(--zp-ink);
 	font-variant-numeric: tabular-nums;
 	line-height: 1.25;
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
+	white-space: normal;
+	overflow-wrap: anywhere;
 }
 
 .zont-kpi-val.is-md { font-size: 15px; }
@@ -521,9 +423,8 @@ body[data-theme="dark"] .zont-page,
 	font-size: 12px;
 	color: var(--zp-muted);
 	line-height: 1.4;
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
+	white-space: normal;
+	overflow-wrap: anywhere;
 }
 
 /* Fact / Feature Toggle Cards (used by Wi-Fi 7 MRU/MLO switches) */
@@ -555,6 +456,8 @@ body[data-theme="dark"] .zont-page,
 	font-size: 12.5px;
 	line-height: 1.55;
 	color: var(--zp-ink-2);
+	overflow-wrap: anywhere;
+	word-break: break-word;
 }
 
 .zont-fact .cbi-section-descr {
@@ -562,6 +465,8 @@ body[data-theme="dark"] .zont-page,
 	font-size: 12px !important;
 	line-height: 1.5 !important;
 	margin: 2px 0 0 !important;
+	overflow-wrap: anywhere;
+	word-break: break-word;
 }
 
 .zont-fact-label {
@@ -569,9 +474,12 @@ body[data-theme="dark"] .zont-page,
 	font-weight: 620;
 	color: var(--zp-ink);
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	justify-content: space-between;
-	gap: 10px;
+	gap: 8px 10px;
+	min-width: 0;
+	overflow-wrap: anywhere;
 }
 
 .zont-fact-val {
@@ -580,6 +488,8 @@ body[data-theme="dark"] .zont-page,
 	font-weight: 600;
 	color: var(--zp-ink);
 	font-variant-numeric: tabular-nums;
+	overflow-wrap: anywhere;
+	word-break: break-word;
 }
 
 /* Rear Chassis Port Matrix (kept for backward compatibility) */
@@ -765,9 +675,10 @@ body[data-theme="dark"] .zont-page,
 	font-weight: 650;
 	color: var(--zp-ink);
 	font-variant-numeric: tabular-nums;
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
+	line-height: 1.3;
+	white-space: normal;
+	overflow-wrap: anywhere;
+	word-break: break-word;
 }
 
 .zont-ruler-wrap {
@@ -1017,6 +928,13 @@ body[data-theme="dark"] .zont-page,
 	padding-bottom: 12px;
 	border-bottom: 1px solid var(--zp-line);
 	overflow-x: auto;
+	-webkit-overflow-scrolling: touch;
+	scrollbar-width: thin;
+	background:
+		linear-gradient(90deg, var(--zp-card) 30%, rgba(255, 255, 255, 0)) left center / 24px 100% no-repeat local,
+		linear-gradient(270deg, var(--zp-card) 30%, rgba(255, 255, 255, 0)) right center / 24px 100% no-repeat local,
+		radial-gradient(farthest-side at 0 50%, rgba(20, 29, 49, 0.14), rgba(20, 29, 49, 0)) left center / 10px 100% no-repeat scroll,
+		radial-gradient(farthest-side at 100% 50%, rgba(20, 29, 49, 0.14), rgba(20, 29, 49, 0)) right center / 10px 100% no-repeat scroll;
 }
 
 .zont-inner-tab {
@@ -1485,7 +1403,12 @@ body[data-theme="dark"] .zont-page,
 	border-radius: var(--zp-radius) !important;
 	border: 1px solid var(--zp-border) !important;
 	box-shadow: var(--zp-shadow) !important;
-	overflow: hidden;
+	overflow: visible;
+}
+
+.zont-page .cbi-section:has(.cbi-dropdown[open]) {
+	position: relative;
+	z-index: 50;
 }
 
 .zont-page .cbi-section > h3,
@@ -1498,6 +1421,7 @@ body[data-theme="dark"] .zont-page,
 	color: var(--zp-ink) !important;
 	background: transparent !important;
 	border-bottom: 1px solid var(--zp-line) !important;
+	border-radius: var(--zp-radius) var(--zp-radius) 0 0;
 }
 
 .zont-page .cbi-section > .cbi-section-descr {
@@ -1527,7 +1451,7 @@ body[data-theme="dark"] .zont-page,
 	list-style: none !important;
 	border: 0 !important;
 	border-bottom: 1px solid var(--zp-line) !important;
-	border-radius: 0 !important;
+	border-radius: var(--zp-radius) var(--zp-radius) 0 0 !important;
 	box-shadow: none !important;
 	background: transparent !important;
 	padding: 16px 24px 14px !important;
@@ -1660,6 +1584,13 @@ body[data-theme="dark"] .zont-page,
 	width: auto !important;
 	margin-left: 0 !important;
 	color: var(--zp-ink-2);
+	overflow-wrap: anywhere;
+}
+
+.zont-page .cbi-value-field.cbi-dropdown-open,
+.zont-page .cbi-value:has(.cbi-dropdown[open]) {
+	position: relative;
+	z-index: 50;
 }
 
 .zont-page .cbi-value-description {
@@ -1667,6 +1598,8 @@ body[data-theme="dark"] .zont-page,
 	font-size: 12.5px !important;
 	line-height: 1.55 !important;
 	margin-top: 6px !important;
+	overflow-wrap: anywhere;
+	word-break: break-word;
 }
 
 /* Crisp Form Controls */
@@ -1723,19 +1656,57 @@ body[data-theme="dark"] .zont-page,
 	cursor: not-allowed;
 }
 
-.zont-page .cbi-dropdown {
+.zont-page .cbi-dropdown:not(.btn):not(.cbi-button) {
 	border-radius: 10px !important;
-	border-color: var(--zp-border) !important;
+	border: 1px solid var(--zp-border) !important;
 	background: var(--zp-subtle) !important;
 	color: var(--zp-ink) !important;
 	box-shadow: none !important;
+	vertical-align: middle;
 }
 
-.zont-page .cbi-dropdown:focus,
-.zont-page .cbi-dropdown[open] {
+.zont-page .cbi-value-field .cbi-dropdown:not(.btn):not(.cbi-button) {
+	width: min(380px, 100%);
+	max-width: 100%;
+	min-width: 0;
+	min-height: 38px;
+}
+
+.zont-page .cbi-dropdown:not(.btn):not(.cbi-button):hover {
+	border-color: var(--zp-border-strong) !important;
+	background: var(--zp-card) !important;
+}
+
+.zont-page .cbi-dropdown:not(.btn):not(.cbi-button):focus,
+.zont-page .cbi-dropdown:not(.btn):not(.cbi-button)[open] {
 	border-color: var(--zp-primary) !important;
 	background: var(--zp-card) !important;
 	box-shadow: 0 0 0 3px var(--zp-primary-soft) !important;
+}
+
+.zont-page .cbi-dropdown.cbi-button,
+.zont-page .cbi-dropdown.btn {
+	padding: 0 !important;
+}
+
+.zont-page .cbi-dropdown[open] > ul.dropdown {
+	background: var(--zp-card);
+	border-color: var(--zp-border);
+	color: var(--zp-ink);
+}
+
+.zont-page .cbi-value-field .cbi-dropdown[open] > ul.dropdown > li input[type="text"],
+.zont-page .cbi-dropdown[open] > ul.dropdown > li input[type="text"],
+.zont-page .cbi-dropdown > ul > li .create-item-input {
+	width: 100%;
+	min-width: 0;
+	max-width: 100%;
+	min-height: 30px;
+	padding: 4px 8px !important;
+	border-radius: 7px !important;
+	font-size: 13px !important;
+	line-height: 1.35 !important;
+	flex: 1 1 auto;
 }
 
 .zont-page .cbi-value-field input[type="checkbox"],
@@ -1855,6 +1826,8 @@ body[data-theme="dark"] .zont-page,
 	align-items: center;
 	gap: 9px;
 	min-width: 0;
+	overflow-wrap: anywhere;
+	word-break: break-word;
 }
 
 .ont_olt_status_bar .zont-dot {
@@ -2000,6 +1973,8 @@ body[data-theme="dark"] .zont-page,
 	color: var(--zp-ink-2);
 	font-size: 13px;
 	line-height: 1.5;
+	overflow-wrap: anywhere;
+	word-break: break-word;
 }
 
 .ont_olt_notice.is-warn {
@@ -2052,12 +2027,20 @@ body[data-theme="dark"] .zont-page,
 }
 
 @media (max-width: 520px) {
+	.zont-opt-hero,
 	.zont-kpi-grid, .zont-kpi-grid.cols-3, .zont-kpi-grid.cols-5, .zont-kpi-grid.cols-6 {
 		grid-template-columns: 1fr;
+	}
+	.zont-kpi-val { font-size: 17px; }
+	.zont-ruler-head,
+	.zont-spark-head,
+	.zont-kv-row {
+		flex-wrap: wrap;
+		gap: 4px 12px;
 	}
 	.zont-action-item { flex-direction: column; align-items: flex-start; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-	.zont-page * { transition: none !important; }
+	.zont-page * { transition-duration: 0.01ms !important; }
 }

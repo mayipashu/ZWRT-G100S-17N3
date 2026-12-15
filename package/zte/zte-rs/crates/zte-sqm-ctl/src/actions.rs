@@ -5,13 +5,16 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::os::raw::c_void;
+use std::path::Path;
 
-use zte_sys::libc_ffi::{copy_str_to_buf, cstr_from_buf, ENOENT};
+use zte_sqm_engine::oaf_db::custom::build_staged_sqm_cmds_with_root;
+use zte_sys::libc_ffi::{copy_str_to_buf, cstr_from_buf, EINVAL, EIO, ENOENT};
 use zte_sys::uapi_npu::{
     zte_npu_client_req, zte_npu_clients_resp, zte_npu_qos_op_req, zte_npu_qos_status,
-    ZTE_NPU_CTL_IOC_GET_CLIENTS, ZTE_NPU_CTL_IOC_GET_QOS_STATUS, ZTE_NPU_CTL_IOC_QOS_OP,
-    ZTE_NPU_CTL_IOC_SET_CLIENT, ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS, ZTE_NPU_CTL_MAX_CLIENTS,
-    ZTE_NPU_CTL_VERSION, ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED, ZTE_NPU_QOS_F_POLICE_ENABLED,
+    zte_npu_sqm_snap_req, ZTE_NPU_CTL_IOC_GET_CLIENTS, ZTE_NPU_CTL_IOC_GET_QOS_STATUS,
+    ZTE_NPU_CTL_IOC_QOS_OP, ZTE_NPU_CTL_IOC_SET_CLIENT, ZTE_NPU_CTL_IOC_SQM_SNAP,
+    ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS, ZTE_NPU_CTL_MAX_CLIENTS, ZTE_NPU_CTL_VERSION,
+    ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED, ZTE_NPU_QOS_F_POLICE_ENABLED, ZTE_NPU_QOS_F_QUEUE_SPLIT,
     ZTE_NPU_QOS_F_SQM_ENABLED, ZTE_NPU_QOS_MAX_SCHEDS, ZTE_NPU_QOS_MAX_SHAPERS,
     ZTE_NPU_QOS_OP_CLEAR_SCHED, ZTE_NPU_QOS_OP_CLEAR_SHAPER, ZTE_NPU_QOS_OP_SET_FLAGS,
     ZTE_NPU_QOS_OP_SET_SCHED, ZTE_NPU_QOS_OP_SET_SHAPER,
@@ -19,13 +22,14 @@ use zte_sys::uapi_npu::{
 
 use crate::hist::{hist_load_uci_cfg, hist_lock_acquire, SQM_HIST_FLAG_PATH};
 use crate::io_adapter::{
-    box_zeroed, errno_desc, secure_zero, write_atomic, write_small_file, CtlIo,
+    acquire_policy_lock, box_zeroed, errno_desc, secure_zero, write_atomic, write_small_file,
+    CtlIo,
 };
 use crate::json_views::{
     load_arp_table, load_dhcp_leases, load_ipv6_neigh, AUTORATE_STATE_PATH, SQM_UCI_PATH,
 };
 use crate::limits_cmd::cmd_hist_flush;
-use crate::oaf::oaf_build_sqm_cmds;
+use crate::oaf::{oaf_build_sqm_cmds, oaf_error_to_errno};
 use crate::parse::{format_mac_str, parse_mac_str, parse_weights_str, valid_ifname};
 use crate::policy::{
     append_mac_nft_set_elements, build_apply_kcmd_prefix, build_autorate_args_content,
@@ -41,7 +45,212 @@ use crate::uci::UciDoc;
 const AUTORATE_ARGS_PATH: &str = "/var/run/sqm-npu-autorate.args";
 const MAC_GUARD_FLAG_PATH: &str = "/var/run/sqm-npu-mac-guard.enable";
 const MAC_GUARD_STATE_PATH: &str = "/var/run/sqm-npu-mac-pol.state";
+pub(crate) const EFFECTIVE_POLICY_PATH: &str = "/var/run/sqm-npu-effective.uci";
 const DNSMASQ_SET_PATH: &str = "/tmp/dnsmasq.d/sqm-npu-sets.conf";
+
+fn read_qos_status(io: &dyn CtlIo) -> Result<Box<zte_npu_qos_status>, i32> {
+    let mut qst = box_zeroed::<zte_npu_qos_status>();
+    qst.version = ZTE_NPU_CTL_VERSION;
+    io.ctl_call(
+        ZTE_NPU_CTL_IOC_GET_QOS_STATUS,
+        &mut *qst as *mut _ as *mut c_void,
+        false,
+    )?;
+    Ok(qst)
+}
+
+fn read_sqm_snap(io: &dyn CtlIo) -> Result<Box<zte_npu_sqm_snap_req>, i32> {
+    let mut snap = box_zeroed::<zte_npu_sqm_snap_req>();
+    snap.version = ZTE_NPU_CTL_VERSION;
+    io.ctl_call(
+        ZTE_NPU_CTL_IOC_SQM_SNAP,
+        &mut *snap as *mut _ as *mut c_void,
+        false,
+    )?;
+    Ok(snap)
+}
+
+fn read_queue_split(io: &dyn CtlIo) -> Result<bool, i32> {
+    Ok(read_qos_status(io)?.flags & ZTE_NPU_QOS_F_QUEUE_SPLIT != 0)
+}
+
+fn set_queue_split(io: &dyn CtlIo, enabled: bool) -> Result<(), i32> {
+    let mut fl = zte_npu_qos_op_req {
+        version: ZTE_NPU_CTL_VERSION,
+        op: ZTE_NPU_QOS_OP_SET_FLAGS,
+        flags_mask: ZTE_NPU_QOS_F_QUEUE_SPLIT,
+        flags_val: if enabled { ZTE_NPU_QOS_F_QUEUE_SPLIT } else { 0 },
+        ..Default::default()
+    };
+    io.ctl_call(
+        ZTE_NPU_CTL_IOC_QOS_OP,
+        &mut fl as *mut _ as *mut c_void,
+        true,
+    )?;
+    if read_queue_split(io)? != enabled {
+        io.write_stderr("sqm-npu-ctl: queue_split readback mismatch\n");
+        return Err(EIO);
+    }
+    Ok(())
+}
+
+fn replace_oaf_rules(io: &dyn CtlIo, cmds: &str, has_rules: bool) -> Result<(), i32> {
+    // The kernel only supports abort before commit. Keep the old rules live
+    // until the new split flag has been written and read back successfully.
+    let stage = cmds.strip_suffix("oaf commit\n").ok_or(EINVAL)?;
+    let old_split = read_queue_split(io)?;
+    let _ = read_sqm_snap(io)?;
+    io.sqm_cmd(stage)?;
+    let commit = set_queue_split(io, has_rules).and_then(|_| io.sqm_cmd("oaf commit\n"));
+    if let Err(e) = commit {
+        if io.sqm_cmd("oaf abort\n").is_err() {
+            io.write_stderr("sqm-npu-ctl: OAF abort failed\n");
+        }
+        if read_queue_split(io) != Ok(old_split) && set_queue_split(io, old_split).is_err() {
+            io.write_stderr("sqm-npu-ctl: queue_split rollback failed\n");
+        }
+        return Err(e);
+    }
+
+    let snap = read_sqm_snap(io)?;
+    let active = snap.domain_rules != 0 || snap.sig_rules != 0;
+    if active != has_rules || read_queue_split(io)? != active {
+        // Commit is irreversible. Align the flag with the actual live table.
+        io.write_stderr("sqm-npu-ctl: OAF post-commit readback mismatch\n");
+        set_queue_split(io, active)?;
+        return Err(EIO);
+    }
+    Ok(())
+}
+
+fn verify_applied_state(io: &dyn CtlIo, expect_smart: bool, expect_split: bool) -> bool {
+    let qst = match read_qos_status(io) {
+        Ok(q) => q,
+        Err(e) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: apply readback qos status failed: {}\n",
+                errno_desc(e)
+            ));
+            return false;
+        }
+    };
+    let snap = match read_sqm_snap(io) {
+        Ok(s) => s,
+        Err(e) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: apply readback classifier snapshot failed: {}\n",
+                errno_desc(e)
+            ));
+            return false;
+        }
+    };
+    let hw_ok = (qst.flags & ZTE_NPU_QOS_F_SQM_ENABLED) != 0
+        && (qst.flags & ZTE_NPU_QOS_F_POLICE_ENABLED) != 0
+        && ((qst.flags & ZTE_NPU_QOS_F_QUEUE_SPLIT) != 0) == expect_split;
+    if !hw_ok {
+        io.write_stderr(&format!(
+            "sqm-npu-ctl: apply hardware flags readback mismatch (flags=0x{:x}, expect_split={})\n",
+            qst.flags, expect_split
+        ));
+        return false;
+    }
+    let cls_enabled = snap.enabled != 0;
+    let cls_rules = snap.domain_rules.saturating_add(snap.sig_rules) > 0;
+    if cls_enabled != expect_smart || cls_rules != expect_split {
+        io.write_stderr(&format!(
+            "sqm-npu-ctl: apply classifier readback mismatch (enabled={}, expect_smart={}, domains={}, sigs={}, expect_split={})\n",
+            cls_enabled, expect_smart, snap.domain_rules, snap.sig_rules, expect_split
+        ));
+        return false;
+    }
+    true
+}
+
+fn verify_stopped_state(io: &dyn CtlIo) -> bool {
+    let qst = match read_qos_status(io) {
+        Ok(q) => q,
+        Err(e) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: stop readback qos status failed: {}\n",
+                errno_desc(e)
+            ));
+            return false;
+        }
+    };
+    let snap = match read_sqm_snap(io) {
+        Ok(s) => s,
+        Err(e) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: stop readback classifier snapshot failed: {}\n",
+                errno_desc(e)
+            ));
+            return false;
+        }
+    };
+    let active_mask =
+        ZTE_NPU_QOS_F_SQM_ENABLED | ZTE_NPU_QOS_F_POLICE_ENABLED | ZTE_NPU_QOS_F_QUEUE_SPLIT;
+    if (qst.flags & active_mask) != 0
+        || snap.enabled != 0
+        || qst.shaper_count != 0
+        || qst.sched_count != 0
+    {
+        io.write_stderr(&format!(
+            "sqm-npu-ctl: stop readback mismatch (flags=0x{:x}, classifier_enabled={}, shapers={}, schedulers={})\n",
+            qst.flags, snap.enabled, qst.shaper_count, qst.sched_count
+        ));
+        return false;
+    }
+    true
+}
+
+fn clear_staged_qos_ports(io: &dyn CtlIo, wan_phys: &str, lan_ports: &[String]) {
+    if !wan_phys.is_empty() {
+        let mut rop = zte_npu_qos_op_req {
+            version: ZTE_NPU_CTL_VERSION,
+            op: ZTE_NPU_QOS_OP_CLEAR_SHAPER,
+            queue: 8,
+            ..Default::default()
+        };
+        copy_str_to_buf(&mut rop.ifname, wan_phys);
+        let _ = io.ctl_call(
+            ZTE_NPU_CTL_IOC_QOS_OP,
+            &mut rop as *mut _ as *mut c_void,
+            true,
+        );
+        rop.queue = 0;
+        let _ = io.ctl_call(
+            ZTE_NPU_CTL_IOC_QOS_OP,
+            &mut rop as *mut _ as *mut c_void,
+            true,
+        );
+        rop.op = ZTE_NPU_QOS_OP_CLEAR_SCHED;
+        let _ = io.ctl_call(
+            ZTE_NPU_CTL_IOC_QOS_OP,
+            &mut rop as *mut _ as *mut c_void,
+            true,
+        );
+    }
+    for lp in lan_ports {
+        let mut rop = zte_npu_qos_op_req {
+            version: ZTE_NPU_CTL_VERSION,
+            op: ZTE_NPU_QOS_OP_CLEAR_SHAPER,
+            queue: 8,
+            ..Default::default()
+        };
+        copy_str_to_buf(&mut rop.ifname, lp);
+        let _ = io.ctl_call(
+            ZTE_NPU_CTL_IOC_QOS_OP,
+            &mut rop as *mut _ as *mut c_void,
+            true,
+        );
+        rop.op = ZTE_NPU_QOS_OP_CLEAR_SCHED;
+        let _ = io.ctl_call(
+            ZTE_NPU_CTL_IOC_QOS_OP,
+            &mut rop as *mut _ as *mut c_void,
+            true,
+        );
+    }
+}
 
 fn reconcile_orphan_mac_policers(io: &dyn CtlIo, doc: &UciDoc, skip_macs: &[[u8; 6]]) {
     let mut resp = box_zeroed::<zte_npu_clients_resp>();
@@ -166,21 +375,88 @@ fn sync_mac_policy_collect_and_apply_policers(
     reconcile_orphan_mac_policers(io, doc, &skip_macs);
 }
 
+// The caller holds the policy lock. Keep the last verified WAN and scheduled
+// policies verbatim: copying /etc/config here could revive a failed Apply.
+pub(crate) fn update_effective_host_limit(
+    io: &dyn CtlIo,
+    mac: Option<&[u8; 6]>,
+    replacement: &str,
+) -> Result<(), i32> {
+    let path = io.resolve_path(EFFECTIVE_POLICY_PATH);
+    let raw = match UciDoc::read_text(&path) {
+        Ok(raw) => raw,
+        Err(ENOENT) => return Ok(()), // Sync already falls back to committed UCI.
+        Err(e) => return Err(e),
+    };
+    let mut updated = String::with_capacity(raw.len());
+    let mut lines = raw.split_inclusive('\n').peekable();
+    while let Some(first) = lines.next() {
+        let mut block = first.to_owned();
+        while let Some(line) = lines.next_if(|l| l.split_whitespace().next() != Some("config")) {
+            block.push_str(line);
+        }
+        let remove = UciDoc::parse(&block).secs.iter().any(|s| {
+            s.stype == "host_limit"
+                && (mac.is_none() || parse_mac_str(s.get("mac", "")).as_ref() == mac)
+        });
+        if !remove {
+            updated.push_str(&block);
+        }
+    }
+    if !replacement.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(replacement);
+    write_atomic(&path, updated.as_bytes(), false)
+}
+
 pub fn sync_mac_policy_runtime(
     io: &dyn CtlIo,
     opt_doc: Option<&UciDoc>,
     force_apply: bool,
 ) -> i32 {
+    let _lock = match acquire_policy_lock(io) {
+        Ok(g) => g,
+        Err(e) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: acquire policy writer lock failed: {}\n",
+                errno_desc(e)
+            ));
+            return 1;
+        }
+    };
+    // An unsuccessful Apply can leave newer, unverified intent in /etc/config.
+    // Never replace a restored runtime policy with that intent during a timer tick.
     let owned_doc;
-    let doc = match opt_doc {
-        Some(d) => d,
-        None => match UciDoc::load(io, SQM_UCI_PATH) {
-            Ok(d) => {
-                owned_doc = d;
-                &owned_doc
-            }
-            Err(_) => return 0,
+    let doc = match UciDoc::load(io, EFFECTIVE_POLICY_PATH) {
+        Ok(d) => {
+            owned_doc = d;
+            &owned_doc
+        }
+        Err(ENOENT) => match opt_doc {
+            Some(d) => d,
+            None => match UciDoc::load(io, SQM_UCI_PATH) {
+                Ok(d) => {
+                    owned_doc = d;
+                    &owned_doc
+                }
+                Err(ENOENT) => return 0,
+                Err(e) => {
+                    io.write_stderr(&format!(
+                        "sqm-npu-ctl: failed to read {SQM_UCI_PATH}: {}\n",
+                        errno_desc(e)
+                    ));
+                    return 1;
+                }
+            },
         },
+        Err(e) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: failed to read {EFFECTIVE_POLICY_PATH}: {}\n",
+                errno_desc(e)
+            ));
+            return 1;
+        }
     };
 
     let (tz_min, lt) = io.tz_offset_minutes();
@@ -308,47 +584,90 @@ fn sync_dnsmasq_sets(io: &dyn CtlIo, enable_dns: bool, dnsmasq_rules: Option<&st
 }
 
 pub fn cmd_oaf_reload(io: &dyn CtlIo) -> i32 {
-    let mut sq_enabled = false;
-    let mut is_smart = false;
-    let mut en_builtin = false;
-    let mut en_custom = false;
-    let mut en_dns = false;
-
-    if let Ok(doc) = UciDoc::load(io, SQM_UCI_PATH) {
-        if let Some(wan) = doc.find_named(Some("wan"), Some("wan")) {
-            sq_enabled = wan.get_bool("enabled", false);
-            is_smart = sq_enabled && !wan.get("profile", "smart").eq_ignore_ascii_case("balanced");
-            if is_smart {
-                en_builtin = wan.get_bool("enable_oaf_sigs", true);
-                en_custom = wan.get_bool("enable_custom_oaf", true);
-                en_dns = wan.get_bool("enable_dns_sets", true);
-            }
+    let _lock = match acquire_policy_lock(io) {
+        Ok(g) => g,
+        Err(e) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: acquire policy writer lock failed: {}\n",
+                errno_desc(e)
+            ));
+            return 1;
         }
-    }
+    };
+    cmd_oaf_reload_locked(io)
+}
 
-    if !sq_enabled || !is_smart {
+fn cmd_oaf_reload_locked(io: &dyn CtlIo) -> i32 {
+    let doc = match UciDoc::load(io, SQM_UCI_PATH) {
+        Ok(d) => d,
+        Err(ENOENT) => UciDoc::default(),
+        Err(e) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: failed to read {SQM_UCI_PATH}: {}\n",
+                errno_desc(e)
+            ));
+            return 1;
+        }
+    };
+    let smart = doc.find_named(Some("wan"), Some("wan")).filter(|wan| {
+        wan.get_bool("enabled", false)
+            && !wan.get("profile", "smart").eq_ignore_ascii_case("balanced")
+    });
+    let Some(wan) = smart else {
+        if let Err(e) = replace_oaf_rules(io, "oaf begin\noaf commit\n", false) {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: clear OAF rules and queue_split failed: {}\n",
+                errno_desc(e)
+            ));
+            return 1;
+        }
+        // Refresh the display catalog without activating any custom rules.
         let mut dummy = String::new();
         let _ = oaf_build_sqm_cmds(io, None, false, None, true, &mut dummy, None);
-        let _ = io.sqm_cmd("domain clear\nsig clear\n");
+        unsafe { secure_zero(dummy.as_bytes_mut()) };
         sync_dnsmasq_sets(io, false, None);
         return 0;
-    }
+    };
 
-    let mut cmds = String::with_capacity(4096);
-    let mut dns = String::with_capacity(2048);
-    let mut rc = oaf_build_sqm_cmds(io, None, en_builtin, None, en_custom, &mut cmds, Some(&mut dns));
-    if rc.is_ok() && !cmds.is_empty() {
-        rc = io.sqm_cmd(&cmds).map(|_| Default::default());
+    let root = io.root_prefix().map(Path::new);
+    let mut built = match build_staged_sqm_cmds_with_root(
+        root,
+        None,
+        wan.get_bool("enable_oaf_sigs", true),
+        None,
+        wan.get_bool("enable_custom_oaf", true),
+        false, // Do not publish the candidate app catalog before commit.
+    ) {
+        Ok(built) => built,
+        Err(e) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: OAF rule build failed: {}\n",
+                errno_desc(oaf_error_to_errno(e))
+            ));
+            return 1;
+        }
+    };
+    let stats = &built.stats;
+    let has_rules = stats.db_domains != 0
+        || stats.db_sigs != 0
+        || stats.custom_domains != 0
+        || stats.custom_sigs != 0;
+    let result = replace_oaf_rules(io, &built.cmd_text, has_rules);
+    unsafe { secure_zero(built.cmd_text.as_bytes_mut()) };
+    if let Err(e) = result {
+        io.write_stderr(&format!(
+            "sqm-npu-ctl: staged OAF reload and queue_split failed: {}\n",
+            errno_desc(e)
+        ));
+        return 1;
     }
-    if rc.is_ok() {
-        sync_dnsmasq_sets(io, en_dns, Some(&dns));
-    }
-    unsafe { secure_zero(cmds.as_bytes_mut()) };
-    if rc.is_ok() {
-        0
-    } else {
-        1
-    }
+    built.catalog.save_tmpfs(root);
+    sync_dnsmasq_sets(
+        io,
+        wan.get_bool("enable_dns_sets", true),
+        Some(&built.dnsmasq_text),
+    );
+    0
 }
 
 fn reapply_saved_host_limits(io: &dyn CtlIo, doc: &UciDoc) {
@@ -408,6 +727,22 @@ fn reapply_saved_host_limits(io: &dyn CtlIo, doc: &UciDoc) {
 }
 
 pub fn cmd_stop_policy(io: &dyn CtlIo) -> i32 {
+    let _lock = match acquire_policy_lock(io) {
+        Ok(g) => g,
+        Err(e) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: acquire policy writer lock failed: {}\n",
+                errno_desc(e)
+            ));
+            return 1;
+        }
+    };
+    cmd_stop_policy_locked(io)
+}
+
+fn cmd_stop_policy_locked(io: &dyn CtlIo) -> i32 {
+    let mut err = 0i32;
+
     {
         let _lock = hist_lock_acquire(io);
         let _ = cmd_hist_flush(io, true, false, false);
@@ -422,104 +757,140 @@ pub fn cmd_stop_policy(io: &dyn CtlIo) -> i32 {
 
     if io.root_prefix().is_some() || io.path_executable("/usr/sbin/nft") {
         let del_nft = b"table inet zte_sqm\ndelete table inet zte_sqm\n";
-        let _ = io.exec_pipe_stdin(&["/usr/sbin/nft", "-f", "-"], del_nft);
+        if let Err(e) = io.exec_pipe_stdin(&["/usr/sbin/nft", "-f", "-"], del_nft) {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: delete nft table failed: {}\n",
+                errno_desc(e)
+            ));
+            err = 1;
+        }
     }
 
-    let _ = io.sqm_cmd("mac-policy clear\nflow-cap clear\nenable 0\n");
+    if let Err(e) = io.sqm_cmd("mac-policy clear\nflow-cap clear\nenable 0\n") {
+        io.write_stderr(&format!(
+            "sqm-npu-ctl: stop kernel classifier failed: {}\n",
+            errno_desc(e)
+        ));
+        err = 1;
+    }
 
-    let mut qst = box_zeroed::<zte_npu_qos_status>();
-    qst.version = ZTE_NPU_CTL_VERSION;
-    if io
-        .ctl_call(
-            ZTE_NPU_CTL_IOC_GET_QOS_STATUS,
-            &mut *qst as *mut _ as *mut c_void,
-            false,
-        )
-        .is_ok()
-    {
-        let scnt = (qst.shaper_count as usize).min(ZTE_NPU_QOS_MAX_SHAPERS);
-        for sh in &qst.shapers[..scnt] {
-            let mut op = zte_npu_qos_op_req {
-                version: ZTE_NPU_CTL_VERSION,
-                op: ZTE_NPU_QOS_OP_CLEAR_SHAPER,
-                queue: sh.queue,
-                ifname: sh.ifname,
-                ..Default::default()
-            };
-            let _ = io.ctl_call(
-                ZTE_NPU_CTL_IOC_QOS_OP,
-                &mut op as *mut _ as *mut c_void,
-                true,
-            );
+    match read_qos_status(io) {
+        Ok(qst) => {
+            let scnt = (qst.shaper_count as usize).min(ZTE_NPU_QOS_MAX_SHAPERS);
+            for sh in &qst.shapers[..scnt] {
+                let mut op = zte_npu_qos_op_req {
+                    version: ZTE_NPU_CTL_VERSION,
+                    op: ZTE_NPU_QOS_OP_CLEAR_SHAPER,
+                    queue: sh.queue,
+                    ifname: sh.ifname,
+                    ..Default::default()
+                };
+                if let Err(e) = io.ctl_call(
+                    ZTE_NPU_CTL_IOC_QOS_OP,
+                    &mut op as *mut _ as *mut c_void,
+                    true,
+                ) {
+                    if e != ENOENT {
+                        io.write_stderr(&format!(
+                            "sqm-npu-ctl: clear shaper {} failed: {}\n",
+                            cstr_from_buf(&sh.ifname),
+                            errno_desc(e)
+                        ));
+                        err = 1;
+                    }
+                }
+            }
+            let sccnt = (qst.sched_count as usize).min(ZTE_NPU_QOS_MAX_SCHEDS);
+            for sc in &qst.scheds[..sccnt] {
+                let mut op = zte_npu_qos_op_req {
+                    version: ZTE_NPU_CTL_VERSION,
+                    op: ZTE_NPU_QOS_OP_CLEAR_SCHED,
+                    ifname: sc.ifname,
+                    ..Default::default()
+                };
+                if let Err(e) = io.ctl_call(
+                    ZTE_NPU_CTL_IOC_QOS_OP,
+                    &mut op as *mut _ as *mut c_void,
+                    true,
+                ) {
+                    if e != ENOENT {
+                        io.write_stderr(&format!(
+                            "sqm-npu-ctl: clear sched {} failed: {}\n",
+                            cstr_from_buf(&sc.ifname),
+                            errno_desc(e)
+                        ));
+                        err = 1;
+                    }
+                }
+            }
         }
-        let sccnt = (qst.sched_count as usize).min(ZTE_NPU_QOS_MAX_SCHEDS);
-        for sc in &qst.scheds[..sccnt] {
-            let mut op = zte_npu_qos_op_req {
-                version: ZTE_NPU_CTL_VERSION,
-                op: ZTE_NPU_QOS_OP_CLEAR_SCHED,
-                ifname: sc.ifname,
-                ..Default::default()
-            };
-            let _ = io.ctl_call(
-                ZTE_NPU_CTL_IOC_QOS_OP,
-                &mut op as *mut _ as *mut c_void,
-                true,
-            );
+        Err(e) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: stop read qos status failed: {}\n",
+                errno_desc(e)
+            ));
+            err = 1;
         }
     }
 
     let mut fl = zte_npu_qos_op_req {
         version: ZTE_NPU_CTL_VERSION,
         op: ZTE_NPU_QOS_OP_SET_FLAGS,
-        flags_mask: ZTE_NPU_QOS_F_SQM_ENABLED | ZTE_NPU_QOS_F_POLICE_ENABLED,
+        flags_mask: ZTE_NPU_QOS_F_SQM_ENABLED
+            | ZTE_NPU_QOS_F_POLICE_ENABLED
+            | ZTE_NPU_QOS_F_QUEUE_SPLIT,
         flags_val: 0,
         ..Default::default()
     };
-    let _ = io.ctl_call(
+    if let Err(e) = io.ctl_call(
         ZTE_NPU_CTL_IOC_QOS_OP,
         &mut fl as *mut _ as *mut c_void,
         true,
-    );
+    ) {
+        io.write_stderr(&format!(
+            "sqm-npu-ctl: clear qos flags failed: {}\n",
+            errno_desc(e)
+        ));
+        err = 1;
+    }
+
+    if err != 0 || !verify_stopped_state(io) {
+        return 1;
+    }
+    // Keep the last verified policy until shutdown itself has been verified.
+    if let Err(e) = fs::remove_file(io.resolve_path(EFFECTIVE_POLICY_PATH)) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            io.write_stderr(&format!("sqm-npu-ctl: remove effective policy failed: {e}\n"));
+            return 1;
+        }
+    }
     0
 }
 
-pub fn cmd_apply_policy(io: &dyn CtlIo, notify_procd: bool) -> i32 {
-    let Ok(doc) = UciDoc::load(io, SQM_UCI_PATH) else {
-        return cmd_stop_policy(io);
-    };
+struct ApplyOutcome {
+    ok: bool,
+    mutated: bool,
+    wan_phys: String,
+    lan_ports: Vec<String>,
+    autorate_args: Option<String>,
+}
+
+fn apply_enabled_policy_once(
+    io: &dyn CtlIo,
+    doc: &UciDoc,
+    was_nf_sqm_enabled: bool,
+) -> ApplyOutcome {
     let Some(wan) = doc.find_named(Some("wan"), Some("wan")) else {
-        let _ = cmd_stop_policy(io);
-        reconcile_orphan_mac_policers(io, &doc, &[]);
-        reapply_saved_host_limits(io, &doc);
-        if notify_procd && io.root_prefix().is_none() && io.path_executable("/etc/init.d/sqm-npu") {
-            let _ = io.exec_capture_env(
-                &["/etc/init.d/sqm-npu", "reload"],
-                "SQM_NPU_SKIP_APPLY",
-                "1",
-            );
-        }
-        return 0;
+        return ApplyOutcome {
+            ok: false,
+            mutated: false,
+            wan_phys: String::new(),
+            lan_ports: Vec::new(),
+            autorate_args: None,
+        };
     };
-    if !wan.get_bool("enabled", false) {
-        let _ = cmd_stop_policy(io);
-        reconcile_orphan_mac_policers(io, &doc, &[]);
-        reapply_saved_host_limits(io, &doc);
-        if notify_procd && io.root_prefix().is_none() && io.path_executable("/etc/init.d/sqm-npu") {
-            let _ = io.exec_capture_env(
-                &["/etc/init.d/sqm-npu", "reload"],
-                "SQM_NPU_SKIP_APPLY",
-                "1",
-            );
-        }
-        return 0;
-    }
 
     let mut wreq = collect_wan_phys_ports(io);
-    let _ = io.ctl_call(
-        ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS,
-        &mut wreq as *mut _ as *mut c_void,
-        true,
-    );
 
     let mut cfg_wan = wan.get("wan_ifname", "");
     if !cfg_wan.is_empty() && cfg_wan != "auto" {
@@ -560,62 +931,111 @@ pub fn cmd_apply_policy(io: &dyn CtlIo, notify_procd: bool) -> i32 {
     let params = compute_apply_params(wan);
     let strict_q0 = params.is_smart && wan.get_bool("strict_q0", false);
     let (weights, _) = parse_weights_str(wan.get_opt("wan_weights"));
+    let lan_ports = collect_lan_shaper_ports(io, &wan_phys, &wreq);
 
-    let mut was_sqm_enabled = false;
-    {
-        let mut qst = box_zeroed::<zte_npu_qos_status>();
-        qst.version = ZTE_NPU_CTL_VERSION;
-        if io
-            .ctl_call(
-                ZTE_NPU_CTL_IOC_GET_QOS_STATUS,
-                &mut *qst as *mut _ as *mut c_void,
-                false,
-            )
-            .is_ok()
-        {
-            was_sqm_enabled = (qst.flags & ZTE_NPU_QOS_F_SQM_ENABLED) != 0;
-        }
-    }
-
-    // 0. Build OAF/DPI & kernel SQM command payload BEFORE mutating hardware shapers/schedulers
+    // 0. Pure preparation BEFORE mutating hardware shapers, kernel classifier, or nftables
     let (tz_min, lt) = io.tz_offset_minutes();
-    let pols = collect_uci_mac_policies(&doc, lt.wday, lt.hour * 60 + lt.min);
+    let pols = collect_uci_mac_policies(doc, lt.wday, lt.hour * 60 + lt.min);
     let (eff, has_block) = dedup_effective_mac_policies(&pols);
 
     let en_oaf = params.is_smart && wan.get_bool("enable_oaf_sigs", true);
     let en_cust = params.is_smart && wan.get_bool("enable_custom_oaf", true);
     let en_dns = params.is_smart && wan.get_bool("enable_dns_sets", true);
     let mut dns_buf = String::with_capacity(4096);
-    let mut oaf_ok = true;
+    let mut oaf_cmd = String::with_capacity(4096);
 
-    let mut err = 0i32;
+    let oaf_rules = match oaf_build_sqm_cmds(
+        io,
+        None,
+        en_oaf,
+        None,
+        en_cust,
+        &mut oaf_cmd,
+        Some(&mut dns_buf),
+    ) {
+        Ok(stats) => stats
+            .db_domains
+            .saturating_add(stats.db_sigs)
+            .saturating_add(stats.custom_domains)
+            .saturating_add(stats.custom_sigs),
+        Err(oaf_err) => {
+            unsafe { secure_zero(oaf_cmd.as_bytes_mut()) };
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: OAF rule build failed ({}), preserving active kernel DPI rules\n",
+                errno_desc(oaf_err)
+            ));
+            return ApplyOutcome {
+                ok: false,
+                mutated: false,
+                wan_phys,
+                lan_ports,
+                autorate_args: None,
+            };
+        }
+    };
+
+    let stage_enabled_zero = !was_nf_sqm_enabled || !params.is_smart;
     let mut kcmd = {
         let mut stderr_cb = |msg: &str| io.write_stderr(msg);
-        build_apply_kcmd_prefix(&doc, wan, &params, &wan_l3, tz_min, &pols, &mut stderr_cb)
+        build_apply_kcmd_prefix(
+            doc,
+            wan,
+            &params,
+            &wan_l3,
+            tz_min,
+            &pols,
+            stage_enabled_zero,
+            &mut stderr_cb,
+        )
     };
-    {
-        let mut oaf_cmd = String::with_capacity(4096);
-        match oaf_build_sqm_cmds(io, None, en_oaf, None, en_cust, &mut oaf_cmd, Some(&mut dns_buf))
-        {
-            Ok(_) => {
-                if !oaf_cmd.is_empty() {
-                    kcmd.push_str(&oaf_cmd);
-                }
-            }
-            Err(oaf_err) => {
-                oaf_ok = false;
-                io.write_stderr(&format!(
-                    "sqm-npu-ctl: OAF rule build failed ({}), preserving active kernel DPI rules\n",
-                    errno_desc(oaf_err)
-                ));
-                err = 1;
-            }
-        }
-        unsafe { secure_zero(oaf_cmd.as_bytes_mut()) };
-    }
 
-    // 1. Stage WAN upload shaper, Q0 safety cap, and Q0..Q7 scheduler BEFORE enabling SQM
-    if err == 0 && !wan_phys.is_empty() {
+    let (nft_script, mac_guard_sig) = if params.is_smart || has_block || !pols.is_empty() {
+        let arps = if has_block {
+            load_arp_table(io, 128)
+        } else {
+            Vec::new()
+        };
+        let leases = if has_block {
+            load_dhcp_leases(io, 128)
+        } else {
+            Vec::new()
+        };
+        let neigh6 = if has_block {
+            load_ipv6_neigh(io, 128)
+        } else {
+            Vec::new()
+        };
+        let (nh_sum, nh_xor) = if has_block {
+            compute_blocked_neigh_sig(&eff, &arps, &leases, &neigh6)
+        } else {
+            (0, 0)
+        };
+        let mut stderr_cb = |msg: &str| io.write_stderr(msg);
+        let nb = build_nft_table(
+            Some(doc),
+            Some(wan),
+            params.is_smart,
+            &eff,
+            &arps,
+            &leases,
+            &neigh6,
+            &mut stderr_cb,
+        );
+        let sig_buf = build_mac_guard_sig(tz_min, nh_sum, nh_xor, &eff, &pols);
+        (Some(nb), Some(sig_buf))
+    } else {
+        (None, None)
+    };
+
+    // 1. Sync WAN ports and stage WAN upload shaper, Q0 safety cap, and Q0..Q7 scheduler
+    let mut err = 0i32;
+    let _ = io.ctl_call(
+        ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS,
+        &mut wreq as *mut _ as *mut c_void,
+        true,
+    );
+
+    if !wan_phys.is_empty() {
         let mut op = zte_npu_qos_op_req {
             version: ZTE_NPU_CTL_VERSION,
             queue: 8,
@@ -706,7 +1126,6 @@ pub fn cmd_apply_policy(io: &dyn CtlIo, notify_procd: bool) -> i32 {
     }
 
     // 2. Stage LAN downstream shapers & Q0..Q7 schedulers
-    let lan_ports = collect_lan_shaper_ports(io, &wan_phys, &wreq);
     for lp in &lan_ports {
         if err != 0 {
             break;
@@ -766,7 +1185,7 @@ pub fn cmd_apply_policy(io: &dyn CtlIo, notify_procd: bool) -> i32 {
         }
     }
 
-    // 3. Stage OAF rules, whitelist & MAC time-window rules into kernel BEFORE enabling nf_sqm
+    // 3. Apply kernel SQM config + staged OAF transaction (`oaf begin` ... `oaf commit`)
     if err == 0 {
         if let Err(rc) = io.sqm_cmd(&kcmd) {
             io.write_stderr(&format!(
@@ -778,184 +1197,272 @@ pub fn cmd_apply_policy(io: &dyn CtlIo, notify_procd: bool) -> i32 {
     }
     unsafe { secure_zero(kcmd.as_bytes_mut()) };
 
+    if err == 0 && !oaf_cmd.is_empty() {
+        if let Err(rc) = io.sqm_cmd(&oaf_cmd) {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: kernel OAF staged commit failed: {}\n",
+                errno_desc(rc)
+            ));
+            err = 1;
+        }
+    }
+    unsafe { secure_zero(oaf_cmd.as_bytes_mut()) };
+
     // 4. Single-transaction atomic `nft -f -`
     let gf_path = io.resolve_path(MAC_GUARD_FLAG_PATH);
     let hf_path = io.resolve_path(SQM_HIST_FLAG_PATH);
-    let (hist_enabled, hist_flush_min, hist_retain_days) = hist_load_uci_cfg(io, Some(&doc));
+    let (hist_enabled, hist_flush_min, hist_retain_days) = hist_load_uci_cfg(io, Some(doc));
 
-    if err == 0 && (params.is_smart || has_block || !pols.is_empty()) {
-        let arps = if has_block {
-            load_arp_table(io, 128)
-        } else {
-            Vec::new()
-        };
-        let leases = if has_block {
-            load_dhcp_leases(io, 128)
-        } else {
-            Vec::new()
-        };
-        let neigh6 = if has_block {
-            load_ipv6_neigh(io, 128)
-        } else {
-            Vec::new()
-        };
-        let (nh_sum, nh_xor) = if has_block {
-            compute_blocked_neigh_sig(&eff, &arps, &leases, &neigh6)
-        } else {
-            (0, 0)
-        };
-        let mut stderr_cb = |msg: &str| io.write_stderr(msg);
-        let nb = build_nft_table(
-            Some(&doc),
-            Some(wan),
-            params.is_smart,
-            &eff,
-            &arps,
-            &leases,
-            &neigh6,
-            &mut stderr_cb,
-        );
-        if io.root_prefix().is_some() || io.path_executable("/usr/sbin/nft") {
-            if let Err(rc) = io.exec_pipe_stdin(&["/usr/sbin/nft", "-f", "-"], nb.as_bytes()) {
+    if err == 0 {
+        if let Some(ref nb) = nft_script {
+            if io.root_prefix().is_some() || io.path_executable("/usr/sbin/nft") {
+                if let Err(rc) = io.exec_pipe_stdin(&["/usr/sbin/nft", "-f", "-"], nb.as_bytes()) {
+                    io.write_stderr(&format!(
+                        "sqm-npu-ctl: nft apply failed: {}\n",
+                        errno_desc(rc)
+                    ));
+                    err = 1;
+                }
+            }
+        } else if io.root_prefix().is_some() || io.path_executable("/usr/sbin/nft") {
+            let del_nft = b"table inet zte_sqm\ndelete table inet zte_sqm\n";
+            if let Err(rc) = io.exec_pipe_stdin(&["/usr/sbin/nft", "-f", "-"], del_nft) {
                 io.write_stderr(&format!(
-                    "sqm-npu-ctl: nft apply failed: {}\n",
+                    "sqm-npu-ctl: nft delete failed: {}\n",
                     errno_desc(rc)
                 ));
                 err = 1;
             }
         }
-        if err == 0 {
-            let sig_buf = build_mac_guard_sig(tz_min, nh_sum, nh_xor, &eff, &pols);
-            let _ = write_atomic(
-                &io.resolve_path(MAC_GUARD_STATE_PATH),
-                sig_buf.as_bytes(),
-                false,
-            );
-        }
-    } else if err == 0 {
-        let _ = fs::remove_file(&gf_path);
-        let _ = fs::remove_file(&hf_path);
-        if io.root_prefix().is_some() || io.path_executable("/usr/sbin/nft") {
-            let del_nft = b"table inet zte_sqm\ndelete table inet zte_sqm\n";
-            let _ = io.exec_pipe_stdin(&["/usr/sbin/nft", "-f", "-"], del_nft);
-        }
     }
 
-    // 5. Activate NPU hardware SQM + PLCR-4K + PPU hooks and nf_sqm enabled=1
+    // 5. Activate nf_sqm classifier (in smart mode), program NPU hardware flags, and verify readback
     if err == 0 {
-        let mut fl = zte_npu_qos_op_req {
-            version: ZTE_NPU_CTL_VERSION,
-            op: ZTE_NPU_QOS_OP_SET_FLAGS,
-            flags_mask: ZTE_NPU_QOS_F_SQM_ENABLED | ZTE_NPU_QOS_F_POLICE_ENABLED,
-            flags_val: ZTE_NPU_QOS_F_SQM_ENABLED | ZTE_NPU_QOS_F_POLICE_ENABLED,
-            ..Default::default()
-        };
-        if let Err(rc) = io.ctl_call(
-            ZTE_NPU_CTL_IOC_QOS_OP,
-            &mut fl as *mut _ as *mut c_void,
-            true,
-        ) {
-            io.write_stderr(&format!(
-                "sqm-npu-ctl: enable qos flags failed: {}\n",
-                errno_desc(rc)
-            ));
-            err = 1;
-        } else if params.is_smart {
+        if params.is_smart {
             if let Err(rc) = io.sqm_cmd("enable 1\n") {
                 io.write_stderr(&format!(
                     "sqm-npu-ctl: enable nf_sqm failed: {}\n",
                     errno_desc(rc)
                 ));
                 err = 1;
-                if !was_sqm_enabled {
-                    fl.flags_val = 0;
-                    let _ = io.ctl_call(
-                        ZTE_NPU_CTL_IOC_QOS_OP,
-                        &mut fl as *mut _ as *mut c_void,
-                        true,
-                    );
-                }
+            }
+        }
+        if err == 0 {
+            let want_split = params.is_smart && oaf_rules > 0;
+            let mut flags_val = ZTE_NPU_QOS_F_SQM_ENABLED | ZTE_NPU_QOS_F_POLICE_ENABLED;
+            if want_split {
+                flags_val |= ZTE_NPU_QOS_F_QUEUE_SPLIT;
+            }
+            let mut fl = zte_npu_qos_op_req {
+                version: ZTE_NPU_CTL_VERSION,
+                op: ZTE_NPU_QOS_OP_SET_FLAGS,
+                flags_mask: ZTE_NPU_QOS_F_SQM_ENABLED
+                    | ZTE_NPU_QOS_F_POLICE_ENABLED
+                    | ZTE_NPU_QOS_F_QUEUE_SPLIT,
+                flags_val,
+                ..Default::default()
+            };
+            if let Err(rc) = io.ctl_call(
+                ZTE_NPU_CTL_IOC_QOS_OP,
+                &mut fl as *mut _ as *mut c_void,
+                true,
+            ) {
+                io.write_stderr(&format!(
+                    "sqm-npu-ctl: enable qos flags failed: {}\n",
+                    errno_desc(rc)
+                ));
+                err = 1;
+            } else if !verify_applied_state(io, params.is_smart, want_split) {
+                err = 1;
             }
         }
     }
 
-    // 6. Re-apply persistent MAC host limits & MAC policers AFTER SQM activation
-    if err == 0 {
-        reapply_saved_host_limits(io, &doc);
-        if params.is_smart || !pols.is_empty() {
-            sync_mac_policy_collect_and_apply_policers(io, &doc, &eff);
-        } else {
-            reconcile_orphan_mac_policers(io, &doc, &[]);
-        }
+    if err != 0 {
+        return ApplyOutcome {
+            ok: false,
+            mutated: true,
+            wan_phys,
+            lan_ports,
+            autorate_args: None,
+        };
     }
 
-    if err != 0 && !was_sqm_enabled {
-        // Explicit rollback of Step 1/2 staged WAN/LAN shapers & schedulers before full stop cleanup,
-        // ensuring zero half-configured weights/caps even if GET_QOS_STATUS misses a port.
-        if !wan_phys.is_empty() {
-            let mut rop = zte_npu_qos_op_req {
-                version: ZTE_NPU_CTL_VERSION,
-                op: ZTE_NPU_QOS_OP_CLEAR_SHAPER,
-                queue: 8,
-                ..Default::default()
-            };
-            copy_str_to_buf(&mut rop.ifname, &wan_phys);
-            let _ = io.ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &mut rop as *mut _ as *mut c_void, true);
-            rop.queue = 0;
-            let _ = io.ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &mut rop as *mut _ as *mut c_void, true);
-            rop.op = ZTE_NPU_QOS_OP_CLEAR_SCHED;
-            let _ = io.ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &mut rop as *mut _ as *mut c_void, true);
-        }
-        for lp in &lan_ports {
-            let mut rop = zte_npu_qos_op_req {
-                version: ZTE_NPU_CTL_VERSION,
-                op: ZTE_NPU_QOS_OP_CLEAR_SHAPER,
-                queue: 8,
-                ..Default::default()
-            };
-            copy_str_to_buf(&mut rop.ifname, lp);
-            let _ = io.ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &mut rop as *mut _ as *mut c_void, true);
-            rop.op = ZTE_NPU_QOS_OP_CLEAR_SCHED;
-            let _ = io.ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &mut rop as *mut _ as *mut c_void, true);
-        }
-        let _ = cmd_stop_policy(io);
-        return err;
-    }
-
-    if err == 0 {
-        if params.is_smart && oaf_ok {
-            sync_dnsmasq_sets(io, en_dns, Some(&dns_buf));
-        } else if !params.is_smart {
-            sync_dnsmasq_sets(io, false, None);
-        }
-
-        if (params.is_smart || has_block) && !pols.is_empty() {
-            write_small_file(&gf_path, &format!("{}\n", pols.len()));
-        } else {
-            let _ = fs::remove_file(&gf_path);
-        }
-
-        if params.is_smart && hist_enabled {
-            write_small_file(&hf_path, &format!("{hist_flush_min} {hist_retain_days}\n"));
-        } else {
-            let _ = fs::remove_file(&hf_path);
-        }
-    }
-
-    // 7. Write autorate supervisor parameters if autorate is enabled
-    let ar_path = io.resolve_path(AUTORATE_ARGS_PATH);
-    if let Some(ar_content) = build_autorate_args_content(wan, &params, &wan_phys, &lan_ports) {
-        write_small_file(&ar_path, &ar_content);
+    // 6. Post-commit side effects: persistent MAC host limits, policers, dnsmasq sets, runtime flags
+    reapply_saved_host_limits(io, doc);
+    if params.is_smart || !pols.is_empty() {
+        sync_mac_policy_collect_and_apply_policers(io, doc, &eff);
     } else {
-        let _ = fs::remove_file(&ar_path);
+        reconcile_orphan_mac_policers(io, doc, &[]);
     }
 
-    if notify_procd && io.root_prefix().is_none() && io.path_executable("/etc/init.d/sqm-npu") {
+    if let Some(ref sig_buf) = mac_guard_sig {
+        let _ = write_atomic(
+            &io.resolve_path(MAC_GUARD_STATE_PATH),
+            sig_buf.as_bytes(),
+            false,
+        );
+    }
+
+    if params.is_smart {
+        sync_dnsmasq_sets(io, en_dns, Some(&dns_buf));
+    } else {
+        sync_dnsmasq_sets(io, false, None);
+    }
+
+    if (params.is_smart || has_block) && !pols.is_empty() {
+        write_small_file(&gf_path, &format!("{}\n", pols.len()));
+    } else {
+        let _ = fs::remove_file(&gf_path);
+    }
+
+    if params.is_smart && hist_enabled {
+        write_small_file(&hf_path, &format!("{hist_flush_min} {hist_retain_days}\n"));
+    } else {
+        let _ = fs::remove_file(&hf_path);
+    }
+
+    let autorate_args = build_autorate_args_content(wan, &params, &wan_phys, &lan_ports);
+
+    ApplyOutcome {
+        ok: true,
+        mutated: true,
+        wan_phys,
+        lan_ports,
+        autorate_args,
+    }
+}
+
+pub fn cmd_apply_policy(io: &dyn CtlIo, notify_procd: bool) -> i32 {
+    let policy_lock = match acquire_policy_lock(io) {
+        Ok(g) => g,
+        Err(e) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: acquire policy writer lock failed: {}\n",
+                errno_desc(e)
+            ));
+            return 1;
+        }
+    };
+    let rc = cmd_apply_policy_locked(io);
+    // A concurrent procd reload holds its service lock while waiting for this one.
+    drop(policy_lock);
+    if rc == 0
+        && notify_procd
+        && io.path_executable("/etc/init.d/sqm-npu")
+        && io.root_prefix().is_none()
+    {
         let _ = io.exec_capture_env(
             &["/etc/init.d/sqm-npu", "reload"],
             "SQM_NPU_SKIP_APPLY",
             "1",
         );
     }
-    err
+    rc
+}
+
+fn cmd_apply_policy_locked(io: &dyn CtlIo) -> i32 {
+    // Parse and snapshot the very same bytes even if UCI is committed concurrently.
+    let uci_raw = match UciDoc::read_text(&io.resolve_path(SQM_UCI_PATH)) {
+        Ok(text) => text,
+        Err(ENOENT) => return cmd_stop_policy_locked(io),
+        Err(e) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: failed to read {SQM_UCI_PATH}: {}\n",
+                errno_desc(e)
+            ));
+            return 1;
+        }
+    };
+    let doc = UciDoc::parse(&uci_raw);
+    let enabled = doc
+        .find_named(Some("wan"), Some("wan"))
+        .map(|wan| wan.get_bool("enabled", false))
+        .unwrap_or(false);
+    if !enabled {
+        let stop_rc = cmd_stop_policy_locked(io);
+        if stop_rc != 0 {
+            return stop_rc;
+        }
+        reconcile_orphan_mac_policers(io, &doc, &[]);
+        reapply_saved_host_limits(io, &doc);
+        return 0;
+    }
+
+    let prev_qst = read_qos_status(io).ok();
+    let prev_snap = read_sqm_snap(io).ok();
+    let was_sqm_enabled = prev_qst
+        .as_ref()
+        .map(|q| (q.flags & ZTE_NPU_QOS_F_SQM_ENABLED) != 0)
+        .unwrap_or(false);
+    let was_nf_sqm_enabled = prev_snap.as_ref().map(|s| s.enabled != 0).unwrap_or(false);
+    let prev_effective_doc = match UciDoc::load(io, EFFECTIVE_POLICY_PATH) {
+        Ok(doc) => Some(doc).filter(|d| {
+            d.find_named(Some("wan"), Some("wan"))
+                .map(|w| w.get_bool("enabled", false))
+                .unwrap_or(false)
+        }),
+        Err(ENOENT) => None,
+        Err(e) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: failed to read {EFFECTIVE_POLICY_PATH}: {}\n",
+                errno_desc(e)
+            ));
+            return 1;
+        }
+    };
+
+    let mut outcome = apply_enabled_policy_once(io, &doc, was_nf_sqm_enabled);
+    if outcome.ok {
+        if let Err(e) = write_atomic(
+            &io.resolve_path(EFFECTIVE_POLICY_PATH),
+            uci_raw.as_bytes(),
+            false,
+        ) {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: failed to save effective policy: {}\n",
+                errno_desc(e)
+            ));
+            outcome.ok = false;
+        }
+    }
+    if !outcome.ok {
+        if was_sqm_enabled && !outcome.mutated {
+            // Failed before any hardware/kernel/nft mutation: previous policy remains untouched.
+            return 1;
+        }
+        if was_sqm_enabled {
+            if let Some(ref prev_doc) = prev_effective_doc {
+                clear_staged_qos_ports(io, &outcome.wan_phys, &outcome.lan_ports);
+                let restored = apply_enabled_policy_once(io, prev_doc, false);
+                if restored.ok {
+                    io.write_stderr(
+                        "sqm-npu-ctl: warm reapply failed; restored previous effective SQM policy\n",
+                    );
+                    return 1;
+                }
+            }
+        }
+        clear_staged_qos_ports(io, &outcome.wan_phys, &outcome.lan_ports);
+        if cmd_stop_policy_locked(io) != 0 {
+            io.write_stderr(
+                "sqm-npu-ctl: fallback shutdown failed; SQM state is unverified\n",
+            );
+        } else if was_sqm_enabled {
+            io.write_stderr(
+                "sqm-npu-ctl: warm reapply failed and previous policy could not be restored; SQM placed in disabled state\n",
+            );
+        }
+        return 1;
+    }
+
+    // 7. Refresh supervisor parameters under the policy lock, not the procd call.
+    let ar_path = io.resolve_path(AUTORATE_ARGS_PATH);
+    if let Some(ar_content) = outcome.autorate_args {
+        write_small_file(&ar_path, &ar_content);
+    } else {
+        let _ = fs::remove_file(&ar_path);
+    }
+
+    0
 }

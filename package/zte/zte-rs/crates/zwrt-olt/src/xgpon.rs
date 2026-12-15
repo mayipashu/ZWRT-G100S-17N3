@@ -483,6 +483,7 @@ impl XgponMacHal {
         self.bus.write32(cpu_ctrl, 1 << 0)?; // force_bwm = 1
         self.bus.write32(cbac, 0)?; // cbae = 0
 
+        fabric::check_chip_alive(self.bus.as_ref(), "Stage C XG(S)-PON ODBA 间接写入前")?;
         let empty = XgponBwmapEntry::empty_terminator(false, is_xgs).encode_words();
         self.bus
             .pon_indir_write(IndirBase::XgponOdba, pon, reg::SUB_ODBA_MAPA, 0, &empty)?;
@@ -493,7 +494,8 @@ impl XgponMacHal {
 
         let mut ready = false;
         for _ in 0..5_000 {
-            if (self.bus.read32(cbac)? & (1 << 16)) != 0 {
+            let v = fabric::reject_all_ones_spi(self.bus.read32(cbac)?, cbac, "XG(S)-PON ODBA CBA 等待")?;
+            if (v & (1 << 16)) != 0 {
                 ready = true;
                 break;
             }
@@ -506,6 +508,7 @@ impl XgponMacHal {
 
         self.bus.write32(tmctrl, 1 << 1)?;
         self.bus.write32(tmctrl, (1 << 1) | 1)?;
+        fabric::check_chip_alive(self.bus.as_ref(), "Stage C/D XG(S)-PON MAC/ODBA 配置后")?;
         Ok(())
     }
 
@@ -654,7 +657,8 @@ impl PonMacHal for XgponMacHal {
     fn poll_control(&self, pon: u8) -> Result<Option<(ControlMsg, RangingMeta)>> {
         fabric::validate_pon_port(pon)?;
         let sta_addr = regs::pon_reg(reg::XGURX_UPLM_STA, pon);
-        if (self.bus.read32(sta_addr)? & 1) == 0 {
+        let sta = fabric::reject_all_ones_spi(self.bus.read32(sta_addr)?, sta_addr, "XG(S)-PON PLOAMu 状态读取")?;
+        if (sta & 1) == 0 {
             return Ok(None);
         }
 
@@ -766,7 +770,8 @@ impl PonMacHal for XgponMacHal {
 
         let mut ack = false;
         for _ in 0..5_000 {
-            if (self.bus.read32(chs)? & 1) != 0 {
+            let v = fabric::reject_all_ones_spi(self.bus.read32(chs)?, chs, "XG(S)-PON ODBA 授权等待")?;
+            if (v & 1) != 0 {
                 ack = true;
                 break;
             }
@@ -776,7 +781,8 @@ impl PonMacHal for XgponMacHal {
             return Err(OltError::Timeout("等待 XG(S)-PON ODBA 总线授权超时".to_string()));
         }
 
-        let act_map_b = (self.bus.read32(cbas)? & (1 << 16)) != 0;
+        let cbas_val = fabric::reject_all_ones_spi(self.bus.read32(cbas)?, cbas, "XG(S)-PON ODBA 活跃表读取")?;
+        let act_map_b = (cbas_val & (1 << 16)) != 0;
         let (target_sub, cyc_reg) = if act_map_b {
             (reg::SUB_ODBA_MAPA, regs::pon_reg(reg::ODBA_CYCMAPA, pon))
         } else {
@@ -1286,5 +1292,51 @@ mod tests {
             }
             assert!(fsm.handle_ploamu(&hal, &bad_msg, meta2).is_err());
         }
+    }
+
+    #[test]
+    fn xgpon_init_never_writes_forbidden_regs_and_aborts_on_spi_hang() {
+        use crate::bus::BusOp;
+        use crate::regs::{greg, pub_fabric};
+
+        for family in [PonFamily::XgPon, PonFamily::XgsPon] {
+            let bus = Arc::new(InMemoryBus::new_zx279201());
+            let hal = XgponMacHal::new(bus.clone(), family).unwrap();
+            hal.init_link(0).unwrap();
+
+            assert_eq!(bus.peek_reg(pub_fabric::BRIDGE_XMAC1_TX_SHORT_BYTENUM), 17);
+            assert_eq!(bus.peek_reg(pub_fabric::BRIDGE_XMAC1_RX_SHORT_BYTENUM), 21);
+            assert_eq!(
+                bus.peek_reg(top::REG_XMAC_ERR_MASK1) & top::XMAC_ERR_MASK1_INIT_BITS,
+                top::XMAC_ERR_MASK1_INIT_BITS
+            );
+
+            let ops = bus.ops();
+            for forbidden in [
+                top::REG_PON_IRQ_MASK,
+                top::REG_PON_IRQ_STA,
+                top::REG_OLT_LED0,
+                top::REG_OLT_LED1,
+                pub_fabric::PUB_IRAM_SOFT_RSTB,
+                pub_fabric::PUB_MMCT_MPMG_CLK_GATE_EN,
+                pub_fabric::PUB_URSM_CLK_GATE_EN,
+                greg::EPON_GPON_CFG,
+            ] {
+                assert!(
+                    !ops.iter().any(|op| matches!(op, BusOp::Write { addr, .. } if *addr == forbidden)),
+                    "XG(S)-PON ({family:?}) init 不应写入寄存器 0x{forbidden:06x}"
+                );
+            }
+        }
+
+        // Verify SPI hang (chip_id == 0) aborts init cleanly before indirect ODBA writes
+        let bus = Arc::new(InMemoryBus::new_zx279201());
+        bus.seed_reg(top::REG_CHIP_ID, 0x0000_0000);
+        let hal = XgponMacHal::new(bus.clone(), PonFamily::XgsPon).unwrap();
+        assert!(matches!(hal.init_link(0), Err(OltError::Bus(_))));
+        assert!(!bus.ops().iter().any(|op| matches!(
+            op,
+            BusOp::Write { addr, .. } if *addr == IndirBase::XgponOdba.cmd_reg(0)
+        )));
     }
 }

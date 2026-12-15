@@ -1215,8 +1215,14 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
+    use crate::bus::{InMemoryBus, LaserSafetyGuard, MockUx3326I2c};
     use crate::daemon::OltEngine;
     use crate::hal::OnuState;
+    use crate::ux3326::{
+        Ux3326Calibration, Ux3326Transceiver, UX3326S_CNT_PAGE81, UX3326S_CNT_PAGE82,
+        UX3326S_CNT_PAGE83, UX3326S_CNT_PAGE84, UX3326S_CNT_PAGE85, UX3326S_LEN_LOWER_A2,
+        UX3326S_LEN_PAGE80, UX3326S_REG_CALIB_COEFF_START,
+    };
     use crate::omci::{
         omci_crc32, OmciFormat, UniKind, OMCI_ETHERTYPE, OMCI_FRAME_DA, OMCI_FRAME_SA,
         OMCI_INNER_TYPE,
@@ -1244,6 +1250,22 @@ mod tests {
         }
     }
 
+    fn make_mock_v2_cal() -> Ux3326Calibration {
+        let mut lower_a2 = [0x19u8; UX3326S_LEN_LOWER_A2];
+        lower_a2[UX3326S_REG_CALIB_COEFF_START as usize] = 0x5a;
+        lower_a2[UX3326S_REG_CALIB_COEFF_START as usize + 39] = 0xa5;
+        let mut page80 = [0x24u8; UX3326S_LEN_PAGE80];
+        page80[0x10] = 0x40;
+        let p81 = [0x155u16; UX3326S_CNT_PAGE81];
+        let p82 = [0x2aau16; UX3326S_CNT_PAGE82];
+        let p83 = [0x099u16; UX3326S_CNT_PAGE83];
+        let p84 = [0x301u16; UX3326S_CNT_PAGE84];
+        let p85 = [0x15u8; UX3326S_CNT_PAGE85];
+        let blob =
+            Ux3326Calibration::build_5744_blob(&lower_a2, &page80, &p81, &p82, &p83, &p84, &p85);
+        Ux3326Calibration::parse_5744(&blob).unwrap()
+    }
+
     fn make_engine(
         family: PonFamily,
         onts: Vec<MockOnt>,
@@ -1254,7 +1276,17 @@ mod tests {
         let omci_tx = Box::new(MockOmciTransport::new(Arc::clone(&bus)));
         let sysfs = Arc::new(MemoryFttrSysfs::new());
         let policy = MonitoringPolicy::new(cfg, Box::new(SharedMemorySysfs(Arc::clone(&sysfs))));
-        let engine = OltEngine::new(0, hal, omci_tx, policy);
+
+        let spi = Arc::new(InMemoryBus::new_zx279201());
+        let i2c = Arc::new(MockUx3326I2c::with_gpio6_bus(spi.clone()));
+        i2c.seed_ddm_6d([0x28, 0x80, 0x80, 0xe8, 0x18, 0x6a, 0x4e, 0x20, 0x00, 0x64]);
+        let guard = LaserSafetyGuard::arm(spi.clone(), 0, None, None).unwrap();
+        let xcvr = Ux3326Transceiver::new(i2c, Some(make_mock_v2_cal())).with_sleep_enabled(false);
+        spi.set_laser_allowed(true);
+
+        let engine = OltEngine::new(0, hal, omci_tx, policy)
+            .with_ux3326(xcvr, Some(spi))
+            .with_safety_guard(guard);
         (engine, bus, sysfs)
     }
 
@@ -1382,6 +1414,73 @@ mod tests {
         // 通用透传模式下内核客户端隔离默认关闭，但 4 个业务 GEM 均已同步至 fttr0
         assert!(!sysfs.is_isolated());
         assert_eq!(sysfs.gem_list_snapshot().len(), 4);
+    }
+
+    #[test]
+    fn one_unresponsive_onu_does_not_disrupt_established_service() {
+        for family in [PonFamily::Gpon, PonFamily::XgsPon] {
+            let (mut engine, bus, sysfs) = make_engine(
+                family,
+                vec![MockOnt::huawei_hwtc()],
+                PolicyConfig::transparent(),
+            );
+            engine.start(true).unwrap();
+            engine.trigger_discovery().unwrap();
+            assert_eq!(engine.tick(1).unwrap().newly_provisioned, vec![1]);
+            let grants = bus.lock().unwrap().last_bwmap.clone();
+            let gems = sysfs.gem_list_snapshot();
+
+            // Only the first ONU exists on the simulated fiber. Inject a second
+            // serial and its ranging reply; actual OMCI transport will time out.
+            let serial = |sn: &[u8; 8], assigned: Option<u16>| {
+                let msg = if family.is_gpon() {
+                    let mut data = [0; 10];
+                    data[..8].copy_from_slice(sn);
+                    ControlMsg::GponPloam {
+                        onu_id: assigned.unwrap_or(0xff) as u8,
+                        msg_id: ploam::US_SERIAL_NUMBER_ONU,
+                        data,
+                    }
+                } else {
+                    let mut body = [0; 36];
+                    body[..8].copy_from_slice(sn);
+                    ControlMsg::XgponPloam {
+                        onu_id: assigned.unwrap_or(ploam::XGPON_ONU_BROADCAST),
+                        msg_type: ploam::US_SERIAL_NUMBER_ONU,
+                        seq_no: 1,
+                        body,
+                        mic: [0; 8],
+                    }
+                };
+                bus.lock().unwrap().upstream_queue.push_back((msg, RangingMeta::default()));
+            };
+            serial(b"ZTEG1234", None);
+            serial(b"ZTEG1234", Some(2));
+            let (summary, _) = engine.ranging_step(2).unwrap();
+            assert!(summary.newly_provisioned.is_empty());
+            assert_eq!(summary.offline_cleaned, vec![2]);
+            assert_eq!(engine.onu(2).unwrap().state, OnuState::Offline);
+            let failed = engine.onu(2).unwrap().plan;
+
+            // A third ONU goes silent before its ranging reply. Stop retrying it.
+            serial(b"FHTT5678", None);
+            engine.ranging_step(3).unwrap();
+            assert!(engine.has_ranging_onus());
+            assert_eq!(engine.ranging_step(60).unwrap().0.offline_cleaned, vec![3]);
+            assert!(!engine.has_ranging_onus());
+            assert_eq!(engine.onu(1).unwrap().state, OnuState::OmciProvisioned);
+            assert_eq!(engine.online_onu_count(), 1);
+            assert!(engine.is_laser_enabled() && !engine.is_faulted());
+            assert_eq!(sysfs.gem_list_snapshot(), gems);
+            let shared = bus.lock().unwrap();
+            assert!(shared.laser_on);
+            assert_eq!(shared.last_bwmap, grants);
+            assert_eq!(shared.alloc_bindings.get(&1), Some(&1));
+            assert!(!shared.alloc_bindings.contains_key(&2));
+            assert!(!shared.alloc_bindings.contains_key(&failed.alloc_id));
+            assert_eq!(shared.gem_routes[&failed.omci_gem_id], GemRoute::Drop);
+            assert_eq!(shared.gem_routes[&failed.traffic_gem_id], GemRoute::Drop);
+        }
     }
 
     #[test]
@@ -1681,6 +1780,13 @@ mod tests {
             build_four_vendor_onts(),
             PolicyConfig::transparent(),
         );
+
+        // Offline discover MUST be rejected before engine is started
+        assert!(matches!(
+            engine.execute_cli(&["discover"]),
+            Err(OltError::SafetyInterlock(_))
+        ));
+        engine.start(true).unwrap();
 
         let disc = engine.execute_cli(&["discover"]).unwrap();
         assert!(disc.contains("\"操作\":\"触发光猫发现\""));

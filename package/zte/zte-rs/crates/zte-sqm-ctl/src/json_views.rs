@@ -19,11 +19,13 @@ use zte_sys::uapi_npu::{
     ZTE_NPU_CTL_IOC_SQM_MAC_SNAP, ZTE_NPU_CTL_IOC_SQM_SNAP, ZTE_NPU_CTL_MAX_CLIENTS,
     ZTE_NPU_CTL_MAX_FLOWS_BATCH, ZTE_NPU_CTL_VERSION, ZTE_NPU_FLOW_F_HAS_STAT,
     ZTE_NPU_FLOW_F_IN_DDR, ZTE_NPU_FLOW_F_POLICE_SET, ZTE_NPU_FLOW_F_STAT_SHARED,
-    ZTE_NPU_QOS_F_SQM_ENABLED, ZTE_NPU_QOS_MAX_SCHEDS, ZTE_NPU_QOS_MAX_SHAPERS,
+    ZTE_NPU_QOS_F_QUEUE_SPLIT, ZTE_NPU_QOS_F_SQM_ENABLED, ZTE_NPU_QOS_MAX_SCHEDS,
+    ZTE_NPU_QOS_MAX_SHAPERS,
     ZTE_NPU_SQM_MAC_SLOTS_48, ZTE_NPU_SQM_MAX_APPHIT_BATCH,
     ZTE_NPU_SQM_MAX_AUDIT_BATCH, ZTE_NPU_SQM_MAX_MPOL_BATCH, ZTE_NPU_SQM_RULE_APPS_MAX,
 };
 
+use crate::actions::EFFECTIVE_POLICY_PATH;
 use crate::hist::{
     hist_query_range, parse_ymd, write_history_meta_json, write_mac_apps_cat_json,
     SQM_HIST_MAX_MACS,
@@ -296,7 +298,7 @@ pub fn cmd_status_json(io: &dyn CtlIo) -> i32 {
     let mut pts = vec_zeroed::<zte_npu_sqm_port_entry>(PORT_CAP);
 
     qst.version = ZTE_NPU_CTL_VERSION;
-    let avail = io
+    let qos_ok = io
         .ctl_call(
             ZTE_NPU_CTL_IOC_GET_QOS_STATUS,
             &mut *qst as *mut _ as *mut c_void,
@@ -315,11 +317,14 @@ pub fn cmd_status_json(io: &dyn CtlIo) -> i32 {
     snap.clients_ptr = cls.as_mut_ptr() as u64;
     snap.max_ports = PORT_CAP as u32;
     snap.ports_ptr = pts.as_mut_ptr() as u64;
-    let _ = io.ctl_call(
-        ZTE_NPU_CTL_IOC_SQM_SNAP,
-        &mut *snap as *mut _ as *mut c_void,
-        false,
-    );
+    let snap_ok = io
+        .ctl_call(
+            ZTE_NPU_CTL_IOC_SQM_SNAP,
+            &mut *snap as *mut _ as *mut c_void,
+            false,
+        )
+        .is_ok();
+    let avail = qos_ok && snap_ok;
 
     cl_resp.version = ZTE_NPU_CTL_VERSION;
     let _ = io.ctl_call(
@@ -408,16 +413,32 @@ pub fn cmd_status_json(io: &dyn CtlIo) -> i32 {
     let mut jw = JsonWriter::with_capacity(8192);
     jw.begin_obj();
     jw.kv_bool("available", avail);
+    jw.kv_bool("qos_available", qos_ok);
+    jw.kv_bool("classifier_available", snap_ok);
     jw.kv_str(
         "experimental_sqm",
-        if (qst.flags & ZTE_NPU_QOS_F_SQM_ENABLED) != 0 {
+        if qos_ok && (qst.flags & ZTE_NPU_QOS_F_SQM_ENABLED) != 0 {
             "Y"
         } else {
             "N"
         },
     );
+    jw.kv_bool(
+        "queue_split",
+        qos_ok && (qst.flags & ZTE_NPU_QOS_F_QUEUE_SPLIT) != 0,
+    );
 
     jw.key_obj("config");
+    // Autorate changes live shapers; expose the verified base rates separately.
+    if let Ok(effective) = UciDoc::load(io, EFFECTIVE_POLICY_PATH) {
+        if let Some(wan) = effective
+            .find_named(Some("wan"), Some("wan"))
+            .filter(|wan| wan.get_bool("enabled", false))
+        {
+            jw.kv_u64("effective_upload", wan.get_u32("upload", 0) as u64);
+            jw.kv_u64("effective_download", wan.get_u32("download", 0) as u64);
+        }
+    }
     jw.kv_u64("enabled", snap.enabled as u64);
     jw.kv_u64("sensitivity", snap.sensitivity as u64);
     jw.kv_u64("obs_pkts", snap.obs_pkts as u64);
@@ -500,6 +521,8 @@ pub fn cmd_status_json(io: &dyn CtlIo) -> i32 {
         } else {
             jw.kv_u64("queue", sh.queue as u64);
         }
+        jw.kv_bool("applied", sh.applied != 0);
+        jw.kv_bool("uncertain", sh.uncertain != 0);
         jw.kv_u64("rate_kbps", sh.rate_kbps as u64);
         jw.kv_u64("cap_raw", sh.cap_raw as u64);
         jw.end_obj();

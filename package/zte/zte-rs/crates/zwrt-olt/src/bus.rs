@@ -6,8 +6,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::hal::{OltError, Result};
 use crate::regs::{self, gpon, top, xgpon, IndirBase};
@@ -31,6 +32,8 @@ pub const DEFAULT_PERIPHERAL_DEV: &str = "/dev/peripheral";
 pub const DEFAULT_FTTR_GEM_LIST_PATH: &str = "/sys/class/net/fttr0/fttr_gem_list";
 pub const DEFAULT_MINIOLT_IFACE: &str = "mini-olt";
 pub const MAX_FTTR_GEMS: usize = 100;
+/// Default bounded receive timeout for `mini-olt` raw OMCI sockets (never blocks indefinitely).
+pub const DEFAULT_OMCI_RECV_TIMEOUT_MS: u64 = 1_500;
 
 /// Exact 16-byte `/dev/peripheral` ioctl payload (`struct zx201_miniolt_request`).
 #[repr(C)]
@@ -129,12 +132,10 @@ pub const fn is_kernel_ioctl_allowed(reg: u32, write: bool) -> bool {
     {
         return true;
     }
-    if reg == top::REG_PON_IRQ_MASK
-        || reg == top::REG_PON_IRQ_STA
-        || reg == top::REG_OLT_LED0
-        || reg == top::REG_OLT_LED1
-        || reg == top::REG_GPIO_DIR_OUT
-    {
+    // Only GPIO6 direction/output (`0x000038`, masked by kernel patch 765) is writable in TOP.
+    // Never allow writes to `0x000003/04/07/08`: ZX279201 TOP `0x000000..0x0000ff` is 4-byte
+    // aligned CRM/SYSCTRL (`0x000003` aliases `0x000000` and kills the chip clock/reset domain).
+    if reg == top::REG_GPIO_DIR_OUT {
         return true;
     }
     if write {
@@ -222,7 +223,13 @@ pub trait Zx279201Bus: Send + Sync {
         let sta_reg = base.sta_reg(pon);
         let mut ready = false;
         for _ in 0..INDIR_READ_POLL_MAX {
-            if self.read32(sta_reg)? != 0 {
+            let sta = self.read32(sta_reg)?;
+            if sta == 0xffff_ffff {
+                return Err(OltError::Bus(format!(
+                    "间接读取状态寄存器读到全 1 异常值 (0x{sta_reg:06x}=0xffffffff)，疑似 SPI 总线挂死"
+                )));
+            }
+            if sta != 0 {
                 ready = true;
                 break;
             }
@@ -271,7 +278,13 @@ pub trait Zx279201Bus: Send + Sync {
 
         let sta_reg = base.sta_reg(pon);
         for _ in 0..INDIR_WRITE_POLL_MAX {
-            if self.read32(sta_reg)? != 0 {
+            let sta = self.read32(sta_reg)?;
+            if sta == 0xffff_ffff {
+                return Err(OltError::Bus(format!(
+                    "间接写入状态寄存器读到全 1 异常值 (0x{sta_reg:06x}=0xffffffff)，疑似 SPI 总线挂死"
+                )));
+            }
+            if sta != 0 {
                 return Ok(());
             }
         }
@@ -295,13 +308,41 @@ pub trait Zx279201Bus: Send + Sync {
     /// Returns whether the dual-register laser safety interlock currently permits optical emission.
     fn is_laser_allowed(&self) -> bool;
 
+    /// Synchronizes the software laser-allowed mirror after verified sysfs readback or safe shutdown.
+    fn set_laser_allowed_state(&self, _allowed: bool) {}
+
+    /// Count reset assertions through this bus, including pulses between GPIO samples.
+    fn ux3326_reset_epoch(&self) -> usize {
+        0
+    }
+
     /// Checks hardware readback of the dual-register TXDisable interlock (`0x004400` + `0x030400`).
     /// Returns `true` when laser emission is safely disabled (either register asserts TXDisable=1).
+    /// Rejects `0xffff_ffff` all-ones SPI bus-hang sentinel values instead of treating bit 0 as safe.
     fn is_laser_disabled_hw(&self) -> Result<bool> {
         let legacy = self.read32(top::REG_MINIOLT_TX_DIS)?;
         let gpon_tx = self.read32(gpon::GDTX_TX_CFG)?;
+        if legacy == 0xffff_ffff || gpon_tx == 0xffff_ffff {
+            return Err(OltError::Bus(format!(
+                "读取硬件激光关断状态寄存器异常 (0x{:06x}=0x{legacy:08x}, 0x{:06x}=0x{gpon_tx:08x})，疑似 SPI 总线挂死",
+                top::REG_MINIOLT_TX_DIS,
+                gpon::GDTX_TX_CFG
+            )));
+        }
         Ok((legacy & top::MINIOLT_TX_DIS_BIT) != 0
             || (gpon_tx & gpon::GDTX_TX_CFG_PONDIS_SOFT) != 0)
+    }
+}
+
+/// Validates that Linux `ioctl(I2C_RDWR)` completed the exact requested number of `i2c_msg` transfers.
+pub fn validate_i2c_rdwr_rc(rc: i32, expected_nmsgs: u32) -> std::io::Result<()> {
+    if rc == expected_nmsgs as i32 {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("I2C_RDWR 事务返回消息数不足或异常: 期望 {expected_nmsgs}，实际 {rc}"),
+        ))
     }
 }
 
@@ -314,6 +355,7 @@ mod linux_ffi {
     use std::ffi::CString;
     use std::io;
     use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
+    use std::path::Path;
 
     pub const O_RDONLY: c_int = 0;
     pub const O_RDWR: c_int = 2;
@@ -323,8 +365,29 @@ mod linux_ffi {
     pub const SOCK_RAW: c_int = 3;
     pub const ETH_P_ALL: u16 = 0x0003;
     pub const I2C_SLAVE: c_ulong = 0x0703;
+    pub const I2C_SLAVE_FORCE: c_ulong = 0x0706;
     pub const I2C_RDWR: c_ulong = 0x0707;
     pub const I2C_M_RD: u16 = 0x0001;
+    pub const POLLIN: i16 = 0x0001;
+    pub const POLLERR: i16 = 0x0008;
+    pub const POLLHUP: i16 = 0x0010;
+    pub const POLLNVAL: i16 = 0x0020;
+    pub const MSG_DONTWAIT: c_int = 0x40;
+
+    pub const EINTR: i32 = 4;
+    pub const EAGAIN: i32 = 11;
+    const EBUSY: i32 = 16;
+    const ENOTTY: i32 = 25;
+    const ENOSYS: i32 = 38;
+    const EOPNOTSUPP: i32 = 95;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct PollFd {
+        pub fd: c_int,
+        pub events: i16,
+        pub revents: i16,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -378,6 +441,7 @@ mod linux_ffi {
             src_addr: *mut c_void,
             addrlen: *mut u32,
         ) -> isize;
+        pub fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
         pub fn if_nametoindex(ifname: *const c_char) -> c_uint;
     }
 
@@ -399,59 +463,117 @@ mod linux_ffi {
         open_dev_flags(path, O_RDONLY | O_SYNC | O_CLOEXEC)
     }
 
-    pub fn do_i2c_read_reg(path: &Path, addr: u16, reg: u8) -> io::Result<u8> {
+    fn set_i2c_slave(fd: c_int, addr: u16) -> io::Result<()> {
+        let rc = unsafe { ioctl(fd, I2C_SLAVE, addr as c_ulong) };
+        if rc >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(EBUSY) {
+            let force_rc = unsafe { ioctl(fd, I2C_SLAVE_FORCE, addr as c_ulong) };
+            if force_rc >= 0 {
+                return Ok(());
+            }
+            return Err(io::Error::last_os_error());
+        }
+        Err(err)
+    }
+
+    /// Reads `buf.len()` bytes starting at `start_reg` in `<= 16`-byte chunks
+    /// (matching `ux3326s_fttr.c` below ZX279133's 32B I2C hardware FIFO).
+    pub fn do_i2c_read_block(
+        path: &Path,
+        addr: u16,
+        start_reg: u8,
+        buf: &mut [u8],
+    ) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
         let fd = open_dev_flags(path, O_RDWR | O_CLOEXEC)?;
-        let mut reg_buf = [reg];
-        let mut val_buf = [0u8];
-        let mut msgs = [
-            I2cMsg {
-                addr,
-                flags: 0,
-                len: 1,
-                buf: reg_buf.as_mut_ptr(),
-            },
-            I2cMsg {
-                addr,
-                flags: I2C_M_RD,
-                len: 1,
-                buf: val_buf.as_mut_ptr(),
-            },
-        ];
-        let mut data = I2cRdwrIoctlData {
-            msgs: msgs.as_mut_ptr(),
-            nmsgs: 2,
-        };
-        let rc = unsafe { ioctl(fd, I2C_RDWR, &mut data as *mut I2cRdwrIoctlData) };
-        let res = if rc >= 0 {
-            Ok(val_buf[0])
-        } else {
-            let err = io::Error::last_os_error();
-            // Fallback to I2C_SLAVE + write/read on adapters without I2C_RDWR support.
-            if matches!(err.raw_os_error(), Some(25) | Some(95)) {
-                let s_rc = unsafe { ioctl(fd, I2C_SLAVE, addr as c_ulong) };
-                if s_rc < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    let wn = unsafe { write(fd, reg_buf.as_ptr() as *const c_void, 1) };
-                    if wn != 1 {
-                        Err(io::Error::last_os_error())
-                    } else {
-                        let rn = unsafe { read(fd, val_buf.as_mut_ptr() as *mut c_void, 1) };
-                        if rn != 1 {
-                            Err(io::Error::last_os_error())
-                        } else {
-                            Ok(val_buf[0])
-                        }
-                    }
+        let mut off = 0usize;
+        let mut res = Ok(());
+
+        while off < buf.len() {
+            let chunk = (buf.len() - off).min(super::UX3326_I2C_READ_CHUNK);
+            let mut cur_reg = start_reg.wrapping_add(off as u8);
+            let mut msgs = [
+                I2cMsg {
+                    addr,
+                    flags: 0,
+                    len: 1,
+                    buf: &mut cur_reg as *mut u8,
+                },
+                I2cMsg {
+                    addr,
+                    flags: I2C_M_RD,
+                    len: chunk as u16,
+                    buf: buf[off..off + chunk].as_mut_ptr(),
+                },
+            ];
+            let mut data = I2cRdwrIoctlData {
+                msgs: msgs.as_mut_ptr(),
+                nmsgs: 2,
+            };
+            let rc = unsafe { ioctl(fd, I2C_RDWR, &mut data as *mut I2cRdwrIoctlData) };
+            if rc >= 0 {
+                if let Err(se) = super::validate_i2c_rdwr_rc(rc, data.nmsgs) {
+                    res = Err(se);
+                    break;
                 }
             } else {
-                Err(err)
+                let err = io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(ENOTTY) | Some(EOPNOTSUPP) | Some(ENOSYS)) {
+                    if let Err(se) = set_i2c_slave(fd, addr) {
+                        res = Err(se);
+                        break;
+                    }
+                    let wn = unsafe { write(fd, &cur_reg as *const u8 as *const c_void, 1) };
+                    if wn < 0 {
+                        res = Err(io::Error::last_os_error());
+                        break;
+                    } else if wn != 1 {
+                        res = Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "short i2c register address write",
+                        ));
+                        break;
+                    }
+                    let rn = unsafe {
+                        read(
+                            fd,
+                            buf[off..off + chunk].as_mut_ptr() as *mut c_void,
+                            chunk,
+                        )
+                    };
+                    if rn < 0 {
+                        res = Err(io::Error::last_os_error());
+                        break;
+                    } else if rn != chunk as isize {
+                        res = Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "short i2c block read",
+                        ));
+                        break;
+                    }
+                } else {
+                    res = Err(err);
+                    break;
+                }
             }
-        };
+            off += chunk;
+        }
+
         unsafe {
             close(fd);
         }
         res
+    }
+
+    pub fn do_i2c_read_reg(path: &Path, addr: u16, reg: u8) -> io::Result<u8> {
+        let mut val = [0u8; 1];
+        do_i2c_read_block(path, addr, reg, &mut val)?;
+        Ok(val[0])
     }
 
     pub fn do_i2c_write_reg(path: &Path, addr: u16, reg: u8, val: u8) -> io::Result<()> {
@@ -469,21 +591,23 @@ mod linux_ffi {
         };
         let rc = unsafe { ioctl(fd, I2C_RDWR, &mut data as *mut I2cRdwrIoctlData) };
         let res = if rc >= 0 {
-            Ok(())
+            super::validate_i2c_rdwr_rc(rc, data.nmsgs)
         } else {
             let err = io::Error::last_os_error();
-            if matches!(err.raw_os_error(), Some(25) | Some(95)) {
-                let s_rc = unsafe { ioctl(fd, I2C_SLAVE, addr as c_ulong) };
-                if s_rc < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
+            if matches!(err.raw_os_error(), Some(ENOTTY) | Some(EOPNOTSUPP) | Some(ENOSYS)) {
+                set_i2c_slave(fd, addr).and_then(|()| {
                     let wn = unsafe { write(fd, buf.as_ptr() as *const c_void, 2) };
-                    if wn != 2 {
+                    if wn < 0 {
                         Err(io::Error::last_os_error())
+                    } else if wn != 2 {
+                        Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "short i2c register write",
+                        ))
                     } else {
                         Ok(())
                     }
-                }
+                })
             } else {
                 Err(err)
             }
@@ -492,6 +616,11 @@ mod linux_ffi {
             close(fd);
         }
         res
+    }
+
+    /// Strictly read-only I2C slave presence probe (reads 1 byte from UX3326S reg `0x2c`).
+    pub fn do_i2c_probe_addr(path: &Path, addr: u16) -> bool {
+        do_i2c_read_reg(path, addr, 0x2c).is_ok()
     }
 
     pub fn do_spi_ioctl(path: &Path, cmd: u32, req: &mut super::Zx201SpiRequest) -> io::Result<()> {
@@ -510,8 +639,81 @@ mod linux_ffi {
             None => Ok(()),
         }
     }
+}
 
-    use std::path::Path;
+/// Parsed snapshot of kernel `fttr_status` / `fttr_ctrl` sysfs attributes (patch `765`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FttrSysfsStatus {
+    pub ready: Option<bool>,
+    pub pon_abs: Option<bool>,
+    pub laser_allowed: Option<bool>,
+    pub tx_disable: Option<bool>,
+    pub bob_reset_n: Option<bool>,
+    pub fttr_ctrl_en: Option<bool>,
+    pub pon_configured: Option<bool>,
+    pub compat_active: Option<bool>,
+}
+
+impl FttrSysfsStatus {
+    /// Fail-closed check: returns `true` ONLY when kernel `fttr_status` explicitly and
+    /// unambiguously confirms ALL required readiness/interlock flags:
+    /// `ready=1`, `pon_abs=0`, `bob_reset_n=1`, `tx_disable=0`, `fttr_ctrl_en=1`,
+    /// `pon_configured=1`, `compat_active=1`, and `laser_allowed=1`.
+    /// Any missing (`None`) or unexpected value fails closed (`false`).
+    pub fn confirms_laser_allowed(&self) -> bool {
+        self.ready == Some(true)
+            && self.pon_abs == Some(false)
+            && self.bob_reset_n == Some(true)
+            && self.tx_disable == Some(false)
+            && self.fttr_ctrl_en == Some(true)
+            && self.pon_configured == Some(true)
+            && self.compat_active == Some(true)
+            && self.laser_allowed == Some(true)
+    }
+
+    /// Returns `true` ONLY when kernel `fttr_status` explicitly confirms laser is OFF
+    /// (`tx_disable=1` AND `laser_allowed=0`).
+    pub fn confirms_laser_off(&self) -> bool {
+        self.tx_disable == Some(true) && self.laser_allowed == Some(false)
+    }
+}
+
+/// Parses whitespace-separated `key=0`/`key=1` tokens from ZX279201 `fttr_status` / `fttr_ctrl`.
+pub fn parse_fttr_sysfs_status(text: &str) -> FttrSysfsStatus {
+    let mut out = FttrSysfsStatus::default();
+    for tok in text.split_ascii_whitespace() {
+        let Some((k, v)) = tok.split_once('=') else {
+            continue;
+        };
+        let bit = match v {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        };
+        match k {
+            "ready" => out.ready = bit,
+            "pon_abs" => out.pon_abs = bit,
+            "laser_allowed" => out.laser_allowed = bit,
+            "tx_disable" => out.tx_disable = bit,
+            "bob_reset_n" => out.bob_reset_n = bit,
+            "fttr_ctrl_en" => out.fttr_ctrl_en = bit,
+            "pon_configured" => out.pon_configured = bit,
+            "compat_active" => out.compat_active = bit,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Reads and parses a kernel `fttr_status` sysfs file from disk.
+pub fn read_fttr_sysfs_status(path: &Path) -> Result<FttrSysfsStatus> {
+    let text = fs::read_to_string(path).map_err(|e| {
+        OltError::Io(format!(
+            "读取内核 fttr_status 节点 {} 失败: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(parse_fttr_sysfs_status(&text))
 }
 
 /// Real Linux SPI register bus talking to `/dev/peripheral` via 16-byte ioctls `0x35`/`0x36`/`0x37`.
@@ -520,6 +722,7 @@ pub struct LinuxSpiBus {
     fttr_ctrl_path: Option<PathBuf>,
     fttr_status_path: Option<PathBuf>,
     laser_allowed: AtomicBool,
+    reset_epoch: AtomicUsize,
     io_lock: Mutex<()>,
 }
 
@@ -535,13 +738,21 @@ impl LinuxSpiBus {
             fttr_ctrl_path,
             fttr_status_path,
             laser_allowed: AtomicBool::new(false),
+            reset_epoch: AtomicUsize::new(0),
             io_lock: Mutex::new(()),
         }
     }
 
     /// Creates a bus using default `/dev/peripheral` and auto-discovered ZX279201 sysfs control nodes.
     pub fn open_default() -> Self {
-        let (ctrl, status) = discover_fttr_sysfs_paths(Path::new("/sys/bus/spi/drivers/zx279201"));
+        let (mut ctrl, mut status) =
+            discover_fttr_sysfs_paths(Path::new("/sys/bus/spi/drivers/zx279201"));
+        if ctrl.is_none() && status.is_none() {
+            let (d_ctrl, d_status) =
+                discover_fttr_sysfs_paths_in_spi_devices(Path::new("/sys/bus/spi/devices"));
+            ctrl = d_ctrl;
+            status = d_status;
+        }
         Self::new(DEFAULT_PERIPHERAL_DEV, ctrl, status)
     }
 
@@ -562,15 +773,13 @@ impl LinuxSpiBus {
         self.laser_allowed.store(allowed, Ordering::SeqCst);
     }
 
-    /// Reads `laser_allowed=1` and `tx_disable=0` from kernel `fttr_status` when available.
+    /// Reads `laser_allowed=1` (and verifies `tx_disable!=1`) from kernel `fttr_status` when available.
     pub fn refresh_laser_allowed_from_sysfs(&self) -> Result<bool> {
         let Some(ref path) = self.fttr_status_path else {
             return Ok(self.laser_allowed.load(Ordering::SeqCst));
         };
-        let text = fs::read_to_string(path)?;
-        let allowed = text
-            .split_ascii_whitespace()
-            .any(|tok| tok == "laser_allowed=1");
+        let status = read_fttr_sysfs_status(path)?;
+        let allowed = status.confirms_laser_allowed();
         self.laser_allowed.store(allowed, Ordering::SeqCst);
         Ok(allowed)
     }
@@ -615,6 +824,13 @@ impl Zx279201Bus for LinuxSpiBus {
         if spi_word_addr == top::REG_GUARDED_NOOP_WRITE {
             return Ok(());
         }
+        // Defense-in-depth: block writes to ZX279201 TOP CRM/SYSCTRL (`0x000000..=0x00000a`),
+        // where `0x000003` aliases `0x000000` and kills the chip clock/reset domain.
+        if spi_word_addr <= top::REG_OPTICAL_STATE {
+            return Err(OltError::SafetyInterlock(format!(
+                "拒绝写入 ZX279201 TOP 只读/CRM 寄存器 0x{spi_word_addr:06x}"
+            )));
+        }
         // Fail-safe mirror of the kernel dual-register laser interlock before sending over SPI:
         if !self.is_laser_allowed() {
             if spi_word_addr == gpon::GDTX_TX_CFG {
@@ -628,11 +844,22 @@ impl Zx279201Bus for LinuxSpiBus {
             .lock()
             .map_err(|_| OltError::Bus("SPI 总线互斥锁异常".to_string()))?;
         let mut req = Zx201SpiRequest::new_write(spi_word_addr, val);
+        if spi_word_addr == top::REG_GPIO_DIR_OUT && val & top::GPIO6_UX3326_RST_N_BIT == 0 {
+            self.reset_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         self.exec_ioctl(ZX201_IOC_WRITE, &mut req)
+    }
+
+    fn ux3326_reset_epoch(&self) -> usize {
+        self.reset_epoch.load(Ordering::SeqCst)
     }
 
     fn is_laser_allowed(&self) -> bool {
         self.laser_allowed.load(Ordering::SeqCst)
+    }
+
+    fn set_laser_allowed_state(&self, allowed: bool) {
+        self.set_laser_allowed(allowed);
     }
 }
 
@@ -648,6 +875,44 @@ pub fn discover_fttr_sysfs_paths(driver_root: &Path) -> (Option<PathBuf>, Option
         .collect();
     dirs.sort();
     for dir in dirs {
+        let ctrl = dir.join("fttr_ctrl");
+        let status = dir.join("fttr_status");
+        if ctrl.exists() || status.exists() {
+            return (
+                ctrl.exists().then_some(ctrl),
+                status.exists().then_some(status),
+            );
+        }
+    }
+    (None, None)
+}
+
+/// Discovers `(fttr_ctrl, fttr_status)` sysfs paths under `/sys/bus/spi/devices` by matching
+/// `spi*` entries whose `of_node/compatible` contains `zte,zx279201` (matching `ux3326s_fttr.c`).
+pub fn discover_fttr_sysfs_paths_in_spi_devices(
+    spi_devices_root: &Path,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let Ok(entries) = fs::read_dir(spi_devices_root) else {
+        return (None, None);
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map_or(false, |s| s.starts_with("spi"))
+        })
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let compat_path = dir.join("of_node").join("compatible");
+        if let Ok(compat) = fs::read(&compat_path) {
+            let matches_zx201 = compat.split(|&b| b == 0).any(|c| c == b"zte,zx279201");
+            if !matches_zx201 {
+                continue;
+            }
+        }
         let ctrl = dir.join("fttr_ctrl");
         let status = dir.join("fttr_status");
         if ctrl.exists() || status.exists() {
@@ -709,6 +974,7 @@ struct IndirEngineState {
 
 #[derive(Debug, Default)]
 struct InMemoryState {
+    reset_epoch: usize,
     regs: HashMap<u32, u32>,
     ops: Vec<BusOp>,
     indir_mem: HashMap<(u32, u16, u32), Vec<u32>>,
@@ -758,6 +1024,7 @@ impl InMemoryBus {
         st.regs.insert(xgpon::XGDTX_TX_CFG, xgpon::XGDTX_TX_CFG_PONDIS);
         st.regs.insert(regs::pub_fabric::PUB_INIT_DONE, 1);
         st.regs.insert(regs::pub_fabric::MOPC_INIT_DONE, 1);
+        st.regs.insert(gpon::GURX_INIT_DONE, gpon::GURX_INIT_DONE_MASK);
         // DBA ready status bits
         st.regs.insert(gpon::TDBA_CBAC, 1 << 16); // cbardy_g = 1
         st.regs.insert(xgpon::ODBA_CBAC, 1 << 16); // cbardy = 1
@@ -787,7 +1054,11 @@ impl InMemoryBus {
 
     /// Directly seeds a register value without logging an op (for test setup).
     pub fn seed_reg(&self, addr: u32, val: u32) {
-        self.state.lock().unwrap().regs.insert(addr, val);
+        let mut st = self.state.lock().unwrap();
+        if addr == top::REG_GPIO_DIR_OUT && val & top::GPIO6_UX3326_RST_N_BIT == 0 {
+            st.reset_epoch = st.reset_epoch.wrapping_add(1);
+        }
+        st.regs.insert(addr, val);
     }
 
     /// Reads the raw simulated register map value without logging an op.
@@ -928,7 +1199,7 @@ impl InMemoryBus {
                     return Some((base_cmd, rd_shift, mem_mask, max_w, 0x05 + (addr - base_cmd)));
                 }
             } else {
-                for pon in 0..=regs::MAX_PON_PORT as u32 {
+                for pon in 0..=regs::SILICON_MAX_PON_PORT as u32 {
                     let cmd = base_cmd + pon * stride;
                     if addr >= cmd && addr < cmd + 2 + max_w as u32 {
                         return Some((cmd, rd_shift, mem_mask, max_w, 0x05 + (addr - cmd)));
@@ -1109,6 +1380,10 @@ impl InMemoryBus {
 }
 
 impl Zx279201Bus for InMemoryBus {
+    fn ux3326_reset_epoch(&self) -> usize {
+        self.state.lock().unwrap().reset_epoch
+    }
+
     fn read32(&self, spi_word_addr: u32) -> Result<u32> {
         let mut st = self.state.lock().unwrap();
         let val = st.regs.get(&spi_word_addr).copied().unwrap_or(0);
@@ -1133,11 +1408,21 @@ impl Zx279201Bus for InMemoryBus {
         if spi_word_addr == top::REG_GUARDED_NOOP_WRITE {
             return Ok(());
         }
+        // Defense-in-depth: block writes to ZX279201 TOP CRM/SYSCTRL (`0x000000..=0x00000a`),
+        // where `0x000003` aliases `0x000000` and kills the chip clock/reset domain.
+        if spi_word_addr <= top::REG_OPTICAL_STATE {
+            return Err(OltError::SafetyInterlock(format!(
+                "拒绝写入 ZX279201 TOP 只读/CRM 寄存器 0x{spi_word_addr:06x}"
+            )));
+        }
         if spi_word_addr == top::REG_GPIO_DIR_OUT {
             // Mirror kernel GPIO6-only mask: clear BIT22 (output) and update BIT6 (RST_N).
             let mut st = self.state.lock().unwrap();
             let cur = st.regs.get(&spi_word_addr).copied().unwrap_or(0);
             let next = (cur & !top::GPIO6_UX3326_MASK) | (val & top::GPIO6_UX3326_RST_N_BIT);
+            if next & top::GPIO6_UX3326_RST_N_BIT == 0 {
+                st.reset_epoch = st.reset_epoch.wrapping_add(1);
+            }
             st.regs.insert(spi_word_addr, next);
             st.ops.push(BusOp::Write {
                 addr: spi_word_addr,
@@ -1164,6 +1449,14 @@ impl Zx279201Bus for InMemoryBus {
 
     fn is_laser_allowed(&self) -> bool {
         self.laser_allowed.load(Ordering::SeqCst)
+    }
+
+    fn set_laser_allowed_state(&self, allowed: bool) {
+        if allowed {
+            self.laser_allowed.store(true, Ordering::SeqCst);
+        } else {
+            self.set_laser_allowed(false);
+        }
     }
 }
 
@@ -1347,31 +1640,92 @@ impl MiniOltRawSocket {
         Err(OltError::Io("非 Linux 平台不支持原始报文发送".to_string()))
     }
 
+    /// Receives a single raw Ethernet frame with a hard wall-clock deadline and cooperative cancellation.
     #[cfg(target_os = "linux")]
-    pub fn recv_wire(&self, buf: &mut [u8]) -> Result<usize> {
-        let n = unsafe {
-            linux_ffi::recvfrom(
-                self.fd,
-                buf.as_mut_ptr() as *mut std::os::raw::c_void,
-                buf.len(),
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if n < 0 {
-            Err(OltError::Io(format!(
-                "接收管理报文失败: {}",
-                std::io::Error::last_os_error()
-            )))
-        } else {
-            Ok(n as usize)
+    pub fn recv_wire_deadline(
+        &self,
+        buf: &mut [u8],
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
+        loop {
+            if cancel.map_or(false, |c| c.load(Ordering::SeqCst)) {
+                return Err(OltError::Io("管理报文接收已取消".to_string()));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(OltError::Timeout("等待管理报文接收超时".to_string()));
+            }
+            let rem_ms = deadline.saturating_duration_since(now).as_millis();
+            let slice_ms = rem_ms.clamp(1, 50) as std::os::raw::c_int;
+            let mut pfd = linux_ffi::PollFd {
+                fd: self.fd,
+                events: linux_ffi::POLLIN,
+                revents: 0,
+            };
+            let prc = unsafe { linux_ffi::poll(&mut pfd as *mut linux_ffi::PollFd, 1, slice_ms) };
+            if prc == 0 {
+                continue;
+            }
+            if prc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(linux_ffi::EINTR) {
+                    continue;
+                }
+                return Err(OltError::Io(format!("等待管理报文 poll 失败: {err}")));
+            }
+            if (pfd.revents & (linux_ffi::POLLERR | linux_ffi::POLLHUP | linux_ffi::POLLNVAL)) != 0
+            {
+                return Err(OltError::Io(format!(
+                    "管理网口 {} 套接字异常断开 (revents=0x{:x})",
+                    self.iface, pfd.revents
+                )));
+            }
+            if (pfd.revents & linux_ffi::POLLIN) == 0 {
+                continue;
+            }
+            let n = unsafe {
+                linux_ffi::recvfrom(
+                    self.fd,
+                    buf.as_mut_ptr() as *mut std::os::raw::c_void,
+                    buf.len(),
+                    linux_ffi::MSG_DONTWAIT,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.raw_os_error(),
+                    Some(linux_ffi::EINTR) | Some(linux_ffi::EAGAIN)
+                ) {
+                    continue;
+                }
+                return Err(OltError::Io(format!("接收管理报文失败: {err}")));
+            }
+            return Ok(n as usize);
         }
     }
 
+    /// Receives a single raw Ethernet frame with a hard wall-clock deadline and cooperative cancellation.
     #[cfg(not(target_os = "linux"))]
-    pub fn recv_wire(&self, _buf: &mut [u8]) -> Result<usize> {
+    pub fn recv_wire_deadline(
+        &self,
+        _buf: &mut [u8],
+        _deadline: Instant,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
         Err(OltError::Io("非 Linux 平台不支持原始报文接收".to_string()))
+    }
+
+    /// Receives a single raw Ethernet frame using the default bounded deadline (`DEFAULT_OMCI_RECV_TIMEOUT_MS`).
+    pub fn recv_wire(&self, buf: &mut [u8]) -> Result<usize> {
+        self.recv_wire_deadline(
+            buf,
+            Instant::now() + Duration::from_millis(DEFAULT_OMCI_RECV_TIMEOUT_MS),
+            None,
+        )
     }
 }
 
@@ -1456,9 +1810,11 @@ impl FttrGemTable {
     }
 
     /// Formats the GEM list in kernel `fttr_gem_list_store` whitespace-separated decimal syntax.
+    /// Always emits a trailing newline (`"\n"` when empty) so Linux sysfs `vfs_write()` invokes
+    /// `fttr_gem_list_store` with `count = 1` instead of being a 0-byte no-op.
     pub fn format_sysfs_value(&self) -> String {
         if self.gems.is_empty() {
-            return String::new();
+            return String::from("\n");
         }
         let mut out = String::new();
         for (i, g) in self.gems.iter().enumerate() {
@@ -1520,12 +1876,27 @@ impl FttrGemTable {
     }
 }
 
+/// Clears kernel `/sys/class/net/fttr0/fttr_gem_list` using newline-terminated semantics (`"\n"`),
+/// matching [`crate::policy::LinuxFttrSysfs::sync_gem_list`] so Linux sysfs always runs the store hook.
+pub fn clear_fttr_gem_list_sysfs(path: &Path) -> Result<()> {
+    fs::write(path, "\n").map_err(|e| {
+        OltError::Io(format!(
+            "清空数据通道 GEM 列表 {} 失败: {e}",
+            path.display()
+        ))
+    })
+}
+
 // ============================================================================
 // UX3326S BOSA I2C Bus Abstraction (Linux `/dev/i2c-*` + Offline Mock Model)
 // ============================================================================
 
 /// Live-verified 7-bit I2C slave address of the UX3326S BOSA transceiver (`0x60`).
 pub const UX3326_I2C_ADDR: u16 = 0x60;
+/// Live-verified default Linux I2C bus number on G100S-17N3 / G100P-17N3 (`/dev/i2c-1`).
+pub const UX3326_DEFAULT_I2C_BUS: u32 = 1;
+/// Maximum I2C read chunk size (`<= 16 B`, safely below ZX279133 32 B hardware FIFO).
+pub const UX3326_I2C_READ_CHUNK: usize = 16;
 
 /// Device-tree fallback paths for resolving `zte,fttr-i2c` across ZX279133 & ZX279132 boards.
 pub const UX3326_DT_FALLBACK_PATHS: &[&str] = &[
@@ -1546,11 +1917,20 @@ pub trait Ux3326I2cBus: Send + Sync {
     /// Writes a single 8-bit register to 7-bit I2C slave `addr`.
     fn write_reg(&self, addr: u16, reg: u8, val: u8) -> Result<()>;
 
+    /// Reads `buf.len()` consecutive registers starting at `start_reg`.
+    /// Linux implementations chunk to `<= 16` bytes via `I2C_RDWR` (matching `ux3326s_fttr.c`).
+    fn read_block(&self, addr: u16, start_reg: u8, buf: &mut [u8]) -> Result<()> {
+        for (i, slot) in buf.iter_mut().enumerate() {
+            *slot = self.read_reg(addr, start_reg.wrapping_add(i as u8))?;
+        }
+        Ok(())
+    }
+
     /// Reads a big-endian 16-bit ADC value from consecutive registers `(reg_hi, reg_hi + 1)`.
     fn read_be16(&self, addr: u16, reg_hi: u8) -> Result<u16> {
-        let hi = self.read_reg(addr, reg_hi)?;
-        let lo = self.read_reg(addr, reg_hi.wrapping_add(1))?;
-        Ok(u16::from_be_bytes([hi, lo]))
+        let mut raw = [0u8; 2];
+        self.read_block(addr, reg_hi, &mut raw)?;
+        Ok(u16::from_be_bytes(raw))
     }
 
     /// Human-readable bus identifier for diagnostics.
@@ -1567,14 +1947,191 @@ fn read_be32_file(path: &Path) -> Option<u32> {
     Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-/// Resolves the Linux I2C bus number bound to `zte,fttr-i2c` via sysfs/device-tree phandles.
+fn read_dt_string_file(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let trimmed = match bytes.iter().position(|&b| b == 0) {
+        Some(idx) => &bytes[..idx],
+        None => &bytes[..],
+    };
+    let s = std::str::from_utf8(trimmed).ok()?.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn list_i2c_sysfs_buses(i2c_devices_dir: &Path) -> Vec<(u32, PathBuf)> {
+    let Ok(entries) = fs::read_dir(i2c_devices_dir) else {
+        return Vec::new();
+    };
+    let mut devs = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let Some(num_str) = name.strip_prefix("i2c-") else {
+            continue;
+        };
+        if let Ok(bus_num) = num_str.parse::<u32>() {
+            devs.push((bus_num, entry.path()));
+        }
+    }
+    devs.sort_by_key(|(n, _)| *n);
+    devs
+}
+
+fn resolve_i2c_bus_by_phandle(i2c_devices_dir: &Path, want_ph: u32) -> Option<u32> {
+    for (bus_num, dev_dir) in list_i2c_sysfs_buses(i2c_devices_dir) {
+        let ph_path = dev_dir.join("of_node").join("phandle");
+        if read_be32_file(&ph_path) == Some(want_ph) {
+            return Some(bus_num);
+        }
+    }
+    None
+}
+
+fn resolve_dt_alias_i2c1(
+    dt_base_dir: &Path,
+    i2c_devices_dir: &Path,
+    dev_dir: &Path,
+) -> Option<u32> {
+    let alias_val = read_dt_string_file(&dt_base_dir.join("aliases").join("i2c1"))?;
+    let rel_node = alias_val.trim_start_matches('/');
+    if !rel_node.is_empty() {
+        let alias_node_dir = dt_base_dir.join(rel_node);
+        if let Some(ph) = read_be32_file(&alias_node_dir.join("phandle")) {
+            if ph != 0 {
+                if let Some(bus_num) = resolve_i2c_bus_by_phandle(i2c_devices_dir, ph) {
+                    return Some(bus_num);
+                }
+            }
+        }
+
+        // Match by DT node basename (e.g. `i2c@14f04000`) when phandle is absent.
+        if let Some(alias_base) = Path::new(rel_node).file_name().and_then(|s| s.to_str()) {
+            for (bus_num, dev_sys_dir) in list_i2c_sysfs_buses(i2c_devices_dir) {
+                let of_node = dev_sys_dir.join("of_node");
+                if let Ok(canon) = fs::canonicalize(&of_node) {
+                    if canon.file_name().and_then(|s| s.to_str()) == Some(alias_base) {
+                        return Some(bus_num);
+                    }
+                }
+                if let Some(node_name) = read_dt_string_file(&of_node.join("name")) {
+                    if alias_base == node_name || alias_base.starts_with(&format!("{node_name}@")) {
+                        if bus_num == UX3326_DEFAULT_I2C_BUS {
+                            return Some(bus_num);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Alias `i2c1` is explicitly present in DT: bind bus 1 when `/dev/i2c-1` or sysfs `i2c-1` exists.
+    if dev_dir.join(format!("i2c-{UX3326_DEFAULT_I2C_BUS}")).exists()
+        || i2c_devices_dir
+            .join(format!("i2c-{UX3326_DEFAULT_I2C_BUS}"))
+            .exists()
+    {
+        return Some(UX3326_DEFAULT_I2C_BUS);
+    }
+    None
+}
+
+/// Resolves the Linux I2C bus number for UX3326S (`@0x60`), matching `ux3326s_fttr.c` and G100S-17N3 DTS:
+/// 1. `zte,fttr-i2c` DT phandle (legacy/custom boards);
+/// 2. DT alias `i2c1` (`aliases/i2c1`, live G100S-17N3 / G100P-17N3 DTS);
+/// 3. Live read-only `@0x60` probe on `/dev/i2c-1` first, then scanning remaining `/dev/i2c-*`;
+/// 4. Direct `/dev/i2c-1` fallback (cold boot when GPIO6 holds UX3326S in reset before `bob_reset=1`).
 pub fn discover_ux3326_i2c_bus() -> Option<u32> {
     let fallbacks: Vec<&Path> = UX3326_DT_FALLBACK_PATHS.iter().map(Path::new).collect();
-    discover_ux3326_i2c_bus_in(
+    let dt_base = if Path::new("/sys/firmware/devicetree/base").exists() {
+        Path::new("/sys/firmware/devicetree/base")
+    } else {
+        Path::new("/proc/device-tree")
+    };
+    #[cfg(target_os = "linux")]
+    let probe_fn = linux_ffi::do_i2c_probe_addr;
+    #[cfg(not(target_os = "linux"))]
+    let probe_fn = |_path: &Path, _addr: u16| -> bool { false };
+
+    discover_ux3326_i2c_bus_full(
         Path::new("/sys/bus/spi/devices"),
         Path::new("/sys/bus/i2c/devices"),
+        dt_base,
+        Path::new("/dev"),
         &fallbacks,
+        probe_fn,
     )
+}
+
+/// Full testable UX3326S I2C discovery supporting DT `zte,fttr-i2c`, DT alias `i2c1`,
+/// live `@0x60` bus scanning (prioritizing `i2c-1`), and cold-boot `/dev/i2c-1` fallback.
+pub fn discover_ux3326_i2c_bus_full<F>(
+    spi_devices_dir: &Path,
+    i2c_devices_dir: &Path,
+    dt_base_dir: &Path,
+    dev_dir: &Path,
+    fallback_dt_paths: &[&Path],
+    mut probe_fn: F,
+) -> Option<u32>
+where
+    F: FnMut(&Path, u16) -> bool,
+{
+    // 1. Preserve `zte,fttr-i2c` DT phandle compatibility path.
+    if let Some(bus_num) = discover_ux3326_i2c_bus_in(spi_devices_dir, i2c_devices_dir, fallback_dt_paths) {
+        return Some(bus_num);
+    }
+
+    // 2. Resolve DT alias `i2c1` (G100S-17N3 / G100P-17N3 / G7715V5).
+    if let Some(bus_num) = resolve_dt_alias_i2c1(dt_base_dir, i2c_devices_dir, dev_dir) {
+        return Some(bus_num);
+    }
+
+    // 3. Scan `/dev/i2c-*` for live UX3326S `@0x60` response, strictly prioritizing `i2c-1` first,
+    //    then buses >= 2 in ascending order, and bus 0 last (bus 0 holds upstream GN28L95 BOSA).
+    let mut candidates: Vec<(u32, PathBuf)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dev_dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            let Some(num_str) = name.strip_prefix("i2c-") else {
+                continue;
+            };
+            if let Ok(bus_num) = num_str.parse::<u32>() {
+                candidates.push((bus_num, entry.path()));
+            }
+        }
+    }
+    candidates.sort_by_key(|(n, _)| {
+        if *n == UX3326_DEFAULT_I2C_BUS {
+            (0u8, *n)
+        } else if *n == 0 {
+            (2u8, *n)
+        } else {
+            (1u8, *n)
+        }
+    });
+    for (bus_num, dev_path) in &candidates {
+        if probe_fn(dev_path, UX3326_I2C_ADDR) {
+            return Some(*bus_num);
+        }
+    }
+
+    // 4. Cold-boot fallback: if `/dev/i2c-1` exists (UX3326S may still be in GPIO6 reset prior to
+    //    `bob_reset=1`), return bus 1 so bring-up can release GPIO6 and initialize `@0x60`.
+    if dev_dir
+        .join(format!("i2c-{UX3326_DEFAULT_I2C_BUS}"))
+        .exists()
+    {
+        return Some(UX3326_DEFAULT_I2C_BUS);
+    }
+
+    None
 }
 
 /// Testable phandle resolver matching `zte,fttr-i2c` against `i2c-<N>/of_node/phandle`.
@@ -1611,31 +2168,10 @@ pub fn discover_ux3326_i2c_bus_in(
     }
 
     let want_ph = target_phandle?;
-    let entries = fs::read_dir(i2c_devices_dir).ok()?;
-    let mut devs: Vec<(u32, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        let Some(name) = fname.to_str() else {
-            continue;
-        };
-        let Some(num_str) = name.strip_prefix("i2c-") else {
-            continue;
-        };
-        if let Ok(bus_num) = num_str.parse::<u32>() {
-            devs.push((bus_num, entry.path()));
-        }
-    }
-    devs.sort_by_key(|(n, _)| *n);
-    for (bus_num, dev_dir) in devs {
-        let ph_path = dev_dir.join("of_node").join("phandle");
-        if read_be32_file(&ph_path) == Some(want_ph) {
-            return Some(bus_num);
-        }
-    }
-    None
+    resolve_i2c_bus_by_phandle(i2c_devices_dir, want_ph)
 }
 
-/// Real Linux `/dev/i2c-*` bus talking to UX3326S via `I2C_RDWR` (with `I2C_SLAVE` fallback).
+/// Real Linux `/dev/i2c-*` bus talking to UX3326S via `I2C_RDWR` (with `I2C_SLAVE`/`I2C_SLAVE_FORCE` fallback).
 pub struct LinuxUx3326I2c {
     dev_path: PathBuf,
     io_lock: Mutex<()>,
@@ -1690,6 +2226,34 @@ impl Ux3326I2cBus for LinuxUx3326I2c {
     }
 
     #[cfg(target_os = "linux")]
+    fn read_block(&self, addr: u16, start_reg: u8, buf: &mut [u8]) -> Result<()> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| OltError::Bus("I2C 总线互斥锁异常".to_string()))?;
+        linux_ffi::do_i2c_read_block(&self.dev_path, addr, start_reg, buf).map_err(|e| {
+            OltError::Bus(format!(
+                "I2C 块读取 {} @0x{addr:02x} reg 0x{start_reg:02x} ({}B) 失败: {e}",
+                self.dev_path.display(),
+                buf.len()
+            ))
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read_block(&self, addr: u16, start_reg: u8, buf: &mut [u8]) -> Result<()> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| OltError::Bus("I2C 总线互斥锁异常".to_string()))?;
+        Err(OltError::Io(format!(
+            "当前宿主机非 Linux 环境，无法块读取 {} @0x{addr:02x} reg 0x{start_reg:02x} ({}B)",
+            self.dev_path.display(),
+            buf.len()
+        )))
+    }
+
+    #[cfg(target_os = "linux")]
     fn write_reg(&self, addr: u16, reg: u8, val: u8) -> Result<()> {
         let _guard = self
             .io_lock
@@ -1720,19 +2284,64 @@ impl Ux3326I2cBus for LinuxUx3326I2c {
     }
 }
 
+const MOCK_UX3326_UNLOCK_SEQ: [u8; 4] = [0x66, 0x99, 0x55, 0xaa];
+const MOCK_UX3326_CHIP_ID: [u8; 7] = *b"UX3326S";
+
 #[derive(Debug)]
 struct MockUx3326State {
     expected_addr: u16,
-    regs: [u8; 256],
-    stuck_regs: HashMap<u8, u8>,
+    lower: [u8; 128],
+    upper_pages: HashMap<u8, [u8; 128]>,
+    chip_id: [u8; 7],
+    unlocked: bool,
+    latch_high: bool,
+    latch_pulses: u32,
+    stuck_lower: HashMap<u8, u8>,
+    stuck_upper: HashMap<(u8, u8), u8>,
     nack_all: bool,
     writes: Vec<(u16, u8, u8)>,
+    paged_writes: Vec<(u8, u8, u8)>,
 }
 
-/// Deterministic in-memory UX3326S I2C register model for offline unit tests.
+impl MockUx3326State {
+    fn new() -> Self {
+        let mut st = Self {
+            expected_addr: UX3326_I2C_ADDR,
+            lower: [0u8; 128],
+            upper_pages: HashMap::new(),
+            chip_id: MOCK_UX3326_CHIP_ID,
+            unlocked: false,
+            latch_high: false,
+            latch_pulses: 0,
+            stuck_lower: HashMap::new(),
+            stuck_upper: HashMap::new(),
+            nack_all: false,
+            writes: Vec::new(),
+            paged_writes: Vec::new(),
+        };
+        st.seed_page80_chip_id();
+        st
+    }
+
+    fn seed_page80_chip_id(&mut self) {
+        let p80 = self.upper_pages.entry(0x80).or_insert([0u8; 128]);
+        p80[0x44..0x4b].copy_from_slice(&self.chip_id); // 0xC4..=0xCA
+    }
+
+    fn current_page(&self) -> u8 {
+        self.lower[0x7f]
+    }
+}
+
+/// Deterministic in-memory paged UX3326S I2C register model for offline unit tests.
 ///
-/// Optionally couples to an [`InMemoryBus`] so pulling ZX279201 GPIO6 (`0x000038 BIT6`)
-/// low puts the mock transceiver in hardware reset (NACK + POR wipe of `0x00..0x27`).
+/// Models real UX3326S silicon:
+/// - Lower Page `0x00..=0x7F` (Lower A2 `0x00..=0x6B`, DDM `0x6D..=0x76`,
+///   unlock password `0x7B..=0x7E`, page select `0x7F`);
+/// - Upper Pages `0x80..=0x85` (Page `0x80` chip ID `"UX3326S"` at `0xC4..=0xCA`,
+///   commit latch bit 3 at `0x90`, and LUT pages `0x81..=0x85`);
+/// - Optional coupling to [`InMemoryBus`] GPIO6 (`0x000038 BIT6` active-low `RST_N`),
+///   which wipes RAM calibration tables and silences I2C while held LOW.
 pub struct MockUx3326I2c {
     state: Mutex<MockUx3326State>,
     gpio_bus: Option<Arc<InMemoryBus>>,
@@ -1747,13 +2356,7 @@ impl Default for MockUx3326I2c {
 impl MockUx3326I2c {
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(MockUx3326State {
-                expected_addr: UX3326_I2C_ADDR,
-                regs: [0u8; 256],
-                stuck_regs: HashMap::new(),
-                nack_all: false,
-                writes: Vec::new(),
-            }),
+            state: Mutex::new(MockUx3326State::new()),
             gpio_bus: None,
         }
     }
@@ -1761,13 +2364,7 @@ impl MockUx3326I2c {
     /// Creates a mock UX3326S coupled to `bus` GPIO6 (`0x000038 BIT6` active-low `RST_N`).
     pub fn with_gpio6_bus(bus: Arc<InMemoryBus>) -> Self {
         Self {
-            state: Mutex::new(MockUx3326State {
-                expected_addr: UX3326_I2C_ADDR,
-                regs: [0u8; 256],
-                stuck_regs: HashMap::new(),
-                nack_all: false,
-                writes: Vec::new(),
-            }),
+            state: Mutex::new(MockUx3326State::new()),
             gpio_bus: Some(bus),
         }
     }
@@ -1777,37 +2374,118 @@ impl MockUx3326I2c {
         self.state.lock().unwrap().nack_all = nack;
     }
 
-    /// Seeds a single register directly into the mock bank.
+    /// Seeds a single register directly into the lower bank (or current upper page if `reg >= 0x80`).
     pub fn seed_reg(&self, reg: u8, val: u8) {
-        self.state.lock().unwrap().regs[reg as usize] = val;
+        let mut st = self.state.lock().unwrap();
+        if reg < 0x80 {
+            st.lower[reg as usize] = val;
+        } else {
+            let page = st.current_page();
+            st.upper_pages.entry(page).or_insert([0u8; 128])[(reg - 0x80) as usize] = val;
+        }
     }
 
-    /// Seeds a big-endian 16-bit ADC value into `(reg_hi, reg_hi + 1)`.
+    /// Seeds a big-endian 16-bit ADC/DDM value into `(reg_hi, reg_hi + 1)` on the lower bank.
     pub fn seed_be16(&self, reg_hi: u8, val: u16) {
         let [hi, lo] = val.to_be_bytes();
         let mut st = self.state.lock().unwrap();
-        st.regs[reg_hi as usize] = hi;
-        st.regs[reg_hi.wrapping_add(1) as usize] = lo;
+        if reg_hi < 0x7f {
+            st.lower[reg_hi as usize] = hi;
+            st.lower[(reg_hi + 1) as usize] = lo;
+        }
     }
 
-    /// Injects a stuck register (writes are logged, but reads always return `stuck_val`).
+    /// Seeds the 10-byte live SFF-8472 DDM window (`0x6D..=0x76`: Temp/Vcc/Bias/Tx/Rx).
+    pub fn seed_ddm_6d(&self, raw_6d: [u8; 10]) {
+        let mut st = self.state.lock().unwrap();
+        st.lower[0x6d..0x77].copy_from_slice(&raw_6d);
+    }
+
+    /// Overrides the 7-byte Page `0x80` `0xC4..=0xCA` chip ID (default `"UX3326S"`).
+    pub fn seed_chip_id(&self, id: [u8; 7]) {
+        let mut st = self.state.lock().unwrap();
+        st.chip_id = id;
+        st.seed_page80_chip_id();
+    }
+
+    /// Injects a stuck lower-page register (writes are logged, reads always return `stuck_val`).
     pub fn inject_stuck_reg(&self, reg: u8, stuck_val: u8) {
-        self.state.lock().unwrap().stuck_regs.insert(reg, stuck_val);
+        self.state
+            .lock()
+            .unwrap()
+            .stuck_lower
+            .insert(reg, stuck_val);
     }
 
-    /// Clears a previously injected stuck register fault.
+    /// Clears a previously injected stuck lower-page register fault.
     pub fn clear_stuck_reg(&self, reg: u8) {
-        self.state.lock().unwrap().stuck_regs.remove(&reg);
+        self.state.lock().unwrap().stuck_lower.remove(&reg);
     }
 
-    /// Simulates a brown-out POR corruption on register `reg` (e.g. `0x02` or `0x08`).
+    /// Injects a stuck upper-page register on `(page, reg)` (`reg >= 0x80`).
+    pub fn inject_stuck_page_reg(&self, page: u8, reg: u8, stuck_val: u8) {
+        self.state
+            .lock()
+            .unwrap()
+            .stuck_upper
+            .insert((page, reg), stuck_val);
+    }
+
+    /// Clears a previously injected stuck upper-page register fault.
+    pub fn clear_stuck_page_reg(&self, page: u8, reg: u8) {
+        self.state.lock().unwrap().stuck_upper.remove(&(page, reg));
+    }
+
+    /// Simulates a brown-out POR corruption on lower-page register `reg`.
     pub fn inject_brownout(&self, reg: u8, corrupted_val: u8) {
-        self.state.lock().unwrap().regs[reg as usize] = corrupted_val;
+        let mut st = self.state.lock().unwrap();
+        if reg < 0x80 {
+            st.lower[reg as usize] = corrupted_val;
+        }
     }
 
-    /// Peeks a register value from the mock bank.
+    /// Simulates a full UX3326S POR brown-out wiping calibration RAM `0x00..=0x6B` and upper pages.
+    pub fn inject_full_por_wipe(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.lower[..0x6c].fill(0);
+        st.lower[0x7b..=0x7f].fill(0);
+        st.unlocked = false;
+        st.upper_pages.clear();
+        st.seed_page80_chip_id();
+    }
+
+    /// Peeks a lower-page register value from the mock bank.
     pub fn peek_reg(&self, reg: u8) -> u8 {
-        self.state.lock().unwrap().regs[reg as usize]
+        let st = self.state.lock().unwrap();
+        if reg < 0x80 {
+            st.lower[reg as usize]
+        } else {
+            let page = st.current_page();
+            st.upper_pages
+                .get(&page)
+                .map_or(0, |p| p[(reg - 0x80) as usize])
+        }
+    }
+
+    /// Peeks an upper-page register value (`reg >= 0x80`) on `page`.
+    pub fn peek_page_reg(&self, page: u8, reg: u8) -> u8 {
+        if reg < 0x80 {
+            return self.peek_reg(reg);
+        }
+        let st = self.state.lock().unwrap();
+        st.upper_pages
+            .get(&page)
+            .map_or(0, |p| p[(reg - 0x80) as usize])
+    }
+
+    /// Returns whether the unlock password sequence `[0x66, 0x99, 0x55, 0xAA]` has been written.
+    pub fn is_unlocked(&self) -> bool {
+        self.state.lock().unwrap().unlocked
+    }
+
+    /// Returns how many complete Page `0x80` reg `0x90` bit 3 latch pulses (`1 -> 0`) occurred.
+    pub fn latch_pulse_count(&self) -> u32 {
+        self.state.lock().unwrap().latch_pulses
     }
 
     /// Returns all recorded `(addr, reg, val)` writes.
@@ -1815,9 +2493,16 @@ impl MockUx3326I2c {
         self.state.lock().unwrap().writes.clone()
     }
 
-    /// Clears the recorded write log.
+    /// Returns all recorded `(current_page, reg, val)` writes.
+    pub fn paged_write_log(&self) -> Vec<(u8, u8, u8)> {
+        self.state.lock().unwrap().paged_writes.clone()
+    }
+
+    /// Clears the recorded write logs.
     pub fn clear_write_log(&self) {
-        self.state.lock().unwrap().writes.clear();
+        let mut st = self.state.lock().unwrap();
+        st.writes.clear();
+        st.paged_writes.clear();
     }
 
     fn sync_gpio6(&self, st: &mut MockUx3326State) -> Result<()> {
@@ -1827,14 +2512,40 @@ impl MockUx3326I2c {
         if let Some(ref bus) = self.gpio_bus {
             let high = (bus.peek_reg(top::REG_GPIO_DIR_OUT) & top::GPIO6_UX3326_RST_N_BIT) != 0;
             if !high {
-                // Holding active-low RST_N LOW resets init block 0x00..0x27 and silences I2C.
-                st.regs[..0x28].fill(0);
+                // Holding active-low RST_N LOW resets RAM tables `0x00..=0x6B` & upper pages,
+                // locks the device, and silences I2C (preserving seeded DDM ADC window `0x6D..=0x76`).
+                st.lower[..0x6c].fill(0);
+                st.lower[0x7b..=0x7f].fill(0);
+                st.unlocked = false;
+                st.latch_high = false;
+                st.upper_pages.clear();
+                st.seed_page80_chip_id();
                 return Err(OltError::Bus(
                     "UX3326S GPIO6 处于低电平复位态，I2C 不可访问".to_string(),
                 ));
             }
         }
         Ok(())
+    }
+
+    fn read_reg_locked(st: &MockUx3326State, reg: u8) -> u8 {
+        if reg < 0x80 {
+            if let Some(&stuck) = st.stuck_lower.get(&reg) {
+                return stuck;
+            }
+            st.lower[reg as usize]
+        } else {
+            if !st.unlocked {
+                return 0x00;
+            }
+            let page = st.current_page();
+            if let Some(&stuck) = st.stuck_upper.get(&(page, reg)) {
+                return stuck;
+            }
+            st.upper_pages
+                .get(&page)
+                .map_or(0, |p| p[(reg - 0x80) as usize])
+        }
     }
 }
 
@@ -1848,10 +2559,22 @@ impl Ux3326I2cBus for MockUx3326I2c {
                 st.expected_addr
             )));
         }
-        if let Some(&stuck) = st.stuck_regs.get(&reg) {
-            return Ok(stuck);
+        Ok(Self::read_reg_locked(&st, reg))
+    }
+
+    fn read_block(&self, addr: u16, start_reg: u8, buf: &mut [u8]) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        self.sync_gpio6(&mut st)?;
+        if addr != st.expected_addr {
+            return Err(OltError::Bus(format!(
+                "UX3326S I2C 地址不匹配: 访问 0x{addr:02x}，硬件实测地址为 0x{:02x}",
+                st.expected_addr
+            )));
         }
-        Ok(st.regs[reg as usize])
+        for (i, slot) in buf.iter_mut().enumerate() {
+            *slot = Self::read_reg_locked(&st, start_reg.wrapping_add(i as u8));
+        }
+        Ok(())
     }
 
     fn write_reg(&self, addr: u16, reg: u8, val: u8) -> Result<()> {
@@ -1863,8 +2586,30 @@ impl Ux3326I2cBus for MockUx3326I2c {
                 st.expected_addr
             )));
         }
+        let cur_page = st.current_page();
         st.writes.push((addr, reg, val));
-        st.regs[reg as usize] = val;
+        st.paged_writes.push((cur_page, reg, val));
+
+        if reg < 0x80 {
+            st.lower[reg as usize] = val;
+            if (0x7b..=0x7e).contains(&reg) && st.lower[0x7b..=0x7e] == MOCK_UX3326_UNLOCK_SEQ {
+                st.unlocked = true;
+            }
+        } else if st.unlocked {
+            let page = st.current_page();
+            // Keep Page 0x80 read-only chip ID `0xC4..=0xCA` immutable.
+            if !(page == 0x80 && (0xc4..=0xca).contains(&reg)) {
+                st.upper_pages.entry(page).or_insert([0u8; 128])[(reg - 0x80) as usize] = val;
+            }
+            if page == 0x80 && reg == 0x90 {
+                if (val & 0x08) != 0 {
+                    st.latch_high = true;
+                } else if st.latch_high {
+                    st.latch_pulses = st.latch_pulses.saturating_add(1);
+                    st.latch_high = false;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1877,19 +2622,32 @@ impl Ux3326I2cBus for MockUx3326I2c {
 // RAII Dual-Register + GPIO6 Laser Safety Interlock Guard
 // ============================================================================
 
+fn infer_fttr_status_path(ctrl_path: &Path) -> Option<PathBuf> {
+    let fname = ctrl_path.file_name()?.to_str()?;
+    let cand = match fname {
+        "fttr_ctrl" => ctrl_path.with_file_name("fttr_status"),
+        "zx279201_fttr_ctrl" => ctrl_path.with_file_name("zx279201_fttr"),
+        _ => return None,
+    };
+    cand.exists().then_some(cand)
+}
+
 /// RAII laser safety guard enforcing the dual-register TXDisable interlock
-/// (`0x004400` bit 0 + `0x030400` bit 0, plus `0x030800` bit 0 for 10G modes)
-/// tightly bound with ZX279201 GPIO6 active-low UX3326S reset (`0x000038 BIT6`).
+/// (`0x004400` bit 0 + `0x030400` bit 0, plus `0x030800` bit 0 for 10G modes),
+/// verified `fttr_status` `laser_allowed=1` sysfs readback (kernel patch `765`),
+/// and ZX279201 GPIO6 active-low UX3326S reset (`0x000038 BIT6`).
 ///
 /// On [`Drop`] (including unwind or early exit), this guard **unconditionally**
 /// forces the downstream optical laser OFF (`tx_disable=1`, `pondis_soft=1`/`txen=0`,
 /// `pondis=1`/`txen=0`), pulls `GPIO6` LOW (`BIT6=0`) to hold UX3326S in safe reset,
-/// and clears `fttr_gem_list` when configured.
+/// clears `fttr_gem_list`, and deactivates `fttr_ctrl` (`disable=1`) when enabled.
 pub struct LaserSafetyGuard {
     bus: Arc<dyn Zx279201Bus>,
     pon: u8,
     fttr_ctrl_path: Option<PathBuf>,
+    fttr_status_path: Option<PathBuf>,
     fttr_gem_list_path: Option<PathBuf>,
+    deactivate_ctrl_on_shutdown: AtomicBool,
     laser_active: AtomicBool,
     gpio6_released: AtomicBool,
 }
@@ -1902,16 +2660,77 @@ impl LaserSafetyGuard {
         fttr_ctrl_path: Option<PathBuf>,
         fttr_gem_list_path: Option<PathBuf>,
     ) -> Result<Self> {
+        crate::fabric::validate_pon_port(pon)?;
+        let inferred_status = fttr_ctrl_path.as_deref().and_then(infer_fttr_status_path);
         let guard = Self {
             bus,
             pon,
             fttr_ctrl_path,
+            fttr_status_path: inferred_status,
             fttr_gem_list_path,
+            deactivate_ctrl_on_shutdown: AtomicBool::new(false),
             laser_active: AtomicBool::new(false),
             gpio6_released: AtomicBool::new(false),
         };
         guard.assert_laser_off()?;
         Ok(guard)
+    }
+
+    /// Explicitly binds the kernel `fttr_status` sysfs path for verified `laser_allowed=1` readback.
+    pub fn with_fttr_status_path(mut self, path: Option<PathBuf>) -> Self {
+        self.fttr_status_path = path;
+        self
+    }
+
+    /// Marks whether `shutdown_safe_off` / `Drop` should also emit `disable=1\n` to `fttr_ctrl`
+    /// (matching kernel patch `765` to set `zx201_fttr_ctrl_active = false`).
+    pub fn with_deactivate_ctrl_on_shutdown(self, deactivate: bool) -> Self {
+        self.deactivate_ctrl_on_shutdown
+            .store(deactivate, Ordering::SeqCst);
+        self
+    }
+
+    pub fn fttr_ctrl_path(&self) -> Option<&Path> {
+        self.fttr_ctrl_path.as_deref()
+    }
+
+    pub fn fttr_status_path(&self) -> Option<&Path> {
+        self.fttr_status_path.as_deref()
+    }
+
+    /// Activates kernel `fttr_ctrl` (`enable=1\n`) while keeping the laser strictly OFF
+    /// (`tx_disable=1`, `laser_allowed=0`). Registers `/dev/peripheral` and unlocks `bob_reset=1`.
+    pub fn enable_fttr_ctrl(&self) -> Result<()> {
+        self.laser_active.store(false, Ordering::SeqCst);
+        self.bus.set_laser_allowed_state(false);
+        if let Some(ref ctrl) = self.fttr_ctrl_path {
+            fs::write(ctrl, "enable=1\n").map_err(|e| {
+                OltError::SafetyInterlock(format!(
+                    "激活内核 fttr_ctrl (enable=1) 失败: {e}"
+                ))
+            })?;
+            self.deactivate_ctrl_on_shutdown
+                .store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Reads the live kernel `fttr_status` sysfs snapshot when configured.
+    pub fn read_sysfs_status(&self) -> Result<Option<FttrSysfsStatus>> {
+        let Some(ref path) = self.fttr_status_path else {
+            return Ok(None);
+        };
+        read_fttr_sysfs_status(path).map(Some)
+    }
+
+    /// Returns `Some(true)` only when kernel `fttr_status` confirms `laser_allowed=1` and `tx_disable!=1`.
+    pub fn is_sysfs_laser_allowed(&self) -> Option<bool> {
+        let path = self.fttr_status_path.as_deref()?;
+        Some(
+            read_fttr_sysfs_status(path)
+                .map(|st| st.confirms_laser_allowed())
+                .unwrap_or(false),
+        )
     }
 
     /// Returns whether this guard currently considers optical emission active.
@@ -1947,10 +2766,11 @@ impl LaserSafetyGuard {
     }
 
     /// Unconditionally forces the downstream optical laser OFF across GPON/10G MACs,
-    /// legacy sysfs control, AND ZX279201 GPIO6 hardware reset LOW (`0x000038 BIT6=0`).
+    /// kernel `fttr_ctrl` (`tx_disable=1`), AND ZX279201 GPIO6 hardware reset LOW (`0x000038 BIT6=0`).
     pub fn assert_laser_off(&self) -> Result<()> {
         self.laser_active.store(false, Ordering::SeqCst);
         self.gpio6_released.store(false, Ordering::SeqCst);
+        self.bus.set_laser_allowed_state(false);
 
         let mut first_err: Option<OltError> = None;
 
@@ -1982,14 +2802,121 @@ impl LaserSafetyGuard {
             first_err.get_or_insert(e);
         }
 
-        // Hardware UX3326S reset LOW: clear GPIO6 BIT6 (0x000038)
+        // Hardware UX3326S reset LOW: clear GPIO6 BIT6 (0x000038, allowed by kernel patch 765)
         if let Err(e) = self.bus.write32(top::REG_GPIO_DIR_OUT, 0) {
             first_err.get_or_insert(e);
         }
 
         if let Some(ref gem_list) = self.fttr_gem_list_path {
             if gem_list.exists() {
-                let _ = fs::write(gem_list, "");
+                if let Err(e) = clear_fttr_gem_list_sysfs(gem_list) {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+
+        // Verify resulting hardware state after deactivation writes (fail-closed if stuck ON).
+        match self.bus.read32(gpon_cfg) {
+            Ok(v) if v == 0xffff_ffff => {
+                first_err.get_or_insert_with(|| {
+                    OltError::Bus(format!(
+                        "关光后回读 GPON TX 配置异常 (0x{gpon_cfg:06x}=0xffffffff)"
+                    ))
+                });
+            }
+            Ok(v)
+                if (v & gpon::GDTX_TX_CFG_PONDIS_SOFT) == 0
+                    || (v & gpon::GDTX_TX_CFG_TXEN) != 0 =>
+            {
+                first_err.get_or_insert_with(|| {
+                    OltError::SafetyInterlock(format!(
+                        "关光后 GPON 发射寄存器未确认关断 (0x{gpon_cfg:06x}=0x{v:08x})"
+                    ))
+                });
+            }
+            Ok(_) => {}
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+
+        match self.bus.read32(xg_cfg) {
+            Ok(v) if v == 0xffff_ffff => {
+                first_err.get_or_insert_with(|| {
+                    OltError::Bus(format!(
+                        "关光后回读 10G TX 配置异常 (0x{xg_cfg:06x}=0xffffffff)"
+                    ))
+                });
+            }
+            Ok(v)
+                if (v & xgpon::XGDTX_TX_CFG_PONDIS) == 0
+                    || (v & xgpon::XGDTX_TX_CFG_TXEN) != 0 =>
+            {
+                first_err.get_or_insert_with(|| {
+                    OltError::SafetyInterlock(format!(
+                        "关光后 10G 发射寄存器未确认关断 (0x{xg_cfg:06x}=0x{v:08x})"
+                    ))
+                });
+            }
+            Ok(_) => {}
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+
+        match self.bus.read32(top::REG_GPIO_DIR_OUT) {
+            Ok(v) if v == 0xffff_ffff => {
+                first_err.get_or_insert_with(|| {
+                    OltError::Bus("关光后回读 GPIO6 寄存器异常 (0xffffffff)".to_string())
+                });
+            }
+            Ok(v) if (v & top::GPIO6_UX3326_RST_N_BIT) != 0 => {
+                first_err.get_or_insert_with(|| {
+                    OltError::SafetyInterlock(format!(
+                        "关光后 GPIO6 硬件复位脚未确认拉低 (0x{:06x}=0x{v:08x})",
+                        top::REG_GPIO_DIR_OUT
+                    ))
+                });
+            }
+            Ok(_) => {}
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+
+        match self.bus.read32(top::REG_MINIOLT_TX_DIS) {
+            Ok(v) if v == 0xffff_ffff => {
+                first_err.get_or_insert_with(|| {
+                    OltError::Bus("关光后回读主关光位 0x004400 异常 (0xffffffff)".to_string())
+                });
+            }
+            Ok(v) if (v & top::MINIOLT_TX_DIS_BIT) == 0 => {
+                first_err.get_or_insert_with(|| {
+                    OltError::SafetyInterlock(format!(
+                        "关光后主关光位 0x004400 未置 1 (0x{v:08x})"
+                    ))
+                });
+            }
+            Ok(_) => {}
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+
+        if let Some(ref status_path) = self.fttr_status_path {
+            match read_fttr_sysfs_status(status_path) {
+                Ok(st) if !st.confirms_laser_off() => {
+                    first_err.get_or_insert_with(|| {
+                        OltError::SafetyInterlock(format!(
+                            "关光后回读内核 fttr_status 未确认关光 (tx_disable={:?}, laser_allowed={:?})",
+                            st.tx_disable, st.laser_allowed
+                        ))
+                    });
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
             }
         }
 
@@ -2000,36 +2927,163 @@ impl LaserSafetyGuard {
         }
     }
 
-    /// Requests laser emission ONLY when explicitly authorized by both caller and hardware interlock.
-    pub fn request_laser_on(&self, operator_authorized: bool) -> Result<()> {
+    /// Full safe teardown: asserts laser OFF (`tx_disable=1`), pulls GPIO6 LOW (`0x000038=0`),
+    /// clears active GEM list (`"\n"`), deactivates kernel `fttr_ctrl` (`disable=1\n`, patch `765`),
+    /// and propagates ANY deactivation or readback verification error.
+    pub fn shutdown_safe_off(&self) -> Result<()> {
+        let mut first_err = self.assert_laser_off().err();
+        if self.deactivate_ctrl_on_shutdown.swap(false, Ordering::SeqCst) {
+            if let Some(ref ctrl) = self.fttr_ctrl_path {
+                if let Err(e) = fs::write(ctrl, "disable=1\n") {
+                    first_err.get_or_insert_with(|| {
+                        OltError::SafetyInterlock(format!(
+                            "停用内核 fttr_ctrl (disable=1) 失败: {e}"
+                        ))
+                    });
+                }
+            }
+            if let Some(ref status_path) = self.fttr_status_path {
+                match read_fttr_sysfs_status(status_path) {
+                    Ok(st) if !st.confirms_laser_off() => {
+                        first_err.get_or_insert_with(|| {
+                            OltError::SafetyInterlock(format!(
+                                "停用后回读内核 fttr_status 未确认关光 (tx_disable={:?}, laser_allowed={:?})",
+                                st.tx_disable, st.laser_allowed
+                            ))
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Requests laser emission ONLY when explicitly authorized by caller AND verified by hardware/sysfs:
+    /// - When `fttr_ctrl` is bound: writes `"tx_disable=0\n"`, then MUST read back `laser_allowed=1`
+    ///   (and `tx_disable != 1`) from `fttr_status` sysfs AND `0x004400 bit 0 == 0` via SPI.
+    /// - Never fakes `laser_allowed=true` if readback fails; immediately forces safe laser OFF.
+    pub fn request_laser_on(
+        &self,
+        operator_authorized: bool,
+        xcvr: &mut crate::ux3326::Ux3326Transceiver,
+    ) -> Result<()> {
         if !operator_authorized {
             let _ = self.assert_laser_off();
             return Err(OltError::SafetyInterlock(
                 "未获得明确开光授权，拒绝开启下行激光器".to_string(),
             ));
         }
-        if !self.bus.is_laser_allowed() {
+
+        // Never release reset here. Even a short pulse invalidates the earlier calibration.
+        if let Err(e) = xcvr.verify_for_transmit(self.bus.as_ref()) {
+            let _ = self.assert_laser_off();
+            return Err(e);
+        }
+        self.gpio6_released.store(true, Ordering::SeqCst);
+
+        if let Some(ref ctrl) = self.fttr_ctrl_path {
+            let status_path = self.fttr_status_path.as_deref().ok_or_else(|| {
+                let _ = self.assert_laser_off();
+                OltError::SafetyInterlock(
+                    "缺少内核 fttr_status 回读路径，拒绝假装开启下行激光器".to_string(),
+                )
+            })?;
+
+            if !matches!(read_fttr_sysfs_status(status_path), Ok(st) if st.bob_reset_n == Some(true)) {
+                xcvr.invalidate_calibration();
+                let _ = self.assert_laser_off();
+                return Err(OltError::SafetyInterlock(
+                    "内核未确认光模块已解除复位，拒绝开光".to_string(),
+                ));
+            }
+
+            fs::write(ctrl, "tx_disable=0\n").map_err(|e| {
+                let _ = self.assert_laser_off();
+                OltError::SafetyInterlock(format!("解锁内核激光控制节点失败，已强制关光: {e}"))
+            })?;
+
+            let st = read_fttr_sysfs_status(status_path).map_err(|e| {
+                let _ = self.assert_laser_off();
+                OltError::SafetyInterlock(format!(
+                    "回读内核 fttr_status 失败，已强制关光拒绝谎报开光: {e}"
+                ))
+            })?;
+            if !st.confirms_laser_allowed() {
+                let _ = self.assert_laser_off();
+                return Err(OltError::SafetyInterlock(format!(
+                    "内核 fttr_status 完整回读未确认允许开光 (ready={:?}, pon_abs={:?}, bob_reset_n={:?}, tx_disable={:?}, fttr_ctrl_en={:?}, pon_configured={:?}, compat_active={:?}, laser_allowed={:?})，已强制关光",
+                    st.ready,
+                    st.pon_abs,
+                    st.bob_reset_n,
+                    st.tx_disable,
+                    st.fttr_ctrl_en,
+                    st.pon_configured,
+                    st.compat_active,
+                    st.laser_allowed
+                )));
+            }
+
+            let tx_dis = self.bus.read32(top::REG_MINIOLT_TX_DIS).map_err(|e| {
+                let _ = self.assert_laser_off();
+                e
+            })?;
+            if tx_dis == 0xffff_ffff {
+                let _ = self.assert_laser_off();
+                return Err(OltError::Bus(
+                    "读取硬件主关光位 0x004400 返回全 1 异常 (0xffffffff)，已强制关光".to_string(),
+                ));
+            }
+            if (tx_dis & top::MINIOLT_TX_DIS_BIT) != 0 {
+                let _ = self.assert_laser_off();
+                return Err(OltError::SafetyInterlock(
+                    "硬件主关光位 0x004400 仍处于关断状态，已强制关光".to_string(),
+                ));
+            }
+
+            self.bus.set_laser_allowed_state(true);
+            self.laser_active.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+
+        // Offline / sysfs-less mode (e.g. InMemoryBus tests): still fail-closed unless unlocked.
+        if let Some(ref status_path) = self.fttr_status_path {
+            let st = read_fttr_sysfs_status(status_path).map_err(|e| {
+                let _ = self.assert_laser_off();
+                OltError::SafetyInterlock(format!("回读 fttr_status 失败，已保持关光: {e}"))
+            })?;
+            if !st.confirms_laser_allowed() {
+                let _ = self.assert_laser_off();
+                return Err(OltError::SafetyInterlock(
+                    "fttr_status 回读未确认 laser_allowed=1，已保持关光状态".to_string(),
+                ));
+            }
+            self.bus.set_laser_allowed_state(true);
+        } else if !self.bus.is_laser_allowed() {
             let _ = self.assert_laser_off();
             return Err(OltError::SafetyInterlock(
                 "底层激光安全联锁未解锁，已保持关光状态".to_string(),
             ));
         }
 
-        // Ensure UX3326S GPIO6 reset is released HIGH before permitting laser emission.
-        if let Err(e) = self.release_ux3326_reset() {
+        let tx_dis = self.bus.read32(top::REG_MINIOLT_TX_DIS).map_err(|e| {
             let _ = self.assert_laser_off();
-            return Err(e);
+            e
+        })?;
+        if tx_dis == 0xffff_ffff {
+            let _ = self.assert_laser_off();
+            return Err(OltError::Bus(
+                "读取硬件主关光位 0x004400 返回全 1 异常 (0xffffffff)，拒绝解除 MAC 激光静默"
+                    .to_string(),
+            ));
         }
-
-        // Verify legacy hardware TXDisable (0x004400 bit 0) is cleared before enabling MAC laser
-        if let Some(ref ctrl) = self.fttr_ctrl_path {
-            fs::write(ctrl, "tx_disable=0\n").map_err(|e| {
-                let _ = self.assert_laser_off();
-                OltError::SafetyInterlock(format!("解锁内核激光控制节点失败，已强制关光: {e}"))
-            })?;
-        }
-
-        let tx_dis = self.bus.read32(top::REG_MINIOLT_TX_DIS)?;
         if (tx_dis & top::MINIOLT_TX_DIS_BIT) != 0 {
             let _ = self.assert_laser_off();
             return Err(OltError::SafetyInterlock(
@@ -2044,14 +3098,25 @@ impl LaserSafetyGuard {
 
 impl Drop for LaserSafetyGuard {
     fn drop(&mut self) {
-        // Fail-safe invariant: unconditionally force laser OFF + GPIO6 reset LOW on drop/panic.
-        let _ = self.assert_laser_off();
+        // Fail-safe invariant: unconditionally force laser OFF + GPIO6 reset LOW + disable ctrl on drop.
+        let _ = self.shutdown_safe_off();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn calibrated_xcvr(bus: &Arc<InMemoryBus>) -> crate::ux3326::Ux3326Transceiver {
+        let i2c = Arc::new(MockUx3326I2c::with_gpio6_bus(bus.clone()));
+        let mut xcvr = crate::ux3326::Ux3326Transceiver::new(
+            i2c,
+            Some(crate::integration_tests::make_v2_cal()),
+        )
+        .with_sleep_enabled(false);
+        xcvr.initialize(bus.as_ref(), false).unwrap();
+        xcvr
+    }
 
     #[test]
     fn spi_request_16b_encoding_matches_spec() {
@@ -2151,6 +3216,9 @@ mod tests {
         assert!(tbl.add_gem(4096).is_err());
         assert_eq!(tbl.format_sysfs_value(), "256 512\n");
 
+        let empty_tbl = FttrGemTable::new(&tmp);
+        assert_eq!(empty_tbl.format_sysfs_value(), "\n");
+
         tbl.sync_to_sysfs().unwrap();
         let mut tbl2 = FttrGemTable::new(&tmp);
         assert_eq!(tbl2.load_from_sysfs().unwrap(), &[256, 512]);
@@ -2160,14 +3228,20 @@ mod tests {
     #[test]
     fn laser_safety_guard_enforces_interlock_and_forces_off_on_drop() {
         let bus = Arc::new(InMemoryBus::new_zx279201());
-        let tmp_ctrl = std::env::temp_dir().join(format!(
-            "zwrt_olt_ctrl_test_{}.txt",
+        let dir = std::env::temp_dir().join(format!(
+            "zwrt_olt_ctrl_test_{}",
             std::process::id()
         ));
-        let tmp_gems = std::env::temp_dir().join(format!(
-            "zwrt_olt_gems_drop_{}.txt",
-            std::process::id()
-        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tmp_ctrl = dir.join("fttr_ctrl");
+        let tmp_status = dir.join("fttr_status");
+        let tmp_gems = dir.join("fttr_gem_list");
+        fs::write(
+            &tmp_status,
+            "ready=1 chip_id=0x201d0000 pon_abs=0 bob_reset_n=0 tx_disable=1 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=0\n",
+        )
+        .unwrap();
         fs::write(&tmp_gems, "256 257\n").unwrap();
 
         {
@@ -2179,17 +3253,33 @@ mod tests {
             )
             .unwrap();
             assert!(!guard.is_laser_active());
+            assert_eq!(guard.fttr_status_path(), Some(tmp_status.as_path()));
             assert_eq!(fs::read_to_string(&tmp_ctrl).unwrap(), "tx_disable=1\n");
-            // Refuses laser on while kernel interlock is locked
+
+            // Kernel fttr_status still reports laser_allowed=0 -> MUST refuse and force tx_disable=1!
+            let mut xcvr = calibrated_xcvr(&bus);
+            fs::write(&tmp_status, "bob_reset_n=1 tx_disable=1 laser_allowed=0\n").unwrap();
             assert!(matches!(
-                guard.request_laser_on(true),
+                guard.request_laser_on(true, &mut xcvr),
                 Err(OltError::SafetyInterlock(_))
             ));
-            // Unlock interlock -> request succeeds
-            bus.set_laser_allowed(true);
-            guard.request_laser_on(true).unwrap();
+            assert!(!guard.is_laser_active());
+            assert!(!bus.is_laser_allowed());
+            assert_eq!(fs::read_to_string(&tmp_ctrl).unwrap(), "tx_disable=1\n");
+
+            // Kernel reports full complete fttr_status with laser_allowed=1 AND tx_disable=0, AND 0x004400 cleared -> succeeds!
+            xcvr.initialize(bus.as_ref(), false).unwrap();
+            fs::write(
+                &tmp_status,
+                "ready=1 chip_id=0x201d0000 pon_abs=0 bob_reset_n=1 tx_disable=0 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1\n",
+            )
+            .unwrap();
+            bus.seed_reg(top::REG_MINIOLT_TX_DIS, 0);
+            guard.request_laser_on(true, &mut xcvr).unwrap();
             assert!(guard.is_laser_active());
+            assert!(bus.is_laser_allowed());
             assert_eq!(fs::read_to_string(&tmp_ctrl).unwrap(), "tx_disable=0\n");
+
             // Clear pondis_soft to simulate live laser
             bus.write32(gpon::GDTX_TX_CFG, gpon::GDTX_TX_CFG_BASE | gpon::GDTX_TX_CFG_TXEN)
                 .unwrap();
@@ -2198,6 +3288,7 @@ mod tests {
 
         // Guard dropped -> laser MUST be forced OFF (BIT0=1, BIT1=0), GPIO6 reset LOW, and GEM list cleared!
         assert_eq!(fs::read_to_string(&tmp_ctrl).unwrap(), "tx_disable=1\n");
+        assert!(!bus.is_laser_allowed());
         assert_eq!(bus.peek_reg(gpon::GDTX_TX_CFG) & gpon::GDTX_TX_CFG_PONDIS_SOFT, 1);
         assert_eq!(bus.peek_reg(gpon::GDTX_TX_CFG) & gpon::GDTX_TX_CFG_TXEN, 0);
         assert_eq!(bus.peek_reg(xgpon::XGDTX_TX_CFG) & xgpon::XGDTX_TX_CFG_PONDIS, 1);
@@ -2206,16 +3297,174 @@ mod tests {
             bus.peek_reg(top::REG_GPIO_DIR_OUT) & top::GPIO6_UX3326_RST_N_BIT,
             0
         );
-        assert_eq!(fs::read_to_string(&tmp_gems).unwrap(), "");
+        assert_eq!(fs::read_to_string(&tmp_gems).unwrap(), "\n");
 
-        let _ = fs::remove_file(&tmp_ctrl);
-        let _ = fs::remove_file(&tmp_gems);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn laser_guard_enable_ctrl_keeps_laser_off_and_deactivates_on_drop() {
+        let bus = Arc::new(InMemoryBus::new_zx279201());
+        let dir = std::env::temp_dir().join(format!(
+            "zwrt_olt_ctrl_lifecycle_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tmp_ctrl = dir.join("fttr_ctrl");
+        let tmp_status = dir.join("fttr_status");
+        fs::write(
+            &tmp_status,
+            "ready=1 pon_abs=0 bob_reset_n=0 tx_disable=1 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=0\n",
+        )
+        .unwrap();
+
+        {
+            let guard = LaserSafetyGuard::arm(
+                bus.clone(),
+                0,
+                Some(tmp_ctrl.clone()),
+                None,
+            )
+            .unwrap()
+            .with_fttr_status_path(Some(tmp_status.clone()));
+
+            // enable=1 activates fttr_ctrl but MUST leave laser_allowed=false!
+            guard.enable_fttr_ctrl().unwrap();
+            assert_eq!(fs::read_to_string(&tmp_ctrl).unwrap(), "enable=1\n");
+            assert!(!guard.is_laser_active());
+            assert!(!bus.is_laser_allowed());
+            assert_eq!(guard.is_sysfs_laser_allowed(), Some(false));
+
+            // If fttr_status falsely has tx_disable=1 alongside laser_allowed=1 -> MUST reject!
+            let mut xcvr = calibrated_xcvr(&bus);
+            fs::write(&tmp_status, "bob_reset_n=1 tx_disable=1 laser_allowed=1\n").unwrap();
+            bus.seed_reg(top::REG_MINIOLT_TX_DIS, 0);
+            assert!(matches!(
+                guard.request_laser_on(true, &mut xcvr),
+                Err(OltError::SafetyInterlock(_))
+            ));
+            assert!(!guard.is_laser_active());
+            assert!(!bus.is_laser_allowed());
+        }
+
+        // Dropping a guard whose fttr_ctrl was enabled MUST emit disable=1\n after tx_disable=1\n
+        // and force GPIO6 LOW!
+        assert_eq!(fs::read_to_string(&tmp_ctrl).unwrap(), "disable=1\n");
+        assert_eq!(
+            bus.peek_reg(top::REG_GPIO_DIR_OUT) & top::GPIO6_UX3326_RST_N_BIT,
+            0
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ux3326_i2c_discovery_supports_dt_alias_i2c1_probe_and_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "zwrt_olt_i2c_full_disc_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let spi_dir = root.join("spi");
+        let i2c_dir = root.join("i2c");
+        let dt_dir = root.join("dt");
+        let dev_dir = root.join("dev");
+
+        // Case 1: G100S-17N3 DTS layout — no `zte,fttr-i2c`, has `aliases/i2c1 = "/soc/i2c@14f04000"`
+        fs::create_dir_all(spi_dir.join("spi0.0/of_node")).unwrap();
+        fs::create_dir_all(i2c_dir.join("i2c-0/of_node")).unwrap();
+        fs::create_dir_all(i2c_dir.join("i2c-1/of_node")).unwrap();
+        fs::create_dir_all(dt_dir.join("aliases")).unwrap();
+        fs::create_dir_all(dt_dir.join("soc/i2c@14f04000")).unwrap();
+        fs::create_dir_all(&dev_dir).unwrap();
+
+        fs::write(dt_dir.join("aliases/i2c1"), b"/soc/i2c@14f04000\0").unwrap();
+        fs::write(
+            dt_dir.join("soc/i2c@14f04000/phandle"),
+            0x0000_0077u32.to_be_bytes(),
+        )
+        .unwrap();
+        fs::write(
+            i2c_dir.join("i2c-0/of_node/phandle"),
+            0x0000_0066u32.to_be_bytes(),
+        )
+        .unwrap();
+        fs::write(
+            i2c_dir.join("i2c-1/of_node/phandle"),
+            0x0000_0077u32.to_be_bytes(),
+        )
+        .unwrap();
+
+        let bus_alias = discover_ux3326_i2c_bus_full(
+            &spi_dir,
+            &i2c_dir,
+            &dt_dir,
+            &dev_dir,
+            &[],
+            |_, _| false,
+        );
+        assert_eq!(bus_alias, Some(1));
+
+        // Case 2: No DT alias, live 0x60 probe prioritizes i2c-1, or falls back to scanning i2c-*
+        let empty_dt = root.join("dt_empty");
+        fs::create_dir_all(&empty_dt).unwrap();
+        fs::write(dev_dir.join("i2c-0"), b"").unwrap();
+        fs::write(dev_dir.join("i2c-1"), b"").unwrap();
+        fs::write(dev_dir.join("i2c-3"), b"").unwrap();
+
+        let mut probed: Vec<String> = Vec::new();
+        let bus_probe_3 = discover_ux3326_i2c_bus_full(
+            &spi_dir,
+            &i2c_dir,
+            &empty_dt,
+            &dev_dir,
+            &[],
+            |p, addr| {
+                assert_eq!(addr, UX3326_I2C_ADDR);
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                probed.push(name.clone());
+                name == "i2c-3"
+            },
+        );
+        assert_eq!(bus_probe_3, Some(3));
+        assert_eq!(probed, vec!["i2c-1".to_string(), "i2c-3".to_string()]);
+
+        // Case 3: Cold boot (GPIO6 low -> 0x60 NACKs on all buses), `/dev/i2c-1` fallback returns Some(1)
+        let bus_fallback = discover_ux3326_i2c_bus_full(
+            &spi_dir,
+            &i2c_dir,
+            &empty_dt,
+            &dev_dir,
+            &[],
+            |_, _| false,
+        );
+        assert_eq!(bus_fallback, Some(1));
+
+        // Case 4: No DT, no `/dev/i2c-*` -> None
+        let empty_dev = root.join("dev_empty");
+        fs::create_dir_all(&empty_dev).unwrap();
+        let bus_none = discover_ux3326_i2c_bus_full(
+            &spi_dir,
+            &i2c_dir,
+            &empty_dt,
+            &empty_dev,
+            &[],
+            |_, _| false,
+        );
+        assert_eq!(bus_none, None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn gpio6_masked_allowlist_and_mock_i2c_reset_coupling() {
         assert!(is_kernel_ioctl_allowed(top::REG_GPIO_DIR_OUT, false));
         assert!(is_kernel_ioctl_allowed(top::REG_GPIO_DIR_OUT, true));
+        assert!(is_kernel_ioctl_allowed(top::REG_PON_IRQ_MASK, false));
+        assert!(!is_kernel_ioctl_allowed(top::REG_PON_IRQ_MASK, true));
+        assert!(!is_kernel_ioctl_allowed(top::REG_PON_IRQ_STA, true));
+        assert!(!is_kernel_ioctl_allowed(top::REG_OLT_LED0, true));
+        assert!(!is_kernel_ioctl_allowed(top::REG_OLT_LED1, true));
         assert!(!is_kernel_ioctl_allowed(top::REG_GPIO_IN, true));
         assert!(!is_kernel_ioctl_allowed(top::REG_MINIOLT_TX_DIS, true));
 
@@ -2280,5 +3529,168 @@ mod tests {
         let found = discover_ux3326_i2c_bus_in(&spi_dir, &i2c_dir, &[]);
         assert_eq!(found, Some(2));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p0_01_fttr_status_fails_closed_on_any_missing_or_ambiguous_field() {
+        let full = "ready=1 pon_abs=0 bob_reset_n=1 tx_disable=0 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1\n";
+        let ok_st = parse_fttr_sysfs_status(full);
+        assert!(ok_st.confirms_laser_allowed());
+        assert!(!ok_st.confirms_laser_off());
+
+        // Dropping ANY single required field must fail closed (never treat missing tx_disable as off).
+        for drop_tok in [
+            "ready=1",
+            "pon_abs=0",
+            "bob_reset_n=1",
+            "tx_disable=0",
+            "fttr_ctrl_en=1",
+            "pon_configured=1",
+            "compat_active=1",
+            "laser_allowed=1",
+        ] {
+            let partial = full.replace(drop_tok, "");
+            assert!(
+                !parse_fttr_sysfs_status(&partial).confirms_laser_allowed(),
+                "missing '{drop_tok}' must fail closed"
+            );
+        }
+
+        // Invalid/ambiguous or unsafe values must also fail closed.
+        for bad in [
+            "ready=0 pon_abs=0 bob_reset_n=1 tx_disable=0 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1",
+            "ready=1 pon_abs=1 bob_reset_n=1 tx_disable=0 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1",
+            "ready=1 pon_abs=0 bob_reset_n=0 tx_disable=0 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1",
+            "ready=1 pon_abs=0 bob_reset_n=1 tx_disable=1 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1",
+            "ready=1 pon_abs=0 bob_reset_n=1 tx_disable=maybe fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1",
+            "ready=1 pon_abs=0 bob_reset_n=1 tx_disable=0 fttr_ctrl_en=0 pon_configured=1 compat_active=1 laser_allowed=1",
+            "ready=1 pon_abs=0 bob_reset_n=1 tx_disable=0 fttr_ctrl_en=1 pon_configured=0 compat_active=1 laser_allowed=1",
+            "ready=1 pon_abs=0 bob_reset_n=1 tx_disable=0 fttr_ctrl_en=1 pon_configured=1 compat_active=0 laser_allowed=1",
+            "ready=1 pon_abs=0 bob_reset_n=1 tx_disable=0 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=0",
+        ] {
+            assert!(
+                !parse_fttr_sysfs_status(bad).confirms_laser_allowed(),
+                "invalid status must fail closed: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn p1_i2c_rdwr_count_validation_rejects_short_transfers() {
+        assert!(validate_i2c_rdwr_rc(2, 2).is_ok());
+        assert!(validate_i2c_rdwr_rc(1, 1).is_ok());
+        assert!(validate_i2c_rdwr_rc(1, 2).is_err());
+        assert!(validate_i2c_rdwr_rc(0, 2).is_err());
+        assert!(validate_i2c_rdwr_rc(0, 1).is_err());
+        assert!(validate_i2c_rdwr_rc(3, 2).is_err());
+        assert!(validate_i2c_rdwr_rc(-1, 1).is_err());
+    }
+
+    #[test]
+    fn p1_shutdown_propagates_errors_verifies_hw_and_rejects_bad_ports_and_all_ones() {
+        let bus = Arc::new(InMemoryBus::new_zx279201());
+        // Unsupported board port rejected immediately
+        assert!(matches!(
+            LaserSafetyGuard::arm(bus.clone(), 1, None, None),
+            Err(OltError::InvalidArg(_))
+        ));
+
+        // All-ones SPI sentinel on TXDisable / indirect status must fail as Bus error
+        let dead_bus = Arc::new(InMemoryBus::new_zx279201());
+        dead_bus.seed_reg(top::REG_MINIOLT_TX_DIS, 0xffff_ffff);
+        assert!(matches!(
+            dead_bus.is_laser_disabled_hw(),
+            Err(OltError::Bus(_))
+        ));
+
+        struct AllOnesStaBus {
+            inner: Arc<InMemoryBus>,
+            sta_addr: u32,
+        }
+        impl Zx279201Bus for AllOnesStaBus {
+            fn read32(&self, spi_word_addr: u32) -> Result<u32> {
+                if spi_word_addr == self.sta_addr {
+                    return Ok(0xffff_ffff);
+                }
+                self.inner.read32(spi_word_addr)
+            }
+            fn write32(&self, spi_word_addr: u32, val: u32) -> Result<()> {
+                self.inner.write32(spi_word_addr, val)
+            }
+            fn is_laser_allowed(&self) -> bool {
+                self.inner.is_laser_allowed()
+            }
+        }
+        let sta_bus = AllOnesStaBus {
+            inner: Arc::new(InMemoryBus::new_zx279201()),
+            sta_addr: IndirBase::GponGurx.sta_reg(0),
+        };
+        assert!(matches!(
+            sta_bus.pon_indir_read(IndirBase::GponGurx, 0, gpon::SUB_GURX_TCONT_ENTRY, 0, 1),
+            Err(OltError::Bus(_))
+        ));
+        assert!(matches!(
+            sta_bus.pon_indir_write(IndirBase::GponGurx, 0, gpon::SUB_GURX_TCONT_ENTRY, 0, &[1]),
+            Err(OltError::Bus(_))
+        ));
+
+        let dir = std::env::temp_dir().join(format!(
+            "zwrt_olt_shutdown_err_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Unwritable fttr_ctrl (directory path) during disable=1 MUST propagate Err!
+        let ctrl_file = dir.join("fttr_ctrl");
+        let status_file = dir.join("fttr_status");
+        let gem_file = dir.join("fttr_gem_list");
+        fs::write(&ctrl_file, "tx_disable=1\n").unwrap();
+        fs::write(
+            &status_file,
+            "ready=1 pon_abs=0 bob_reset_n=0 tx_disable=1 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=0\n",
+        )
+        .unwrap();
+        fs::write(&gem_file, "256 257\n").unwrap();
+
+        let guard = LaserSafetyGuard::arm(
+            bus.clone(),
+            0,
+            Some(ctrl_file.clone()),
+            Some(gem_file.clone()),
+        )
+        .unwrap()
+        .with_fttr_status_path(Some(status_file.clone()))
+        .with_deactivate_ctrl_on_shutdown(true);
+        // Clearing GEM list wrote "\n" (1 byte, invoking kernel store hook)
+        assert_eq!(fs::read_to_string(&gem_file).unwrap(), "\n");
+
+        // Replace fttr_ctrl with a directory so disable=1 write fails -> MUST propagate Err!
+        fs::remove_file(&ctrl_file).unwrap();
+        fs::create_dir(&ctrl_file).unwrap();
+        assert!(guard.shutdown_safe_off().is_err());
+
+        // 2. fttr_status still claiming laser active after assert_laser_off -> MUST return SafetyInterlock!
+        fs::remove_dir(&ctrl_file).unwrap();
+        fs::write(&ctrl_file, "tx_disable=1\n").unwrap();
+        let guard2 = LaserSafetyGuard::arm(
+            bus.clone(),
+            0,
+            Some(ctrl_file.clone()),
+            None,
+        )
+        .unwrap()
+        .with_fttr_status_path(Some(status_file.clone()));
+        fs::write(
+            &status_file,
+            "ready=1 pon_abs=0 bob_reset_n=1 tx_disable=0 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            guard2.assert_laser_off(),
+            Err(OltError::SafetyInterlock(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

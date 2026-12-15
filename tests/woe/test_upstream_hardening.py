@@ -504,6 +504,53 @@ int main(void)
             )
             subprocess.run([exe], check=True, timeout=6)
 
+    def test_777_wifi_wmm_qos_gated_on_prio_explicit(self):
+        patch_777 = ZTE_PATCHES / "777-net-zx279133-wifi-wmm-qos-explicit-only.patch"
+        self.assertTrue(patch_777.is_file(), "Missing 777 Wi-Fi WMM explicit-only patch")
+        offload_rel = "drivers/net/ethernet/zte/zx279133-offload.c"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / offload_rel).parent.mkdir(parents=True, exist_ok=True)
+            for path in sorted(ZTE_PATCHES.glob("*.patch")):
+                blocks = re.split(rb"(?m)(?=^--- (?:a/|/dev/null))", path.read_bytes())
+                selected = []
+                for block in blocks:
+                    m = re.search(rb"^\+\+\+ b/(\S+)", block, re.M)
+                    if m and m.group(1).decode() == offload_rel:
+                        selected.append(block)
+                if path == patch_777:
+                    self.assertEqual(len(selected), 1, "777 must touch zx279133-offload.c only")
+                    dry = subprocess.run(
+                        ["patch", "--dry-run", "-p1", "-f", "-F", "0"],
+                        cwd=work,
+                        input=path.read_bytes(),
+                        capture_output=True,
+                    )
+                    if dry.returncode or b"offset" in dry.stdout.lower() or b"fuzz" in dry.stdout.lower():
+                        self.fail(f"777 dry-run failed: {dry.stdout.decode()} {dry.stderr.decode()}")
+                for block in selected:
+                    res = subprocess.run(
+                        ["patch", "-p1", "-f", "-F", "0"],
+                        cwd=work,
+                        input=block,
+                        capture_output=True,
+                    )
+                    if res.returncode:
+                        self.fail(f"{path.name}: {res.stdout.decode()} {res.stderr.decode()}")
+
+            src = (work / offload_rel).read_text()
+            self.assertIn("zte_nppt_qos_split_enabled(offload->np) &&\n\t\t\t\t     data->prio_explicit;", src)
+            recalc_cond = "if (!split || !entry->spec.data.prio_explicit) {"
+            recalc_assign = "new_spec.wifi_sqm_qos = new_spec.multi_port &&\n"
+            self.assertIn(recalc_cond, src)
+            self.assertIn(recalc_assign, src)
+            self.assertGreater(
+                src.index(recalc_assign),
+                src.index(recalc_cond),
+                "new_spec.wifi_sqm_qos must be computed AFTER prio_explicit update",
+            )
+            self.assertIn("new_spec.gemport <= 46U && split &&\n\t\t\t\t\tnew_spec.data.prio_explicit;", src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,7 @@ var callOltDiscover = rpc.declare({
 
 var OLT_MODE_OPTIONS = [
 	{ value: 'gpon', label: 'GPON 2.5G/1.25G' },
+	{ value: 'gpon-sym', label: 'GPON-SYM 2.5G 对称（中兴 FTTR 从机）' },
 	{ value: 'xgpon', label: 'XG-PON 10G/2.5G' },
 	{ value: 'xgspon', label: 'XGS-PON 对称 10G' },
 	{ value: 'epon-1g', label: '1G-EPON' },
@@ -34,7 +35,7 @@ var OLT_MODE_OPTIONS = [
 
 var OLT_MODE_LABELS = {
 	'gpon': 'GPON 2.5G/1.25G',
-	'gpon-sym': 'GPON-SYM 2.5G 对称',
+	'gpon-sym': 'GPON-SYM 2.5G 对称（中兴 FTTR 从机）',
 	'xgpon': 'XG-PON 10G/2.5G',
 	'xgspon': 'XGS-PON 对称 10G',
 	'epon-1g': '1G-EPON',
@@ -156,11 +157,75 @@ function onuStateTone(stateText) {
 	return 'muted';
 }
 
-function normalizeOverview(raw) {
+var VALID_SERVICE_STATES = {
+	'running': true,
+	'starting': true,
+	'configured': true,
+	'stopped': true,
+	'failed': true,
+	'unknown': true
+};
+
+function serviceStateMeta(state) {
+	if (state === 'running')
+		return { tone: 'ok', text: '运行中' };
+	if (state === 'starting')
+		return { tone: 'warn', text: '启动中' };
+	if (state === 'configured')
+		return { tone: 'warn', text: '已配置未启动' };
+	if (state === 'failed')
+		return { tone: 'err', text: '运行异常' };
+	if (state === 'unknown')
+		return { tone: 'warn', text: '状态未知' };
+	return { tone: 'muted', text: '已停止' };
+}
+
+function laserStateMeta(state) {
+	if (state === 'on')
+		return { tone: 'ok', text: '激光开启' };
+	if (state === 'off')
+		return { tone: 'muted', text: '激光关闭' };
+	return { tone: 'warn', text: '激光未知' };
+}
+
+function resolveLaserState(ok, source, status, diag) {
+	if (!ok)
+		return 'unknown';
+	if (status && typeof status['激光状态'] === 'string') {
+		if (status['激光状态'] === 'on')
+			return 'on';
+		if (status['激光状态'] === 'off')
+			return 'off';
+		return 'unknown';
+	}
+	if (status && status['激光状态已知'] === false)
+		return 'unknown';
+	if (diag && diag['激光已开启'] != null) {
+		if (api.flagOn(diag['激光已开启']))
+			return 'on';
+		if (api.flagOn(diag['硬件就绪']))
+			return 'off';
+		return 'unknown';
+	}
+	if (status && status['下行激光已开启'] != null) {
+		if (api.flagOn(status['下行激光已开启']))
+			return 'on';
+		if (diag && api.flagOn(diag['硬件就绪']))
+			return 'off';
+		return 'unknown';
+	}
+	if (source === 'unavailable')
+		return 'unknown';
+	return 'unknown';
+}
+
+function normalizeOverview(raw, lastConfig) {
 	if (raw && typeof raw === 'object' && raw._normalized === true)
 		return raw;
-	var data = (raw && typeof raw === 'object') ? raw : {};
-	var cfg = (data.config && typeof data.config === 'object') ? data.config : {};
+	var hasObj = !!(raw && typeof raw === 'object');
+	var data = hasObj ? raw : {};
+	var ok = hasObj && data.ok !== false;
+	var cfg = (data.config && data.config.enabled != null) ? data.config : (lastConfig || {});
 	var sysfs = (data.sysfs && typeof data.sysfs === 'object') ? data.sysfs : {};
 	var snap = (data.snapshot && typeof data.snapshot === 'object') ? data.snapshot : null;
 
@@ -190,6 +255,32 @@ function normalizeOverview(raw) {
 	var onuList = (onusObj && Array.isArray(onusObj['从光猫列表'])) ? onusObj['从光猫列表'] : [];
 	var alarmList = (alarmsObj && Array.isArray(alarmsObj['告警列表'])) ? alarmsObj['告警列表'] : [];
 
+	var faultError = '';
+	if (typeof data.fault_error === 'string' && data.fault_error)
+		faultError = data.fault_error;
+	else if (status && typeof status['故障原因'] === 'string' && status['故障原因'])
+		faultError = status['故障原因'];
+
+	var serviceState;
+	if (!ok) {
+		serviceState = 'unknown';
+	} else if (typeof data.service_state === 'string' && VALID_SERVICE_STATES[data.service_state]) {
+		serviceState = data.service_state;
+	} else if ((status && (api.flagOn(status['故障状态']) || status['运行状态'] === 'failed')) || faultError) {
+		serviceState = 'failed';
+	} else if (data.init_available === false) {
+		serviceState = 'unknown';
+	} else if (running) {
+		serviceState = (snap && api.flagOn(snap.running)) ? 'running' : 'starting';
+	} else if (enabled === 1) {
+		serviceState = 'configured';
+	} else {
+		serviceState = 'stopped';
+	}
+
+	var source = typeof data.source === 'string' ? data.source : 'unavailable';
+	var laserState = resolveLaserState(ok, source, status, diag);
+
 	var isolateDrops = null;
 	if (status && status['已拦截横向帧数'] != null && isFinite(Number(status['已拦截横向帧数'])))
 		isolateDrops = Number(status['已拦截横向帧数']);
@@ -204,9 +295,13 @@ function normalizeOverview(raw) {
 
 	return {
 		_normalized: true,
-		ok: data.ok !== false,
-		running: running,
-		source: typeof data.source === 'string' ? data.source : 'unavailable',
+		ok: ok,
+		running: serviceState === 'running',
+		canStop: enabled === 1 || serviceState === 'running' || serviceState === 'starting',
+		serviceState: serviceState,
+		laserState: laserState,
+		initAvailable: data.init_available !== false,
+		source: source,
 		binaryAvailable: data.binary_available !== false,
 		config: {
 			enabled: enabled,
@@ -225,6 +320,7 @@ function normalizeOverview(raw) {
 		onuList: onuList,
 		alarmList: alarmList,
 		updatedAt: snap && snap.updated_at != null ? snap.updated_at : null,
+		faultError: faultError,
 		hwError: typeof data.error === 'string' ? data.error : ''
 	};
 }
@@ -343,18 +439,18 @@ return view.extend({
 		if (r.refreshBtn)
 			r.refreshBtn.disabled = this.busy;
 		if (r.discoverBtn)
-			r.discoverBtn.disabled = this.busy || !(this.overview && this.overview.running);
+			r.discoverBtn.disabled = this.busy || !(this.overview && this.overview.serviceState === 'running');
 	},
 
-	refreshOverview: function(syncForm) {
+	refreshOverview: function(syncForm, savedConfig) {
 		var self = this;
+		var lastConfig = savedConfig || this.overview.config;
 		this.setBusy(true);
 		return callOltOverview().then(function(res) {
 			self.loadError = null;
-			self.overview = normalizeOverview(res);
+			self.overview = normalizeOverview(res, lastConfig);
 			if (syncForm !== false) {
 				self.formState = {
-					enabled: self.overview.config.enabled,
 					mode: self.overview.config.mode,
 					policy_mode: self.overview.config.policy_mode
 				};
@@ -362,6 +458,7 @@ return view.extend({
 			self.patchDom();
 		}).catch(function(err) {
 			self.loadError = err && err.message ? err.message : String(err);
+			self.overview = normalizeOverview(null, lastConfig);
 			self.patchDom();
 			api.notify('error', '刷新状态失败：' + self.loadError);
 		}).then(function() {
@@ -373,24 +470,53 @@ return view.extend({
 		var self = this;
 		var nextEnabled = (enabledOverride === 0 || enabledOverride === 1)
 			? enabledOverride
-			: (this.formState && this.formState.enabled ? 1 : 0);
+			: this.overview.config.enabled;
 		var nextMode = (this.formState && this.formState.mode) ? this.formState.mode : 'gpon';
 		var nextPolicy = (this.formState && this.formState.policy_mode === 'surveillance')
 			? 'surveillance' : 'transparent';
 
 		this.setBusy(true);
 		return callOltApply(nextEnabled, nextMode, nextPolicy).then(function(res) {
-			if (!res || res.ok !== true)
-				throw new Error((res && res.error) ? String(res.error) : '保存配置失败');
-			var msg;
-			if (nextEnabled === 0)
-				msg = '下联光口已停止。';
-			else if (enabledOverride === 1)
-				msg = '下联光口已开启（' + modeText(nextMode) + ' · ' + policyShortText(nextPolicy) + '）。';
-			else
-				msg = '配置已保存并应用。';
-			api.notify('info', msg);
-			return self.refreshOverview(true);
+			/* A failed start can still save the switch, even if the next status read fails. */
+			var savedConfig = res && res.config_saved === true
+				? { enabled: nextEnabled, mode: nextMode, policy_mode: nextPolicy } : null;
+			/* Always verify runtime state via refreshOverview before announcing completion. */
+			return self.refreshOverview(true, savedConfig).then(function() {
+				if (!res || res.ok !== true) {
+					api.notify('error', (res && res.error) ? String(res.error) : '保存配置失败');
+					return;
+				}
+				var ov = self.overview || normalizeOverview(null);
+				if (self.loadError) {
+					api.notify('warning', '配置已提交，但刷新运行状态失败，请点击“刷新状态”确认。');
+					return;
+				}
+				var st = ov.serviceState;
+				if (nextEnabled === 0) {
+					if (st === 'stopped') {
+						api.notify('info', '下联光口已停止。');
+					} else if (st === 'failed') {
+						api.notify('error', '停用配置已保存，但服务停止异常：' + (ov.faultError || ov.hwError || '请检查系统日志'));
+					} else {
+						api.notify('warning', '停用配置已保存，但当前状态为“' + serviceStateMeta(st).text + '”，请稍后刷新确认。');
+					}
+					return;
+				}
+				if (st === 'running') {
+					var msg = (enabledOverride === 1)
+						? ('下联光口已开启（' + modeText(ov.config.mode) + ' · ' + policyShortText(ov.config.policy_mode) + '）。')
+						: ('配置已保存并应用（' + modeText(ov.config.mode) + ' · ' + policyShortText(ov.config.policy_mode) + '）。');
+					api.notify('info', msg);
+				} else if (st === 'starting') {
+					api.notify('warning', '配置已保存，下联光口正在启动中，请稍后点击“刷新状态”确认是否就绪。');
+				} else if (st === 'configured') {
+					api.notify('warning', '配置已保存（已配置未启动），下联光口尚未激活。');
+				} else if (st === 'failed') {
+					api.notify('error', '配置已保存，但下联光口启动异常：' + (ov.faultError || ov.hwError || '请检查硬件连接与系统日志'));
+				} else {
+					api.notify('warning', '配置已保存，当前服务状态为“' + serviceStateMeta(st).text + '”，尚未确认激活。');
+				}
+			});
 		}).catch(function(err) {
 			api.notify('error', (err && err.message) ? err.message : String(err));
 			self.setBusy(false);
@@ -399,8 +525,8 @@ return view.extend({
 
 	runDiscover: function() {
 		var self = this;
-		if (!this.overview || !this.overview.running) {
-			api.notify('warning', '请先开启下联光口后再扫描。');
+		if (!this.overview || this.overview.serviceState !== 'running') {
+			api.notify('warning', '请先开启并等待下联光口进入运行态后再扫描。');
 			return Promise.resolve();
 		}
 		var mode = (this.formState && this.formState.mode) ? this.formState.mode : this.overview.config.mode;
@@ -445,49 +571,58 @@ return view.extend({
 		var ov = this.overview || normalizeOverview(null);
 		var diag = ov.diag;
 		var st = ov.status;
-		var running = ov.running;
+		var svcState = ov.serviceState;
+		var running = svcState === 'running';
+		var svcMeta = serviceStateMeta(svcState);
+		var laserMeta = laserStateMeta(ov.laserState);
 
 		if (r.errBanner) {
 			if (this.loadError) {
 				r.errBanner.style.display = '';
 				setText(r.errBanner, '状态读取失败：' + this.loadError);
+			} else if (svcState === 'failed' && ov.faultError) {
+				r.errBanner.style.display = '';
+				setText(r.errBanner, '下联光口运行异常：' + ov.faultError);
 			} else {
 				r.errBanner.style.display = 'none';
 			}
 		}
 
 		/* Header pills (max 2) */
-		setBadge(r.hdrRunBadge, running ? 'ok' : 'muted', running ? '运行中' : '已停止');
-
-		var laserKnown = !!(diag && diag['激光已开启'] != null);
-		var laserOn = laserKnown
-			? api.flagOn(diag['激光已开启'])
-			: !!(st && st['下行激光已开启'] != null && api.flagOn(st['下行激光已开启']));
-		setBadge(r.hdrLaserBadge, laserOn ? 'ok' : 'muted', laserOn ? '激光开启' : '激光关闭');
+		setBadge(r.hdrRunBadge, svcMeta.tone, svcMeta.text);
+		setBadge(r.hdrLaserBadge, laserMeta.tone, laserMeta.text);
 
 		/* Card 1: Control & Mode */
 		if (r.statusBar)
 			r.statusBar.className = 'ont_olt_status_bar' + (running ? ' is-running' : '');
 
-		if (running) {
+		if (svcState === 'running') {
 			setText(r.statusText, '运行中 · ' + modeText(ov.config.mode) + ' · ' + policyShortText(ov.config.policy_mode));
-			setText(r.toggleBtn, '停止');
+		} else if (svcState === 'starting') {
+			setText(r.statusText, '启动中 · ' + modeText(ov.config.mode) + ' · ' + policyShortText(ov.config.policy_mode));
+		} else if (svcState === 'configured') {
+			setText(r.statusText, '已配置未启动 · ' + modeText(ov.config.mode) + ' · ' + policyShortText(ov.config.policy_mode));
+		} else if (svcState === 'failed') {
+			setText(r.statusText, '运行异常' + (ov.faultError ? (' · ' + ov.faultError) : ''));
+		} else if (svcState === 'unknown') {
+			setText(r.statusText, '状态未知');
+		} else {
+			setText(r.statusText, '已停止');
+		}
+
+		if (ov.canStop) {
+			setText(r.toggleBtn, '停止并禁用下联光口');
 			r.toggleBtn.className = 'cbi-button cbi-button-negative';
 			r.toggleBtn.setAttribute('data-action', 'stop');
 		} else {
-			setText(r.statusText, '已停止');
 			setText(r.toggleBtn, '开启');
 			r.toggleBtn.className = 'cbi-button cbi-button-action';
 			r.toggleBtn.setAttribute('data-action', 'start');
 		}
+		setText(r.applyBtn, ov.config.enabled && !running && svcState !== 'starting' ? '保存并重试' : '保存并应用');
 
-		if (r.modeSelect && this.formState) {
-			if (this.formState.mode === 'gpon-sym' && !r.gponSymOpt) {
-				r.gponSymOpt = E('option', { 'value': 'gpon-sym' }, OLT_MODE_LABELS['gpon-sym']);
-				r.modeSelect.appendChild(r.gponSymOpt);
-			}
+		if (r.modeSelect && this.formState)
 			r.modeSelect.value = this.formState.mode;
-		}
 		this.syncPolicyCards();
 
 		if (r.discoverBtn)
@@ -571,7 +706,6 @@ return view.extend({
 		var self = this;
 		this.overview = normalizeOverview(initialData);
 		this.formState = {
-			enabled: this.overview.config.enabled,
 			mode: this.overview.config.mode,
 			policy_mode: this.overview.config.policy_mode
 		};
@@ -579,8 +713,8 @@ return view.extend({
 		var r = { policyCards: [] };
 		this.refs = r;
 
-		r.hdrRunBadge = makeBadgeRef('muted', '已停止');
-		r.hdrLaserBadge = makeBadgeRef('muted', '激光关闭');
+		r.hdrRunBadge = makeBadgeRef('warn', '状态未知');
+		r.hdrLaserBadge = makeBadgeRef('warn', '激光未知');
 		r.errBanner = E('div', { 'class': 'alert-message error', 'style': 'display:none;' }, '');
 
 		var headerEl = E('div', { 'class': 'zont-header' }, [
@@ -604,8 +738,7 @@ return view.extend({
 			'class': 'cbi-button cbi-button-action',
 			'data-action': 'start',
 			'click': function() {
-				var targetEnabled = (self.overview && self.overview.running) ? 0 : 1;
-				self.applySettings(targetEnabled);
+				return self.applySettings(self.overview.canStop ? 0 : 1);
 			}
 		}, '开启');
 
@@ -657,7 +790,7 @@ return view.extend({
 			'class': 'cbi-button cbi-button-apply',
 			'data-action': 'apply',
 			'click': function() {
-				self.applySettings(null);
+				return self.applySettings(null);
 			}
 		}, '保存并应用');
 

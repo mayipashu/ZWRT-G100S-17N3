@@ -584,11 +584,16 @@ return view.extend({
 			auth === 1 && !online ? '当前链路未注册' : labels[auth] || (api.flagOn(pond.loid_configured) ? '等待认证' : '认证状态未上报'));
 
 		setText(r.statRx, rxEval.valueText);
+		r.statRx.title = rxEval.valueText;
 		r.statRx.className = 'zont-stat-v zont-' + rxEval.tone;
 		setText(r.statTx, txEval.valueText);
-		setText(r.statOnu, (drv.onu_id != null && drv.onu_id !== '' ? drv.onu_id : '-') + ' / ' + (drv.eqd !== undefined ? drv.eqd : '-'));
+		r.statTx.title = txEval.valueText;
+		var onuText = (drv.onu_id != null && drv.onu_id !== '' ? drv.onu_id : '-') + ' / ' + (drv.eqd !== undefined ? drv.eqd : '-');
+		setText(r.statOnu, onuText);
+		r.statOnu.title = onuText;
 		var vlans = Array.isArray(pond.vlan_ids) && pond.vlan_ids.length ? pond.vlan_ids.join(', ') : '-';
 		setText(r.statVlan, vlans);
+		r.statVlan.title = vlans;
 
 		setText(r.rulerStatus, hs.title + ' · ' + api.modeLabel(drv.mode) + ' · ' + api.oltVendorLabel(pond.olt_vendor_id));
 		setText(r.rulerAssess, rxEval.assessment + ' (' + rxEval.valueText + ')');

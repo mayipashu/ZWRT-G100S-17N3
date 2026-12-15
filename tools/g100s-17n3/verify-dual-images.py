@@ -23,8 +23,8 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "2.1.2"
-SEQUENCE = 212
+VERSION = "2.2.0"
+SEQUENCE = 220
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -37,8 +37,11 @@ COMPANION_MODULES = ("spi-zx279133-ssp", "zx279201")
 AUTOLOAD = "etc/modules.d/29-zte-zx279201"
 BOOT = "etc/modules-boot.d/29-zte-zx279201"
 HELPERS = ("usr/libexec/rpcd/luci.zte-pon", "usr/libexec/rpcd/luci.zte-ota",
+           "usr/libexec/rpcd/luci.zwrt-ttyd", "usr/libexec/zwrt-ttyd-reload",
+           "etc/init.d/ttyd",
            "etc/init.d/zte-ota-confirm", "etc/init.d/zte-pond", "etc/init.d/cpufreq",
            "etc/init.d/g100s-lowlat", "sbin/cpuinfo")
+TTYD_BIN = "usr/bin/ttyd"
 CORE = "usr/sbin/zte-core"
 CORE_LINKS = (
     "usr/sbin/sqm-npu-ctl", "usr/sbin/sqm-npu-autorate", "usr/sbin/npu-qos",
@@ -57,25 +60,36 @@ CORE_REL_LINKS = (
 )
 WORLD_DIRS = (
     "usr/share", "usr/share/hostap", "usr/share/acl.d", "usr/share/luci", "usr/share/rpcd",
+    "usr/share/ucitrack",
     "etc/hotplug.d", "etc/hotplug.d/firmware", "etc/board.d", "etc/rc.d", "etc/sysctl.d",
     "etc/uci-defaults", "lib/preinit", "www", "www/luci-static",
     "www/luci-static/resources/view/zte-pon",
+    "www/luci-static/resources/view/ttyd",
 )
 WORLD_FILES = (
     "etc/zwrt_version", "etc/zwrt_build", "etc/zwrt_sequence",
     "etc/hotplug.d/firmware/11-mt76-caldata", "lib/upgrade/platform.sh",
     "usr/sbin/zwrt-boot-main", "usr/sbin/zwrt-boot-rescue",
     "usr/sbin/zwrt-boot-stock", "usr/sbin/zwrt-env-init-cfg",
+    "usr/share/ucitrack/zwrt-ttyd.json",
     "usr/share/luci/menu.d/luci-app-zte-home.json",
     "usr/share/luci/menu.d/luci-app-zte-pon.json",
     "usr/share/luci/menu.d/luci-app-zte-sqm.json",
     "usr/share/luci/menu.d/luci-app-zte-roam.json",
+    "usr/share/luci/menu.d/luci-app-ttyd.json",
+    "usr/share/luci/menu.d/zwrt-ttyd.json",
     "usr/share/rpcd/acl.d/luci-app-zte-home.json",
     "usr/share/rpcd/acl.d/luci-zte-ota.json",
     "usr/share/rpcd/acl.d/luci-app-zte-pon.json",
     "usr/share/rpcd/acl.d/luci-app-zte-sqm.json",
     "usr/share/rpcd/acl.d/luci-app-zte-roam.json",
     "usr/share/rpcd/acl.d/luci-app-zte-iptv.json",
+    "usr/share/rpcd/acl.d/luci-app-ttyd.json",
+    "usr/share/rpcd/acl.d/zwrt-ttyd.json",
+    "www/luci-static/resources/view/ttyd/term.js",
+    "www/luci-static/resources/view/ttyd/config.js",
+    "www/luci-static/resources/view/ttyd/zwrt-term.js",
+    "www/luci-static/resources/view/ttyd/zwrt-config.js",
 )
 WORLD_DIR_PREFIXES = ("usr/share/", "www/", "etc/hotplug.d/", "lib/preinit/")
 # Device, fwtool compatibility, env offset, kernel offset, UBI size, transit suffix
@@ -380,6 +394,8 @@ def manifest(path):
                  "luci-app-zte-sqm", "luci-app-zte-roam", "luci-app-zte-iptv",
                  "zte-iptv-omcproxy", "sqm-npu-policy", "zte-pon-tools",
                  "ksmbd-server", "kmod-fs-ksmbd", "luci-app-ksmbd",
+                 "ttyd", "luci-app-ttyd", "luci-i18n-ttyd-zh-cn",
+                 "libwebsockets-full", "luci-ssl-openssl",
                  "usign", "curl", "ca-bundle", "kmod-fs-btrfs", "btrfs-progs", "luci-app-store"):
         require(name in packages, f"Missing package {name}")
     require(re.fullmatch(r"[0-9.]+~[0-9a-f]{32}-r[0-9]+", packages["kernel"]),
@@ -392,33 +408,34 @@ def manifest(path):
         require(forbidden not in packages, f"Forbidden legacy package in manifest: {forbidden}")
     for feed_only in sorted(FEED_COMPAT_PACKAGES):
         require(feed_only not in packages, f"Feed-only compat package in ROM manifest: {feed_only}")
-    # Kernel and in-tree Linux kmods share LINUX_RELEASE (r15 for v2.1.2);
+    # Kernel and in-tree Linux kmods share LINUX_RELEASE (r16 for v2.2.0);
     # out-of-tree kmod-mac80211 (PKG_RELEASE:=10) and kmod-mt7996e (PKG_RELEASE:=18)
     # carry their own package release counters.
-    for name, minimum in (("kernel", 15), ("kmod-zte-npu", 15), ("kmod-zte-npu-pon", 15),
-                          ("kmod-zte-zx279201", 15), ("kmod-nf-flow", 15),
-                          ("kmod-nft-offload", 15), ("kmod-npu-tun", 15),
-                          ("kmod-fs-ksmbd", 15),
+    for name, minimum in (("kernel", 16), ("kmod-zte-npu", 16), ("kmod-zte-npu-pon", 16),
+                          ("kmod-zte-zx279201", 16), ("kmod-nf-flow", 16),
+                          ("kmod-nft-offload", 16), ("kmod-npu-tun", 16),
+                          ("kmod-fs-ksmbd", 16),
                           ("kmod-mt7996e", 18), ("kmod-mac80211", 10), ("wpad-openssl", 9),
-                          ("usteer", 4), ("zte-core", 25), ("zte-miniolt", 3),
-                          ("zte-pon-tools", 14), ("luci-app-zte-home", 1),
-                          ("luci-theme-zwrt", 1),
-                          ("luci-app-zte-pon", 9), ("luci-app-zte-sqm", 13),
-                          ("luci-app-zte-roam", 4), ("luci-app-zte-iptv", 12),
+                          ("usteer", 4), ("zte-core", 26), ("zte-miniolt", 4),
+                          ("zte-pon-tools", 14), ("luci-app-zte-home", 2),
+                          ("luci-theme-zwrt", 2),
+                          ("luci-app-zte-pon", 10), ("luci-app-zte-sqm", 14),
+                          ("luci-app-zte-roam", 5), ("luci-app-zte-iptv", 12),
                           ("zte-iptv-omcproxy", 3), ("sqm-npu-policy", 27),
                           ("zte-iptv-msd", 4)):
         suffix = re.search(r"(?:^|-r)(\d+)$", packages[name])
         require(suffix and int(suffix[1]) >= minimum, f"Stale package {name}: {packages[name]}")
     require(packages["zte-core"].startswith(VERSION + "-r") and
             packages["luci-app-zte-home"].startswith(VERSION + "-r") and
-            packages["luci-theme-zwrt"].startswith(VERSION + "-r"),
-            "Firmware, homepage, theme and controller are not from one release")
+            packages["luci-theme-zwrt"].startswith(VERSION + "-r") and
+            packages["luci-app-zte-sqm"].startswith(VERSION + "-r"),
+            "Firmware, homepage, theme, SQM and controller are not from one release")
     return packages
 
 
 def check_ui_helpers(listing, read):
     """An intact script without the executable bit cannot serve LuCI."""
-    for name in (*HELPERS, CORE):
+    for name in (*HELPERS, CORE, TTYD_BIN):
         rows = [row.split() for row in listing.splitlines()
                 if row.endswith(" squashfs-root/" + name)]
         require(len(rows) == 1 and rows[0][:2] == ["-rwxr-xr-x", "0/0"],
@@ -476,15 +493,81 @@ def check_ui_helpers(listing, read):
             b"g100s-lowlat" in fw4_hotplug,
             "Missing zte-mld MLO, PON IRQ, or lowlat reload hook in 99-zte-wifi-fw4")
     defaults_95 = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    require(b"kmods/v2.1.2/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
-            "Missing v2.1.2 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
+    require(b"kmods/v2.2.0/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
+            "Missing v2.2.0 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
+    require(b"/etc/init.d/ttyd disable" not in defaults_95,
+            "95-g100s-17n3-defaults must not disable /etc/init.d/ttyd")
+    require(b"zwrt-ttyd-reload" in defaults_95 and b"ucitrack" in defaults_95 and
+            b"ksmbd" in defaults_95 and b"smartd" in defaults_95 and
+            b"g100s_dns_init" in defaults_95,
+            "Missing TTYD ucitrack, ksmbd, smartd, or DNS upgrade guard in 95-g100s-17n3-defaults")
+    defaults_09 = read("etc/uci-defaults/09_istoreos")
+    require(b"is_zte_g100_router" in defaults_09 and b"g100s-17n3" in defaults_09 and
+            b"g100p-17n3-256m" in defaults_09,
+            "09_istoreos must exempt G100S/G100P from destructive TTYD interface deletion")
+    ttyd_bin = read(TTYD_BIN)
+    require(len(ttyd_bin) >= 64 and ttyd_bin[:6] == b"\x7fELF\x02\x01" and
+            struct.unpack_from("<H", ttyd_bin, 18)[0] == 183,
+            "Invalid aarch64 ELF64 ttyd binary")
+    require(b"ld-musl-aarch64.so.1" in ttyd_bin and b"libwebsockets.so" in ttyd_bin,
+            "ttyd binary missing musl or libwebsockets runtime linkage")
+    ttyd_rc = [row.split() for row in listing.splitlines()
+               if row.endswith(" squashfs-root/etc/rc.d/S99ttyd -> ../init.d/ttyd")]
+    require(len(ttyd_rc) == 1 and ttyd_rc[0][:2] == ["lrwxrwxrwx", "0/0"],
+            "Missing or invalid /etc/rc.d/S99ttyd boot symlink")
+    ttyd_init = read("etc/init.d/ttyd")
+    require(b"USE_PROCD=1" in ttyd_init and b"procd_add_reload_trigger" in ttyd_init and
+            b'[ -n "$interface" ] || return 1' in ttyd_init and
+            b"/usr/libexec/zwrt-ttyd-reload check || exit 1" in ttyd_init,
+            "Invalid or unguarded etc/init.d/ttyd procd trigger script")
+    ttyd_cfg = read("etc/config/ttyd")
+    require(b"config ttyd" in ttyd_cfg and b"@lan" in ttyd_cfg,
+            "Missing default LAN binding in etc/config/ttyd")
+    ttyd_reload = read("usr/libexec/zwrt-ttyd-reload")
+    require(b"/etc/init.d/ttyd" in ttyd_reload and b"resolve_logical_device" in ttyd_reload,
+            "Missing ttyd ucitrack reload helper")
+    ttyd_rpcd = read("usr/libexec/rpcd/luci.zwrt-ttyd")
+    require(b"apply_action" in ttyd_rpcd and b"listener_available" in ttyd_rpcd and
+            b"port_conflict" in ttyd_rpcd,
+            "Missing ttyd status/control RPCD helper")
+    ttyd_ucitrack = json.loads(read("usr/share/ucitrack/zwrt-ttyd.json").decode("utf-8"))
+    require(ttyd_ucitrack.get("config") == "ttyd" and
+            ttyd_ucitrack.get("exec") == "/usr/libexec/zwrt-ttyd-reload",
+            "Invalid usr/share/ucitrack/zwrt-ttyd.json trigger registration")
+    ttyd_menu_stock = json.loads(read("usr/share/luci/menu.d/luci-app-ttyd.json").decode("utf-8"))
+    require("admin/services/ttyd" in ttyd_menu_stock,
+            "Missing stock luci-app-ttyd menu registration")
+    ttyd_menu_zwrt = json.loads(read("usr/share/luci/menu.d/zwrt-ttyd.json").decode("utf-8"))
+    require(ttyd_menu_zwrt.get("admin/services/ttyd/ttyd", {}).get("action") ==
+            {"type": "view", "path": "ttyd/zwrt-term"} and
+            ttyd_menu_zwrt.get("admin/services/ttyd/config", {}).get("action") ==
+            {"type": "view", "path": "ttyd/zwrt-config"},
+            "Missing or invalid zwrt-ttyd menu override")
+    ttyd_acl_stock = json.loads(read("usr/share/rpcd/acl.d/luci-app-ttyd.json").decode("utf-8"))
+    require("luci-app-ttyd" in ttyd_acl_stock, "Missing luci-app-ttyd RPCD ACL")
+    ttyd_acl_zwrt_raw = read("usr/share/rpcd/acl.d/zwrt-ttyd.json").decode("utf-8")
+    require("*" not in ttyd_acl_zwrt_raw, "zwrt-ttyd RPCD ACL must not grant wildcard permissions")
+    ttyd_acl_zwrt = json.loads(ttyd_acl_zwrt_raw).get("zwrt-ttyd", {})
+    require(ttyd_acl_zwrt.get("read", {}).get("ubus", {}).get("luci.zwrt-ttyd") == ["status"] and
+            ttyd_acl_zwrt.get("write", {}).get("ubus", {}).get("luci.zwrt-ttyd") == ["apply_action"],
+            "Invalid zwrt-ttyd least-privilege RPCD ACL")
+    require(b"view.extend" in read("www/luci-static/resources/view/ttyd/term.js"),
+            "Missing stock LuCI ttyd term.js view")
+    require(b"form.Map" in read("www/luci-static/resources/view/ttyd/config.js"),
+            "Missing stock LuCI ttyd config.js view")
+    zwrt_term_js = read("www/luci-static/resources/view/ttyd/zwrt-term.js")
+    require(b"luci.zwrt-ttyd" in zwrt_term_js and b"mixed_content" in zwrt_term_js,
+            "Missing enhanced LuCI ttyd zwrt-term.js view")
+    zwrt_cfg_js = read("www/luci-static/resources/view/ttyd/zwrt-config.js")
+    require(b"luci.zwrt-ttyd" in zwrt_cfg_js and b"handleSaveApply" in zwrt_cfg_js,
+            "Missing enhanced LuCI ttyd zwrt-config.js view")
     require(b"zx279133_pvt" in read("sbin/cpuinfo"),
             "Missing zx279133_pvt sensor preference in sbin/cpuinfo")
     distfeeds = read("etc/apk/repositories.d/distfeeds.list")
     require(b"/base/packages.adb" in distfeeds and b"/targets/zte/zx279133/" not in distfeeds,
             "ROM distfeeds.list contains 404 targets/zte/zx279133 entry or lacks base feed")
     require(read("etc/zwrt_version").strip() == VERSION.encode(),
-            "Missing or unexpected etc/zwrt_version (expected 2.1.2)")
+            "Missing or unexpected etc/zwrt_version (expected 2.2.0)")
     home_menu = read("usr/share/luci/menu.d/luci-app-zte-home.json")
     require(b'"admin/zwrt-home"' in home_menu and b'"zte-home/index"' in home_menu,
             "Missing or invalid luci-app-zte-home menu descriptor")

@@ -3,7 +3,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -89,7 +89,17 @@ function runRpcdAndInitTests() {
 		const uciFile = path.join(tmp, 'uci.kv');
 		const logFile = path.join(tmp, 'actions.log');
 		const stateFile = path.join(runDir, 'state.json');
+		const faultFile = path.join(runDir, 'fault.json');
 		const runningFlag = path.join(tmp, 'is_running');
+		const initFailStartFlag = path.join(tmp, 'init_fail_start');
+		const initFailStopFlag = path.join(tmp, 'init_fail_stop');
+		const initStayRunningFlag = path.join(tmp, 'init_stay_running');
+		const initWriteSnapFlag = path.join(tmp, 'init_write_snap');
+		const laserOffFailFlag = path.join(tmp, 'laser_off_fail');
+		const freshSnapshot = (mode) => ({
+			running: true, pid: process.pid, updated_at: Math.floor(Date.now() / 1000),
+			status: { '制式编码': mode, '已初始化': true, '运行状态': 'running', '故障状态': false }
+		});
 
 		fs.mkdirSync(binDir, { recursive: true });
 		fs.mkdirSync(sysfsDir, { recursive: true });
@@ -128,16 +138,35 @@ function runRpcdAndInitTests() {
 			'mode="gpon"',
 			'if [ "$1" = "--mode" ]; then mode="$2"; shift 2; fi',
 			'case "$1" in',
+			'serve)',
+			'  [ "$ZWRT_OLT_SUPERVISED" = 1 ] && [ "$(head -n 1 "$ZWRT_OLT_STATE_DIR/supervisor")" = "$PPID" ] || exit 11',
+			'  case "$TEST_OWNER_EXIT" in',
+			'    RESTART_CHECK)',
+			'      echo "{\\"running\\":true,\\"pid\\":$$,\\"updated_at\\":$(date +%s)}" > "$ZWRT_OLT_STATE_FILE"',
+			'      TEST_SUPERVISOR="$PPID" /bin/sh "$TEST_INIT" start_service || exit 9',
+			'      cp "$ZWRT_OLT_NET_ROOT/fttr0/fttr_gem_list" "$ZWRT_OLT_STATE_DIR/gems.live"',
+			'      cp "$ZWRT_OLT_SPI_ROOT/spi0.0/fttr_ctrl" "$ZWRT_OLT_STATE_DIR/ctrl.live"',
+			'      cp "$ZWRT_OLT_ISOLATE_SYSFS" "$ZWRT_OLT_STATE_DIR/isolate.live"',
+			'      cp "$ZWRT_OLT_ETH_SYSFS/companion_miniolt_enable" "$ZWRT_OLT_STATE_DIR/eth.live"',
+			'      cp "' + path.join(tmp, 'ip.log') + '" "$ZWRT_OLT_STATE_DIR/ip.live"',
+			'      cp "$ZWRT_OLT_STATE_FILE" "$ZWRT_OLT_STATE_FILE.live" || exit 10',
+			'      exit 7 ;;',
+			'    KILL) kill -KILL "$$" ;;',
+			'    TERM|INT) trap "exit 0" TERM; kill -"$TEST_OWNER_EXIT" "$PPID"; while :; do sleep 1; done ;;',
+			'    *) exit 7 ;;',
+			'  esac',
+			'  ;;',
 			'diag)',
 			'  printf \'{"光模块型号":"UX3326S","硬件就绪":true,"gpio6已释放":false,"初始化校验通过":true,"掉电复位告警":false,"激光已开启":false,"标定已加载":true,"发射光功率dBm":null,"偏置电流mA":0.0,"供电电压V":3.31,"模块温度C":41.2,"光衰告警级别":"正常"}\\n\'',
 			'  ;;',
 			'status)',
-			'  printf \'{"制式编码":"%s","制式名称":"GPON 2.5G/1.25G","已初始化":false,"下行激光已开启":false,"业务模式编码":"transparent","业务模式":"通用透明桥接","客户端横向隔离":false,"已拦截横向帧数":6,"已登记从光猫总数":0,"在线从光猫数":0,"当前活跃告警数":0,"光模块":{"光模块型号":"UX3326S","硬件就绪":true}}\\n\' "$mode"',
+			'  printf \'{"制式编码":"%s","制式名称":"GPON 2.5G/1.25G","已初始化":false,"运行状态":"stopped","故障状态":false,"下行激光已开启":false,"激光状态":"off","激光状态已知":true,"业务模式编码":"transparent","业务模式":"通用透明桥接","客户端横向隔离":false,"已拦截横向帧数":6,"已登记从光猫总数":0,"在线从光猫数":0,"当前活跃告警数":0,"光模块":{"光模块型号":"UX3326S","硬件就绪":true,"激光已开启":false}}\\n\' "$mode"',
 			'  ;;',
 			'discover)',
 			'  printf \'{"操作":"触发光猫发现","结果":"已完成","当前制式":"%s","已处理控制报文数":2,"新发现从光猫数":1,"新完成下发数":1,"当前在线从光猫数":1}\\n\' "$mode"',
 			'  ;;',
 			'laser-off)',
+			'  [ -f "' + laserOffFailFlag + '" ] && { echo "关光回读失败" >&2; exit 1; }',
 			'  printf \'{"ok":true,"action":"laser-off"}\\n\'',
 			'  ;;',
 			'*) exit 2 ;;',
@@ -153,11 +182,22 @@ function runRpcdAndInitTests() {
 			'  ;;',
 			'start|restart)',
 			'  printf "init %s\\n" "$1" >> "' + logFile + '"',
+			'  if [ -f "' + initFailStartFlag + '" ]; then',
+			'    printf \'{"failed":true,"error":"缺少 fttr0 伴生接口"}\\n\' > "' + faultFile + '"',
+			'    rm -f "' + runningFlag + '"',
+			'    exit 1',
+			'  fi',
 			'  : > "' + runningFlag + '"',
+			'  iso=0; [ "$("$UCI_BIN" -q get zwrt-olt.main.policy_mode)" = surveillance ] && iso=1',
+			'  echo "$iso" > "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate"',
+			'  if [ -f "' + initWriteSnapFlag + '" ]; then',
+			'    printf \'{"running":true,"pid":' + process.pid + ',"updated_at":%s,"status":{"制式编码":"gpon","已初始化":true,"运行状态":"running","故障状态":false,"激光状态":"on","激光状态已知":true}}\\n\' "$(date +%s)" > "' + stateFile + '"',
+			'  fi',
 			'  ;;',
 			'stop)',
 			'  printf "init stop\\n" >> "' + logFile + '"',
-			'  rm -f "' + runningFlag + '"',
+			'  [ -f "' + initFailStopFlag + '" ] && exit 1',
+			'  [ -f "' + initStayRunningFlag + '" ] || rm -f "' + runningFlag + '"',
 			'  ;;',
 			'esac'
 		].join('\n') + '\n');
@@ -168,13 +208,14 @@ function runRpcdAndInitTests() {
 			ZWRT_OLT_BIN: mockOlt,
 			ZWRT_OLT_INIT: mockInit,
 			ZWRT_OLT_STATE_FILE: stateFile,
+			ZWRT_OLT_FAULT_FILE: faultFile,
 			ZWRT_OLT_SYSFS_DIR: sysfsDir
 		});
 
-		const callRpcd = (method, payloadObj) => {
+		const callRpcd = (method, payloadObj, envOverride) => {
 			const input = payloadObj === undefined ? '' : (typeof payloadObj === 'string' ? payloadObj : JSON.stringify(payloadObj));
 			const out = execFileSync('/bin/sh', [rpcdPath, 'call', method], {
-				env: rpcdEnv,
+				env: envOverride ? Object.assign({}, rpcdEnv, envOverride) : rpcdEnv,
 				input,
 				encoding: 'utf8'
 			});
@@ -186,10 +227,12 @@ function runRpcdAndInitTests() {
 		assert.ok(listJson.olt_overview && listJson.olt_apply && listJson.olt_discover);
 		assert.ok(listJson.status_json && listJson.cleanup_download);
 
-		// 2b. olt_overview when stopped -> on-demand diag + status + sysfs stats
+		// 2b. olt_overview when stopped -> single lightweight passive `status` call (never spawns duplicate `diag`!)
+		fs.writeFileSync(logFile, '');
 		const ovStopped = callRpcd('olt_overview');
 		assert.equal(ovStopped.ok, true);
 		assert.equal(ovStopped.running, false);
+		assert.equal(ovStopped.service_state, 'stopped');
 		assert.equal(ovStopped.source, 'on-demand');
 		assert.deepEqual(ovStopped.config, { enabled: 0, mode: 'gpon', policy_mode: 'transparent' });
 		assert.equal(ovStopped.sysfs.present, true);
@@ -199,26 +242,86 @@ function runRpcdAndInitTests() {
 		assert.equal(ovStopped.sysfs.rx_drops, 2);
 		assert.equal(ovStopped.diag['光模块型号'], 'UX3326S');
 		assert.equal(ovStopped.status['制式编码'], 'gpon');
+		const passiveCalls = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean);
+		assert.equal(passiveCalls.length, 1, 'Passive overview must spawn only ONE lightweight zwrt-olt status call');
+		assert.match(passiveCalls[0], /^zwrt-olt --mode gpon status$/);
+
+		// 2b-bis. Missing init script -> service_state='unknown' and olt_apply MUST NOT return ok:true!
+		const ovNoInit = callRpcd('olt_overview', undefined, { ZWRT_OLT_INIT: path.join(tmp, 'missing-init') });
+		assert.equal(ovNoInit.ok, true);
+		assert.equal(ovNoInit.service_state, 'unknown');
+		assert.equal(ovNoInit.init_available, false);
+		const applyNoInit = callRpcd('olt_apply', { enabled: 1, mode: 'gpon', policy_mode: 'transparent' }, { ZWRT_OLT_INIT: path.join(tmp, 'missing-init') });
+		assert.equal(applyNoInit.ok, false);
+		assert.equal(applyNoInit.config_saved, true);
+		assert.equal(applyNoInit.service_state, 'unknown');
+		assert.equal(applyNoInit.runtime_verified, false);
+		// Reset UCI enabled back to 0
+		fs.writeFileSync(uciFile, 'zwrt-olt.main.enabled=0\nzwrt-olt.main.mode=gpon\nzwrt-olt.main.policy_mode=transparent\n');
 
 		// 2c. olt_overview when running with state.json -> reads snapshot directly without spawning zwrt-olt
 		fs.writeFileSync(logFile, '');
 		fs.writeFileSync(runningFlag, '1');
 		fs.writeFileSync(stateFile, JSON.stringify({
-			running: true,
-			status: { '制式编码': 'xgpon', '在线从光猫数': 2, '已登记从光猫总数': 2, '已拦截横向帧数': 19, '当前活跃告警数': 1 },
+			...freshSnapshot('xgpon'),
+			status: { ...freshSnapshot('xgpon').status, '在线从光猫数': 2, '已登记从光猫总数': 2, '已拦截横向帧数': 19, '当前活跃告警数': 1 },
 			onus: { '从光猫列表': [{ '编号': 1, '序列号': 'ZTEG11223344', '厂商识别码': 'ZTEG', '状态': '业务已下发', '已桥接网口数': 4, '光链路健康': '正常', '接收光功率dBm': -17.2, '发射光功率dBm': 2.1 }] },
 			alarms: { '告警列表': [{ '序号': 1, '时间戳秒': 120, '从光猫编号': 2, '序列号': 'HWTC55667788', '类型': '接收光衰预警', '级别': '预警', '当前活跃': true, '描述': '接收光功率偏弱' }] },
 			diag: { '光模块型号': 'UX3326S', '硬件就绪': true, '激光已开启': true, '发射光功率dBm': 2.5, '模块温度C': 45.2, '偏置电流mA': 14.1, '供电电压V': 3.31, '光衰告警级别': '正常', '掉电复位告警': false },
-			updated_at: 1765771234
 		}));
 		const ovSnap = callRpcd('olt_overview');
 		assert.equal(ovSnap.ok, true);
 		assert.equal(ovSnap.running, true);
+		assert.equal(ovSnap.service_state, 'running');
 		assert.equal(ovSnap.source, 'snapshot');
 		assert.equal(ovSnap.snapshot.status['在线从光猫数'], 2);
 		assert.equal(fs.readFileSync(logFile, 'utf8'), '', 'Snapshot mode must not spawn zwrt-olt');
-		fs.unlinkSync(runningFlag);
+
+		const snapshot = freshSnapshot('gpon');
+		for (const bad of [
+			{ pid: 9999999 }, { pid: 0 }, { pid: undefined },
+			{ updated_at: snapshot.updated_at - 60 }, { updated_at: snapshot.updated_at + 60 },
+			{ updated_at: undefined }, { status: undefined }, { running: false },
+			{ status: { ...snapshot.status, '已初始化': false } },
+			{ status: { ...snapshot.status, '运行状态': 'stopped' } },
+			{ status: { ...snapshot.status, '故障状态': true } }
+		]) {
+			fs.writeFileSync(stateFile, JSON.stringify({ ...snapshot, ...bad }));
+			const overview = callRpcd('olt_overview');
+			assert.equal(overview.running, false, JSON.stringify(bad));
+			assert.notEqual(overview.service_state, 'running');
+			assert.equal(overview.snapshot, null);
+			assert.equal(callRpcd('olt_discover', { mode: 'gpon' }).ok, false);
+		}
+		assert.equal(fs.readFileSync(logFile, 'utf8'), '', 'Never probe or discover through a stale owner');
+		fs.writeFileSync(stateFile, JSON.stringify({ ...snapshot, pid: 9999999 }));
+		const staleApply = callRpcd('olt_apply', { enabled: 1, mode: 'gpon', policy_mode: 'transparent' });
+		assert.equal(staleApply.runtime_verified, false);
+		assert.equal(staleApply.service_state, 'starting');
+		fs.writeFileSync(logFile, '');
+
+		// 2c-bis. Running without state.json yet -> service_state='starting' & zero zwrt-olt spawn!
 		fs.unlinkSync(stateFile);
+		const ovStarting = callRpcd('olt_overview');
+		assert.equal(ovStarting.ok, true);
+		assert.equal(ovStarting.running, false);
+		assert.equal(ovStarting.service_state, 'starting');
+		assert.equal(fs.readFileSync(logFile, 'utf8'), '', 'Starting state must not spawn a second zwrt-olt');
+
+		// 2c-ter. Stopped with fault.json -> service_state='failed' + fault_error surfaced
+		fs.unlinkSync(runningFlag);
+		fs.writeFileSync(faultFile, JSON.stringify({ failed: true, error: 'UX3326S 掉电复位已安全关光' }));
+		const ovFaulted = callRpcd('olt_overview');
+		assert.equal(ovFaulted.service_state, 'failed');
+		assert.match(ovFaulted.fault_error, /掉电复位/);
+		fs.unlinkSync(faultFile);
+
+		// 2c-quater. Stopped with UCI enabled=1 and no fault -> service_state='configured'
+		fs.writeFileSync(uciFile, 'zwrt-olt.main.enabled=1\nzwrt-olt.main.mode=gpon\nzwrt-olt.main.policy_mode=transparent\n');
+		const ovConfigured = callRpcd('olt_overview');
+		assert.equal(ovConfigured.running, false);
+		assert.equal(ovConfigured.service_state, 'configured');
+		fs.writeFileSync(uciFile, 'zwrt-olt.main.enabled=0\nzwrt-olt.main.mode=gpon\nzwrt-olt.main.policy_mode=transparent\n');
 
 		// 2d. olt_overview hardware-absent graceful degradation
 		fs.writeFileSync(path.join(tmp, 'hw_fail'), '1');
@@ -229,6 +332,26 @@ function runRpcdAndInitTests() {
 		assert.equal(ovNoHw.status, null);
 		assert.match(ovNoHw.error, /\/dev\/peripheral/);
 		fs.unlinkSync(path.join(tmp, 'hw_fail'));
+
+		// 2d-bis. Single-owner olt_discover MUST reject offline & starting scans with ZERO zwrt-olt spawn!
+		fs.writeFileSync(logFile, '');
+		const discOffline = callRpcd('olt_discover', { mode: 'gpon' });
+		assert.equal(discOffline.ok, false);
+		assert.match(discOffline.error, /未运行|离线/);
+		assert.equal(fs.readFileSync(logFile, 'utf8'), '', 'Offline discover must NOT spawn zwrt-olt');
+
+		fs.writeFileSync(runningFlag, '1');
+		const discStarting = callRpcd('olt_discover', { mode: 'gpon' });
+		assert.equal(discStarting.ok, false);
+		assert.match(discStarting.error, /启动中|就绪/);
+		assert.equal(fs.readFileSync(logFile, 'utf8'), '', 'Starting discover must NOT spawn zwrt-olt');
+
+		fs.writeFileSync(stateFile, JSON.stringify({ running: true, status: { '制式编码': 'gpon', '故障状态': true, '运行状态': 'failed' } }));
+		const discFaulted = callRpcd('olt_discover', { mode: 'gpon' });
+		assert.equal(discFaulted.ok, false);
+		assert.equal(fs.readFileSync(logFile, 'utf8'), '', 'Faulted discover must NOT spawn zwrt-olt');
+		fs.unlinkSync(stateFile);
+		fs.unlinkSync(runningFlag);
 
 		// 2e. olt_apply strict allowlist & injection rejection (must not mutate UCI/sysfs/init)
 		fs.writeFileSync(logFile, '');
@@ -253,7 +376,40 @@ function runRpcdAndInitTests() {
 		assert.equal(fs.readFileSync(logFile, 'utf8'), '', 'Rejected olt_apply inputs must never execute commands');
 		assert.equal(fs.readFileSync(path.join(sysfsDir, 'fttr_client_isolate'), 'utf8').trim(), '0');
 
-		// 2f. olt_apply start in surveillance mode -> UCI + fttr_client_isolate=1 + init start
+		// 2f-bis. olt_apply (starting vs verified running), olt_overview & online olt_discover for gpon-sym
+		fs.writeFileSync(logFile, '');
+		const applyGponSym = callRpcd('olt_apply', { enabled: 1, mode: 'gpon-sym', policy_mode: 'transparent' });
+		assert.equal(applyGponSym.ok, true);
+		assert.equal(applyGponSym.config_saved, true);
+		assert.equal(applyGponSym.enabled, 1);
+		assert.equal(applyGponSym.mode, 'gpon-sym');
+		assert.equal(applyGponSym.policy_mode, 'transparent');
+		assert.equal(applyGponSym.client_isolate, 0);
+		assert.equal(applyGponSym.sysfs_applied, true);
+		assert.equal(applyGponSym.service_state, 'starting', 'Before state.json exists, apply reports starting');
+		assert.equal(applyGponSym.runtime_verified, false);
+		assert.match(fs.readFileSync(logFile, 'utf8'), /init start/);
+
+		// Once running owner publishes state.json, olt_discover forwards with --state-file!
+		fs.writeFileSync(stateFile, JSON.stringify(freshSnapshot('gpon-sym')));
+		fs.writeFileSync(logFile, '');
+		const discGponSym = callRpcd('olt_discover', { mode: 'gpon-sym' });
+		assert.equal(discGponSym.ok, true);
+		assert.equal(discGponSym.mode, 'gpon-sym');
+		assert.equal(discGponSym.result['当前制式'], 'gpon-sym');
+		assert.match(fs.readFileSync(logFile, 'utf8'), /zwrt-olt --mode gpon-sym discover --state-file /);
+
+		fs.unlinkSync(runningFlag);
+		fs.unlinkSync(stateFile);
+		const ovGponSym = callRpcd('olt_overview');
+		assert.equal(ovGponSym.ok, true);
+		assert.equal(ovGponSym.service_state, 'configured');
+		assert.equal(ovGponSym.config.mode, 'gpon-sym');
+		assert.equal(ovGponSym.status['制式编码'], 'gpon-sym');
+
+		// 2f. olt_apply start in surveillance mode with published snapshot -> runtime_verified=true, service_state='running'
+		fs.writeFileSync(initWriteSnapFlag, '1');
+		fs.writeFileSync(logFile, '');
 		const applyStart = callRpcd('olt_apply', { enabled: 1, mode: 'xgpon', policy_mode: 'surveillance' });
 		assert.equal(applyStart.ok, true);
 		assert.equal(applyStart.enabled, 1);
@@ -261,8 +417,26 @@ function runRpcdAndInitTests() {
 		assert.equal(applyStart.policy_mode, 'surveillance');
 		assert.equal(applyStart.client_isolate, 1);
 		assert.equal(applyStart.sysfs_applied, true);
+		assert.equal(applyStart.service_state, 'running');
+		assert.equal(applyStart.runtime_verified, true);
 		assert.equal(fs.readFileSync(path.join(sysfsDir, 'fttr_client_isolate'), 'utf8').trim(), '1');
 		assert.match(fs.readFileSync(logFile, 'utf8'), /init start/);
+		fs.unlinkSync(initWriteSnapFlag);
+
+		// 2f-ter. olt_apply start failure surfaces fault.json and returns ok:false, service_state='failed'
+		fs.writeFileSync(initFailStartFlag, '1');
+		const applyStartFail = callRpcd('olt_apply', { enabled: 1, mode: 'xgpon', policy_mode: 'surveillance' });
+		assert.equal(applyStartFail.ok, false);
+		assert.equal(applyStartFail.config_saved, true);
+		assert.equal(applyStartFail.service_state, 'failed');
+		assert.equal(applyStartFail.runtime_verified, false);
+		assert.match(applyStartFail.error, /fttr0/);
+		fs.unlinkSync(initFailStartFlag);
+		fs.unlinkSync(faultFile);
+
+		// Re-establish running state for online discover test
+		fs.writeFileSync(runningFlag, '1');
+		fs.writeFileSync(stateFile, JSON.stringify(freshSnapshot('xgspon')));
 
 		// 2g. olt_discover with valid mode & injection rejection
 		const discOk = callRpcd('olt_discover', { mode: 'xgspon' });
@@ -273,6 +447,28 @@ function runRpcdAndInitTests() {
 		const discBad = callRpcd('olt_discover', { mode: 'gpon;touch /tmp/should-not-exist' });
 		assert.equal(discBad.ok, false);
 
+		// 2h-neg. olt_apply stop MUST NOT suppress init stop failure, laser-off failure, or still-running process!
+		fs.writeFileSync(initFailStopFlag, '1');
+		const stopFailInit = callRpcd('olt_apply', { enabled: 0, mode: 'xgpon', policy_mode: 'transparent' });
+		assert.equal(stopFailInit.ok, false);
+		assert.equal(stopFailInit.service_state, 'failed');
+		fs.unlinkSync(initFailStopFlag);
+
+		fs.writeFileSync(laserOffFailFlag, '1');
+		const stopFailLaser = callRpcd('olt_apply', { enabled: 0, mode: 'xgpon', policy_mode: 'transparent' });
+		assert.equal(stopFailLaser.ok, false);
+		assert.equal(stopFailLaser.service_state, 'failed');
+		assert.match(stopFailLaser.error, /安全关光/);
+		fs.unlinkSync(laserOffFailFlag);
+
+		fs.writeFileSync(runningFlag, '1');
+		fs.writeFileSync(initStayRunningFlag, '1');
+		const stopStillRunning = callRpcd('olt_apply', { enabled: 0, mode: 'xgpon', policy_mode: 'transparent' });
+		assert.equal(stopStillRunning.ok, false);
+		assert.equal(stopStillRunning.service_state, 'failed');
+		assert.match(stopStillRunning.error, /仍在运行/);
+		fs.unlinkSync(initStayRunningFlag);
+
 		// 2h. olt_apply stop -> fttr_client_isolate=0 + init stop + zwrt-olt laser-off + state.json cleaned
 		fs.writeFileSync(stateFile, '{"running":true}');
 		fs.writeFileSync(logFile, '');
@@ -281,66 +477,258 @@ function runRpcdAndInitTests() {
 		assert.equal(applyStop.enabled, 0);
 		assert.equal(applyStop.client_isolate, 0);
 		assert.equal(applyStop.laser_off_called, true);
+		assert.equal(applyStop.service_state, 'stopped');
+		assert.equal(applyStop.runtime_verified, true);
 		assert.equal(fs.readFileSync(path.join(sysfsDir, 'fttr_client_isolate'), 'utf8').trim(), '0');
 		assert.equal(fs.existsSync(stateFile), false, 'state.json must be removed on stop');
 		const stopLog = fs.readFileSync(logFile, 'utf8');
 		assert.match(stopLog, /init stop/);
 		assert.match(stopLog, /zwrt-olt laser-off/);
 
-		// 2i. Test real /etc/init.d/zwrt-olt start_service & stop_service (enabled=0 -> zero process; enabled=1 -> procd serve)
+		// 2i. Test real /etc/init.d/zwrt-olt start_service & stop_service:
+		//     enabled=0 -> zero process & zero sysfs touches;
+		//     enabled=1 -> full cold-start provisioning, SerDes/netdev/bridge verify, conflict guard & rollback!
 		const procdLog = path.join(tmp, 'procd.log');
+		const procdArgv = path.join(tmp, 'procd.argv');
+		const ipLog = path.join(tmp, 'ip.log');
+		const spiRoot = path.join(tmp, 'spi_driver');
+		const spiDevDir = path.join(spiRoot, 'spi0.0');
+		const ethSysfs = path.join(tmp, 'eth_sysfs');
+		const netRoot = path.join(tmp, 'sys_net');
+		const fttrNetDir = path.join(netRoot, 'fttr0');
+		const miniOltNetDir = path.join(netRoot, 'mini-olt');
+		const bridgeDir = path.join(netRoot, 'br-lan');
+		const periphDev = path.join(tmp, 'dev_peripheral');
+		const lockDir = path.join(tmp, 'zwrt-olt.lock');
+		const minioltInit = path.join(binDir, 'zte-miniolt.init');
+		const minioltRunningFlag = path.join(tmp, 'miniolt_running');
+
+		fs.mkdirSync(spiDevDir, { recursive: true });
+		fs.mkdirSync(ethSysfs, { recursive: true });
+		fs.mkdirSync(fttrNetDir, { recursive: true });
+		fs.mkdirSync(miniOltNetDir, { recursive: true });
+		fs.mkdirSync(bridgeDir, { recursive: true });
+		fs.writeFileSync(path.join(spiDevDir, 'fttr_ctrl'), 'tx_disable=1\n');
+		fs.writeFileSync(path.join(spiDevDir, 'fttr_status'), 'ready=1 pon_abs=0 bob_reset_n=0 tx_disable=1 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=0\n');
+		fs.writeFileSync(path.join(spiDevDir, 'miniolt_serdes'), 'enabled=1 pll_locked=1 cdr_locked=0\n');
+		fs.writeFileSync(path.join(ethSysfs, 'companion_miniolt_enable'), '0\n');
+		fs.writeFileSync(path.join(fttrNetDir, 'fttr_gem_list'), '256 257\n');
+		fs.writeFileSync(path.join(fttrNetDir, 'fttr_client_isolate'), '0\n');
+		fs.writeFileSync(periphDev, 'mock-char-dev');
+
+		const mockIp = path.join(binDir, 'ip');
+		makeExecutable(mockIp, [
+			'#!/bin/sh',
+			'printf "ip %s\\n" "$*" >> "' + ipLog + '"',
+			'exit 0'
+		].join('\n') + '\n');
+
+		makeExecutable(minioltInit, [
+			'#!/bin/sh',
+			'[ "$1" = "running" ] && [ -f "' + minioltRunningFlag + '" ] && exit 0',
+			'exit 1'
+		].join('\n') + '\n');
+
+		const initEnv = Object.assign({}, rpcdEnv, {
+			ZWRT_OLT_STATE_DIR: runDir,
+			ZWRT_OLT_STATE_FILE: stateFile,
+			ZWRT_OLT_FAULT_FILE: faultFile,
+			ZWRT_OLT_SPI_ROOT: spiRoot,
+			ZWRT_OLT_SPI_DEVICES: path.join(tmp, 'spi_devices_empty'),
+			ZWRT_OLT_ETH_SYSFS: ethSysfs,
+			ZWRT_OLT_NET_ROOT: netRoot,
+			ZWRT_OLT_ISOLATE_SYSFS: path.join(fttrNetDir, 'fttr_client_isolate'),
+			ZWRT_OLT_PERIPHERAL_DEV: periphDev,
+			ZWRT_OLT_BRIDGE: 'br-lan',
+			ZTE_MINIOLT_INIT: minioltInit,
+			ZWRT_OLT_LOCK_DIR: lockDir,
+			ZWRT_OLT_IP_BIN: mockIp
+		});
+
 		const initHarness = path.join(tmp, 'run-init.sh');
 		makeExecutable(initHarness, [
 			'#!/bin/sh',
 			'procd_open_instance() { printf "PROCD_OPEN\\n" >> "' + procdLog + '"; }',
-			'procd_set_param() { printf "PROCD_PARAM %s\\n" "$*" >> "' + procdLog + '"; }',
+			'procd_set_param() {',
+			'  printf "PROCD_PARAM %s\\n" "$*" >> "' + procdLog + '"',
+			'  if [ "$1" = command ]; then shift; printf "%s\\n" "$@" > "' + procdArgv + '"; fi',
+			'}',
 			'procd_close_instance() { printf "PROCD_CLOSE\\n" >> "' + procdLog + '"; }',
 			'procd_add_reload_trigger() { :; }',
-			'. "' + initPath + '"',
+			'service_running() { [ -n "$TEST_SUPERVISOR" ] && kill -0 "$TEST_SUPERVISOR"; }',
+			'initscript="' + initPath + '"',
+			'. "$initscript"',
 			'"$1"'
 		].join('\n') + '\n');
 
-		// With enabled=0, start_service must spawn ZERO procd instances
+		// With enabled=0, start_service must spawn ZERO procd instances & touch ZERO sysfs/netdevs
 		fs.writeFileSync(uciFile, 'zwrt-olt.main.enabled=0\nzwrt-olt.main.mode=gpon\nzwrt-olt.main.policy_mode=transparent\n');
 		fs.writeFileSync(procdLog, '');
-		execFileSync('/bin/sh', [initHarness, 'start_service'], {
-			env: Object.assign({}, rpcdEnv, {
-				ZWRT_OLT_STATE_DIR: runDir,
-				ZWRT_OLT_STATE_FILE: stateFile,
-				ZWRT_OLT_ISOLATE_SYSFS: path.join(sysfsDir, 'fttr_client_isolate')
-			}),
-			stdio: 'pipe'
-		});
+		fs.writeFileSync(ipLog, '');
+		execFileSync('/bin/sh', [initHarness, 'start_service'], { env: initEnv, stdio: 'pipe' });
 		assert.equal(fs.readFileSync(procdLog, 'utf8'), '', 'init start_service must return 0 without spawning procd when enabled=0');
+		assert.equal(fs.readFileSync(ipLog, 'utf8'), '', 'init start_service must not touch ip when enabled=0');
+		assert.equal(fs.readFileSync(path.join(ethSysfs, 'companion_miniolt_enable'), 'utf8').trim(), '0');
+
+		// Shared exclusive lifecycle conflict: if zte-miniolt is running, start_service MUST fail closed!
+		fs.writeFileSync(uciFile, 'zwrt-olt.main.enabled=1\nzwrt-olt.main.mode=gpon\nzwrt-olt.main.policy_mode=transparent\n');
+		fs.writeFileSync(minioltRunningFlag, '1');
+		fs.writeFileSync(procdLog, '');
+		fs.writeFileSync(logFile, '');
+		const oemConfig = fs.readFileSync(uciFile, 'utf8');
+		fs.writeFileSync(path.join(spiDevDir, 'fttr_ctrl'), 'owned-by-oem\n');
+		const rejected = callRpcd('olt_apply', { enabled: 1, mode: 'xgpon', policy_mode: 'surveillance' }, {
+			ZTE_MINIOLT_INIT: minioltInit, ZWRT_OLT_SYSFS_DIR: fttrNetDir
+		});
+		assert.equal(rejected.ok, false);
+		assert.equal(rejected.config_saved, false);
+		assert.equal(fs.readFileSync(uciFile, 'utf8'), oemConfig);
+		assert.equal(fs.readFileSync(path.join(fttrNetDir, 'fttr_client_isolate'), 'utf8'), '0\n');
+		assert.throws(() => {
+			execFileSync('/bin/sh', [initHarness, 'start_service'], { env: initEnv, stdio: 'pipe' });
+		}, 'start_service must fail closed when zte-miniolt is running');
+		assert.equal(fs.readFileSync(procdLog, 'utf8'), '');
+		assert.match(fs.readFileSync(faultFile, 'utf8'), /原厂服务/);
+		execFileSync('/bin/sh', [initHarness, 'stop_service'], { env: initEnv, stdio: 'pipe' });
+		assert.equal(fs.existsSync(lockDir), false);
+		assert.equal(fs.readFileSync(logFile, 'utf8'), '');
+		assert.equal(fs.readFileSync(ipLog, 'utf8'), '');
+		assert.equal(fs.readFileSync(path.join(spiDevDir, 'fttr_ctrl'), 'utf8'), 'owned-by-oem\n');
+		assert.equal(fs.readFileSync(path.join(fttrNetDir, 'fttr_gem_list'), 'utf8'), '256 257\n');
+		assert.equal(fs.readFileSync(path.join(ethSysfs, 'companion_miniolt_enable'), 'utf8'), '0\n');
+		fs.unlinkSync(minioltRunningFlag);
+
+		// Missing mini-olt netdev -> start_service MUST fail closed, roll back disable=1 & write fault.json!
+		fs.rmSync(miniOltNetDir, { recursive: true, force: true });
+		fs.writeFileSync(procdLog, '');
+		assert.throws(() => {
+			execFileSync('/bin/sh', [initHarness, 'start_service'], { env: initEnv, stdio: 'pipe' });
+		}, 'start_service must fail closed when mini-olt netdev is missing');
+		assert.equal(fs.readFileSync(procdLog, 'utf8'), '');
+		assert.equal(fs.readFileSync(path.join(spiDevDir, 'fttr_ctrl'), 'utf8').trim(), 'disable=1');
+		assert.match(fs.readFileSync(faultFile, 'utf8'), /mini-olt/);
+		fs.mkdirSync(miniOltNetDir, { recursive: true });
+
+		// Unlocked SerDes PLL -> start_service MUST fail closed!
+		fs.writeFileSync(path.join(spiDevDir, 'miniolt_serdes'), 'enabled=1 pll_locked=0\n');
+		assert.throws(() => {
+			execFileSync('/bin/sh', [initHarness, 'start_service'], { env: initEnv, stdio: 'pipe' });
+		}, 'start_service must fail closed when SerDes PLL is unlocked');
+		assert.match(fs.readFileSync(faultFile, 'utf8'), /SerDes/);
+		fs.writeFileSync(path.join(spiDevDir, 'miniolt_serdes'), 'enabled=1 pll_locked=1 cdr_locked=0\n');
+
+		// With enabled=1 + gpon-sym, start_service provisions companion netdevs, brings up mini-olt & fttr0, clears GEMs & launches procd
+		fs.writeFileSync(uciFile, 'zwrt-olt.main.enabled=1\nzwrt-olt.main.mode=gpon-sym\nzwrt-olt.main.policy_mode=transparent\n');
+		fs.writeFileSync(procdLog, '');
+		fs.writeFileSync(ipLog, '');
+		execFileSync('/bin/sh', [initHarness, 'start_service'], { env: initEnv, stdio: 'pipe' });
+		const pOutSym = fs.readFileSync(procdLog, 'utf8');
+		const ipOutSym = fs.readFileSync(ipLog, 'utf8');
+		assert.match(pOutSym, /PROCD_OPEN/);
+		assert.match(pOutSym, /--mode gpon-sym serve --state-file .* --policy transparent --isolate off --enable-laser/);
+		assert.equal(fs.readFileSync(path.join(ethSysfs, 'companion_miniolt_enable'), 'utf8').trim(), '1');
+		assert.equal(fs.readFileSync(path.join(spiDevDir, 'fttr_ctrl'), 'utf8').trim(), 'tx_disable=1');
+		assert.equal(fs.readFileSync(path.join(fttrNetDir, 'fttr_gem_list'), 'utf8'), '\n');
+		assert.equal(fs.readFileSync(path.join(fttrNetDir, 'fttr_client_isolate'), 'utf8').trim(), '0');
+		assert.match(ipOutSym, /ip link set dev mini-olt up/);
+		assert.match(ipOutSym, /ip link set dev fttr0 master br-lan up/);
+		assert.equal(fs.existsSync(faultFile), false, 'Successful start clears previous fault.json');
+		assert.equal(fs.existsSync(lockDir), false, 'Lifecycle lock must be released');
 
 		// With enabled=1 + surveillance, start_service spawns serve with --enable-laser & writes isolate=1
 		fs.writeFileSync(uciFile, 'zwrt-olt.main.enabled=1\nzwrt-olt.main.mode=epon-10g\nzwrt-olt.main.policy_mode=surveillance\n');
-		execFileSync('/bin/sh', [initHarness, 'start_service'], {
-			env: Object.assign({}, rpcdEnv, {
-				ZWRT_OLT_STATE_DIR: runDir,
-				ZWRT_OLT_STATE_FILE: stateFile,
-				ZWRT_OLT_ISOLATE_SYSFS: path.join(sysfsDir, 'fttr_client_isolate')
-			}),
-			stdio: 'pipe'
-		});
+		fs.writeFileSync(procdLog, '');
+		execFileSync('/bin/sh', [initHarness, 'start_service'], { env: initEnv, stdio: 'pipe' });
 		const pOut = fs.readFileSync(procdLog, 'utf8');
 		assert.match(pOut, /PROCD_OPEN/);
 		assert.match(pOut, /--mode epon-10g serve --state-file .* --policy surveillance --isolate on --enable-laser/);
-		assert.equal(fs.readFileSync(path.join(sysfsDir, 'fttr_client_isolate'), 'utf8').trim(), '1');
+		assert.equal(fs.readFileSync(path.join(fttrNetDir, 'fttr_client_isolate'), 'utf8').trim(), '1');
+		assert.doesNotMatch(pOut, /PROCD_PARAM respawn/);
 
-		// stop_service calls laser-off and cleans up state.json
-		fs.writeFileSync(stateFile, '{"running":true}');
+		// Execute the actual procd argv, including its waiting shell, not just the cleanup helper.
+		const [program, ...args] = fs.readFileSync(procdArgv, 'utf8').trimEnd().split('\n');
+		assert.equal(program, '/bin/sh');
+		// While the real waiting supervisor and its child are both live, issue
+		// a second start. Capture the hardware before normal fault cleanup runs.
+		fs.writeFileSync(procdLog, '');
+		fs.writeFileSync(ipLog, '');
 		fs.writeFileSync(logFile, '');
-		execFileSync('/bin/sh', [initHarness, 'stop_service'], {
-			env: Object.assign({}, rpcdEnv, {
-				ZWRT_OLT_STATE_DIR: runDir,
-				ZWRT_OLT_STATE_FILE: stateFile,
-				ZWRT_OLT_ISOLATE_SYSFS: path.join(sysfsDir, 'fttr_client_isolate')
-			}),
-			stdio: 'pipe'
+		fs.writeFileSync(path.join(fttrNetDir, 'fttr_gem_list'), '256 257\n');
+		fs.writeFileSync(path.join(spiDevDir, 'fttr_ctrl'), 'tx_disable=0\n');
+		fs.writeFileSync(path.join(fttrNetDir, 'fttr_client_isolate'), 'live\n');
+		fs.writeFileSync(path.join(ethSysfs, 'companion_miniolt_enable'), 'live\n');
+		const repeated = spawnSync(program, args, {
+			env: { ...initEnv, TEST_OWNER_EXIT: 'RESTART_CHECK', TEST_INIT: initHarness },
+			timeout: 8000, encoding: 'utf8'
 		});
+		assert.ifError(repeated.error);
+		assert.equal(repeated.status, 1, repeated.stderr); // mock exits 7 after recording the live state
+		assert.equal(fs.readFileSync(procdLog, 'utf8'), pOut, 'must re-register the identical instance');
+		const live = name => fs.readFileSync(path.join(runDir, name + '.live'), 'utf8');
+		assert.equal(live('gems'), '256 257\n');
+		assert.equal(live('ctrl'), 'tx_disable=0\n');
+		assert.equal(live('isolate'), 'live\n');
+		assert.equal(live('eth'), 'live\n');
+		assert.equal(live('ip'), '');
+		assert.equal(JSON.parse(live('state.json')).running, true);
+		assert.equal(fs.existsSync(path.join(runDir, 'supervisor')), false, 'reaped owner must be removed');
+		assert.equal(fs.existsSync(lockDir), false);
+
+		const runOwner = (exit) => {
+			fs.rmSync(faultFile, { force: true });
+			fs.writeFileSync(logFile, '');
+			fs.writeFileSync(stateFile, JSON.stringify(freshSnapshot('epon-10g')));
+			fs.writeFileSync(path.join(spiDevDir, 'fttr_ctrl'), 'tx_disable=0\n');
+			fs.writeFileSync(path.join(fttrNetDir, 'fttr_gem_list'), '256 257\n');
+			const result = spawnSync(program, ['-x', ...args], {
+				env: { ...initEnv, TEST_OWNER_EXIT: exit }, timeout: 8000, encoding: 'utf8'
+			});
+			assert.ifError(result.error);
+			assert.equal(result.signal, null);
+			assert.match(result.stderr, /echo tx_disable=1[\s\S]*echo disable=1/);
+			assert.match(fs.readFileSync(logFile, 'utf8'), /serve .*--enable-laser\nzwrt-olt laser-off\n/);
+			assert.equal(fs.readFileSync(path.join(spiDevDir, 'fttr_ctrl'), 'utf8'), 'disable=1\n');
+			assert.equal(fs.readFileSync(path.join(fttrNetDir, 'fttr_gem_list'), 'utf8'), '\n');
+			assert.equal(fs.existsSync(stateFile), false);
+			return result.status;
+		};
+		for (const exit of ['KILL', 'nonzero']) {
+			assert.notEqual(runOwner(exit), 0);
+			assert.match(JSON.parse(fs.readFileSync(faultFile)).error, /异常退出.*已确认关光/);
+		}
+		for (const signal of ['TERM', 'INT']) {
+			assert.equal(runOwner(signal), 0);
+			assert.equal(fs.existsSync(faultFile), false);
+		}
+		const statusFile = path.join(spiDevDir, 'fttr_status');
+		fs.rmSync(statusFile);
+		assert.notEqual(runOwner('KILL'), 0);
+		assert.match(JSON.parse(fs.readFileSync(faultFile)).error, /未能确认/);
+		fs.writeFileSync(statusFile, 'tx_disable=1 laser_allowed=0\n');
+		fs.writeFileSync(laserOffFailFlag, '1');
+		assert.notEqual(runOwner('nonzero'), 0);
+		assert.match(JSON.parse(fs.readFileSync(faultFile)).error, /未能确认/);
+		fs.unlinkSync(laserOffFailFlag);
+
+		// stop_service calls laser-off, deactivates fttr_ctrl, verifies fttr_status, clears GEM list & tears down netdevs
+		fs.writeFileSync(stateFile, '{"running":true}');
+		fs.writeFileSync(path.join(fttrNetDir, 'fttr_gem_list'), '256\n');
+		fs.writeFileSync(logFile, '');
+		fs.writeFileSync(ipLog, '');
+		execFileSync('/bin/sh', [initHarness, 'stop_service'], { env: initEnv, stdio: 'pipe' });
 		assert.match(fs.readFileSync(logFile, 'utf8'), /zwrt-olt laser-off/);
+		assert.equal(fs.readFileSync(path.join(spiDevDir, 'fttr_ctrl'), 'utf8').trim(), 'disable=1');
+		assert.equal(fs.readFileSync(path.join(fttrNetDir, 'fttr_gem_list'), 'utf8'), '\n');
+		assert.match(fs.readFileSync(ipLog, 'utf8'), /ip link set dev fttr0 nomaster down/);
+		assert.match(fs.readFileSync(ipLog, 'utf8'), /ip link set dev mini-olt down/);
 		assert.equal(fs.existsSync(stateFile), false);
+
+		// stop_service MUST fail non-zero if fttr_status still claims laser_allowed=1!
+		fs.writeFileSync(path.join(spiDevDir, 'fttr_status'), 'ready=1 pon_abs=0 bob_reset_n=1 tx_disable=0 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=1\n');
+		assert.throws(() => {
+			execFileSync('/bin/sh', [initHarness, 'stop_service'], { env: initEnv, stdio: 'pipe' });
+		}, 'stop_service must propagate error when fttr_status fails to confirm laser off');
+		fs.writeFileSync(path.join(spiDevDir, 'fttr_status'), 'ready=1 pon_abs=0 bob_reset_n=0 tx_disable=1 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=0\n');
 	} finally {
 		fs.rmSync(tmp, { recursive: true, force: true });
 	}
@@ -500,6 +888,7 @@ async function runFrontendTests() {
 			const [enabled, mode, policy] = args;
 			currentOverview = Object.assign({}, currentOverview, {
 				running: enabled === 1,
+				service_state: enabled === 1 ? 'running' : 'stopped',
 				source: enabled === 1 ? 'snapshot' : 'on-demand',
 				config: { enabled, mode, policy_mode: policy },
 				snapshot: enabled === 1 ? currentOverview.snapshot : null,
@@ -508,7 +897,16 @@ async function runFrontendTests() {
 					client_isolate: policy === 'surveillance' ? 1 : 0
 				})
 			});
-			return { ok: true, enabled, mode, policy_mode: policy, client_isolate: policy === 'surveillance' ? 1 : 0 };
+			return {
+				ok: true,
+				config_saved: true,
+				enabled,
+				mode,
+				policy_mode: policy,
+				client_isolate: policy === 'surveillance' ? 1 : 0,
+				service_state: enabled === 1 ? 'running' : 'stopped',
+				runtime_verified: true
+			};
 		}
 		if (spec.object === 'luci.zte-pon' && spec.method === 'olt_discover') {
 			return {
@@ -529,6 +927,7 @@ async function runFrontendTests() {
 	assert.equal(nodes.some(n => n.tag === 'header'), false, 'Must never render <header> element');
 	assert.equal(nodes.filter(n => String(n.className || '').split(/\s+/).includes('zont-card')).length, 4, 'Must render exactly 4 light cards');
 	assert.match(root.textContent, /已停止/);
+	assert.match(oltView.refs.hdrLaserBadge.textContent, /激光未知/, 'Unknown optical state must NEVER render as closed');
 	assert.match(root.textContent, /未检测到下联光口硬件或当前未启用/);
 	assert.doesNotMatch(root.textContent, /零后台进程占用|按需读取|复位引脚|初始化校验|出厂标定|当前已存制式|数据来源/, 'Decluttered OLT UI must not show internal bring-up chips or boast copy');
 	assert.equal(oltView.refs.discoverBtn.disabled, true, 'Discover button must be disabled while stopped');
@@ -537,7 +936,9 @@ async function runFrontendTests() {
 	assert.equal(oltView.refs.optAlarmBadge.style.display, 'none', 'Attenuation badge stays hidden until hardware is ready');
 
 	const modeValues = oltView.refs.modeSelect.children.map(o => o.attr.value);
-	assert.deepEqual(modeValues, ['gpon', 'xgpon', 'xgspon', 'epon-1g', 'epon-10g']);
+	assert.deepEqual(modeValues, ['gpon', 'gpon-sym', 'xgpon', 'xgspon', 'epon-1g', 'epon-10g']);
+	const gponSymOption = oltView.refs.modeSelect.children.find(o => o.attr.value === 'gpon-sym');
+	assert.equal(gponSymOption.textContent, 'GPON-SYM 2.5G 对称（中兴 FTTR 从机）');
 
 	// 3b. Running state with UX3326 DDM, power-reset alarm, ONUs, alarms, isolation drops & XSS payload
 	const xss = '<img src=x onerror=alert(1)>';
@@ -607,7 +1008,7 @@ async function runFrontendTests() {
 
 	await oltView.refreshOverview(true);
 	const r = oltView.refs;
-	assert.equal(r.toggleBtn.textContent, '停止');
+	assert.equal(r.toggleBtn.textContent, '停止并禁用下联光口');
 	assert.equal(r.discoverBtn.disabled, false);
 	assert.equal(r.optModelTag.style.display, '', 'Model tag must show when hardware is ready');
 	assert.equal(r.optModelTag.textContent, 'UX3326S');
@@ -652,11 +1053,32 @@ async function runFrontendTests() {
 	assert.deepEqual(discCall.args, ['xgpon']);
 	assert.match(notices.at(-1)[1], /新发现 1 台/);
 
+	// 3c-bis. Select gpon-sym -> start/apply/discover preserve label without duplicating <option>
+	r.modeSelect.value = 'gpon-sym';
+	r.modeSelect.trigger('change');
+	rpcCalls.length = 0;
+	await oltView.applySettings(1);
+	const symApplyCall = rpcCalls.find(c => c.method === 'olt_apply');
+	assert.deepEqual(symApplyCall.args, [1, 'gpon-sym', 'surveillance']);
+	assert.match(notices.at(-1)[1], /GPON-SYM 2\.5G 对称（中兴 FTTR 从机）/);
+	assert.match(r.statusText.textContent, /GPON-SYM 2\.5G 对称（中兴 FTTR 从机）/);
+	assert.equal(r.modeSelect.value, 'gpon-sym');
+	assert.equal(
+		r.modeSelect.children.filter(o => o.attr.value === 'gpon-sym').length,
+		1,
+		'Selecting gpon-sym must not duplicate its <option> element'
+	);
+
+	rpcCalls.length = 0;
+	await oltView.runDiscover();
+	const symDiscCall = rpcCalls.find(c => c.method === 'olt_discover');
+	assert.deepEqual(symDiscCall.args, ['gpon-sym']);
+
 	// 3d. One-click Stop button calls olt_apply(0, ...) and clears running state
 	rpcCalls.length = 0;
-	await oltView.applySettings(0);
+	await r.toggleBtn.attr.click();
 	const stopCall = rpcCalls.find(c => c.method === 'olt_apply');
-	assert.deepEqual(stopCall.args, [0, 'xgpon', 'surveillance']);
+	assert.deepEqual(stopCall.args, [0, 'gpon-sym', 'surveillance']);
 	assert.equal(r.toggleBtn.textContent, '开启');
 	assert.equal(r.discoverBtn.disabled, true);
 	assert.match(notices.at(-1)[1], /下联光口已停止/);
@@ -689,6 +1111,133 @@ async function runFrontendTests() {
 	oltView.render(freshLoaded);
 	assert.equal(allNodes(oltView.refs.onuTableWrap).filter(n => n.tag === 'tbody')[0].children.length, 1, 'Initial load->render must preserve ONU rows');
 	assert.equal(allNodes(oltView.refs.alarmTableWrap).filter(n => n.tag === 'tbody')[0].children.length, 1, 'Initial load->render must preserve alarm rows');
+
+	// 3f. All 6 explicit service states, 3 optical laser states, and post-verify notification truthfulness
+	const stateCases = [
+		{ svc: 'configured', running: false, cfgEn: 1, label: '已配置未启动', discDisabled: true },
+		{ svc: 'starting', running: false, cfgEn: 1, label: '启动中', discDisabled: true },
+		{ svc: 'running', running: true, cfgEn: 1, label: '运行中', discDisabled: false },
+		{ svc: 'stopped', running: false, cfgEn: 0, label: '已停止', discDisabled: true },
+		{ svc: 'stopped', running: false, cfgEn: 1, label: '已停止', discDisabled: true },
+		{ svc: 'failed', running: false, cfgEn: 1, label: '运行异常', discDisabled: true, fault: '标定校验失败已关光' },
+		{ svc: 'unknown', running: false, cfgEn: 1, label: '状态未知', discDisabled: true },
+		{ svc: 'unknown', running: false, cfgEn: 0, label: '状态未知', discDisabled: true }
+	];
+	for (const c of stateCases) {
+		currentOverview = {
+			ok: c.svc !== 'unknown',
+			running: c.running,
+			service_state: c.svc,
+			source: c.svc === 'running' ? 'snapshot' : 'unavailable',
+			binary_available: true,
+			config: { enabled: c.cfgEn, mode: 'gpon', policy_mode: 'transparent' },
+			sysfs: { present: false, client_isolate: null, isolate_drops: 0, tx_drops: 0, rx_drops: 0 },
+			snapshot: c.svc === 'running'
+				? { running: true, diag: { '硬件就绪': true, '激光已开启': true }, status: { '制式编码': 'gpon', '激光状态': 'on', '激光状态已知': true } }
+				: null,
+			diag: c.svc === 'stopped' ? { '硬件就绪': true, '激光已开启': false } : null,
+			status: c.svc === 'stopped' ? { '激光状态': 'off', '激光状态已知': true } : null,
+			fault_error: c.fault || '',
+			error: ''
+		};
+		await oltView.refreshOverview(true);
+		assert.match(oltView.refs.hdrRunBadge.textContent, new RegExp(c.label), 'Header run badge must show ' + c.label);
+		assert.equal(oltView.refs.discoverBtn.disabled, c.discDisabled, 'Discover button state for ' + c.svc);
+		const { toggleBtn, applyBtn } = oltView.refs;
+		assert.equal(toggleBtn.textContent, c.cfgEn ? '停止并禁用下联光口' : '开启', 'Toggle button label for ' + c.svc);
+		if (c.svc === 'running') {
+			assert.match(oltView.refs.hdrLaserBadge.textContent, /激光开启/);
+		} else if (c.svc === 'stopped') {
+			assert.match(oltView.refs.hdrLaserBadge.textContent, /激光关闭/);
+		} else {
+			assert.match(oltView.refs.hdrLaserBadge.textContent, /激光未知/);
+		}
+		if (c.fault) {
+			assert.equal(oltView.refs.errBanner.style.display, '');
+			assert.match(oltView.refs.errBanner.textContent, /标定校验失败已关光/);
+		}
+		if (c.cfgEn) {
+			const savedOverview = currentOverview;
+			assert.match(applyBtn.textContent, /保存并(应用|重试)/);
+			assert.equal(toggleBtn.disabled, false);
+			rpcCalls.length = 0;
+			await toggleBtn.attr.click();
+			assert.deepEqual(rpcCalls[0].args, [0, 'gpon', 'transparent'], 'Disable from ' + c.svc);
+			assert.equal(toggleBtn.textContent, '开启');
+			currentOverview = savedOverview;
+			await oltView.refreshOverview(true);
+			rpcCalls.length = 0;
+			await applyBtn.attr.click();
+			assert.deepEqual(rpcCalls[0].args, [1, 'gpon', 'transparent'], 'Retry/apply from ' + c.svc);
+		}
+	}
+
+	// A saved but unsuccessful start must remain reversible if the status read also fails.
+	const submitted = [];
+	const { oltView: offlineView } = makeDomEnv((spec, args) => {
+		if (spec.method === 'olt_overview')
+			return Promise.reject(new Error('暂时无法读取状态'));
+		assert.equal(spec.method, 'olt_apply');
+		submitted.push(args[0]);
+		return { ok: false, config_saved: true, error: '无法确认运行状态' };
+	}, []);
+	offlineView.render(initial);
+	await offlineView.refs.toggleBtn.attr.click();
+	assert.equal(offlineView.refs.toggleBtn.textContent, '停止并禁用下联光口');
+	await offlineView.refs.toggleBtn.attr.click();
+	assert.deepEqual(submitted, [1, 0]);
+
+	// Truthful post-submit reporting: when backend returns ok:true but refreshed overview is still 'starting'
+	// (or 'configured'/'failed'), UI MUST NOT falsely announce '下联光口已开启' BEFORE runtime verification!
+	const verifyNotices = [];
+	const callOrder = [];
+	let verifyOverview = {
+		ok: true,
+		running: true,
+		service_state: 'starting',
+		source: 'unavailable',
+		binary_available: true,
+		config: { enabled: 1, mode: 'gpon', policy_mode: 'transparent' },
+		sysfs: { present: false, client_isolate: null, isolate_drops: 0, tx_drops: 0, rx_drops: 0 },
+		snapshot: null,
+		diag: null,
+		status: null,
+		fault_error: '',
+		error: ''
+	};
+	const { oltView: verifyView } = makeDomEnv((spec) => {
+		callOrder.push(spec.method);
+		if (spec.method === 'olt_overview')
+			return verifyOverview;
+		if (spec.method === 'olt_apply')
+			return { ok: true, config_saved: true, service_state: 'starting', runtime_verified: false };
+		throw new Error('Unexpected call: ' + spec.method);
+	}, verifyNotices);
+
+	verifyView.render(await verifyView.load());
+	callOrder.length = 0;
+	verifyNotices.length = 0;
+	await verifyView.applySettings(1);
+	assert.deepEqual(callOrder, ['olt_apply', 'olt_overview'], 'applySettings must refresh overview before announcing result');
+	assert.equal(verifyNotices.at(-1)[0], 'warning');
+	assert.match(verifyNotices.at(-1)[1], /启动中/);
+	assert.doesNotMatch(verifyNotices.at(-1)[1], /已开启/);
+
+	// When refreshed state is 'configured' (not actually started), UI warns instead of claiming activation
+	verifyOverview = Object.assign({}, verifyOverview, { running: false, service_state: 'configured' });
+	verifyNotices.length = 0;
+	await verifyView.applySettings(1);
+	assert.equal(verifyNotices.at(-1)[0], 'warning');
+	assert.match(verifyNotices.at(-1)[1], /已配置未启动/);
+	assert.doesNotMatch(verifyNotices.at(-1)[1], /已开启/);
+
+	// When refreshed state is 'failed', UI alerts error instead of claiming activation
+	verifyOverview = Object.assign({}, verifyOverview, { running: false, service_state: 'failed', fault_error: '缺少标定文件' });
+	verifyNotices.length = 0;
+	await verifyView.applySettings(1);
+	assert.equal(verifyNotices.at(-1)[0], 'error');
+	assert.match(verifyNotices.at(-1)[1], /缺少标定文件/);
+	assert.doesNotMatch(verifyNotices.at(-1)[1], /已开启/);
 }
 
 async function main() {

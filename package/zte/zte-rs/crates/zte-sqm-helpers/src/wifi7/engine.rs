@@ -15,8 +15,9 @@ use crate::uci_compat::{uci_quote, UciDoc, UciOrderedSection, UciValue};
 use crate::wifi7::parsers::{
     allocate_addresses_from_seed, check_hostapd_original_ap, extract_macs_into,
     format_sha256_manifest, has_control_bytes, is_allowed_ap_option, is_supported_encryption,
-    is_supported_htmode, is_valid_copyable_bool_val, parse_existing_aps, parse_iw_mld_links,
-    parse_valid_seed_mac, COPYABLE_OPTIONS, IFNAME, LEGACY_OWNER, OWNER, SECTION,
+    is_supported_htmode, is_valid_copyable_bool_val, normalize_uci_bool, parse_dtim_period,
+    parse_existing_aps, parse_iw_mld_links, parse_valid_seed_mac, COPYABLE_OPTIONS, IFNAME,
+    LEGACY_OWNER, OWNER, SECTION,
 };
 
 pub const CFG_PATH: &str = "/etc/config/wireless";
@@ -356,6 +357,9 @@ impl Wifi7Context {
 
         let mut copy_opts = Vec::new();
         for opt in COPYABLE_OPTIONS {
+            if matches!(opt, "dtim_period" | "uapsd" | "uapsd_advertisement_enabled") {
+                continue;
+            }
             let v_src = src_sec.get_str_joined(opt).unwrap_or_default();
             let v_low = low_sec.get_str_joined(opt).unwrap_or_default();
             if v_src != v_low {
@@ -369,6 +373,13 @@ impl Wifi7Context {
                     return;
                 }
                 copy_opts.push((opt.to_string(), v_src));
+            }
+        }
+        match resolve_lowlat_copy_opts(src_sec, low_sec) {
+            Ok(lowlat_opts) => copy_opts.extend(lowlat_opts),
+            Err(msg) => {
+                self.state.reason = msg.to_string();
+                return;
             }
         }
 
@@ -994,6 +1005,94 @@ impl Wifi7Context {
     }
 }
 
+fn extract_ap_uapsd(
+    sec: &UciOrderedSection,
+) -> Result<Option<(String, String, bool)>, &'static str> {
+    let u_short = sec.get_str_joined("uapsd").unwrap_or_default();
+    let u_long = sec
+        .get_str_joined("uapsd_advertisement_enabled")
+        .unwrap_or_default();
+
+    let parsed_short = if u_short.is_empty() {
+        None
+    } else {
+        let Some(b) = normalize_uci_bool(&u_short) else {
+            return Err("存在不支持的热点选项值");
+        };
+        Some((u_short, b))
+    };
+
+    let parsed_long = if u_long.is_empty() {
+        None
+    } else {
+        let Some(b) = normalize_uci_bool(&u_long) else {
+            return Err("存在不支持的热点选项值");
+        };
+        Some((u_long, b))
+    };
+
+    match (parsed_short, parsed_long) {
+        (None, None) => Ok(None),
+        (Some((v, b)), None) => Ok(Some(("uapsd".to_string(), v, b))),
+        (None, Some((v, b))) => Ok(Some(("uapsd_advertisement_enabled".to_string(), v, b))),
+        (Some((_, bs)), Some((vl, bl))) => {
+            if bs != bl {
+                Err("同一热点的 U-APSD 选项存在冲突，无法无损合并")
+            } else {
+                Ok(Some(("uapsd_advertisement_enabled".to_string(), vl, bl)))
+            }
+        }
+    }
+}
+
+fn resolve_lowlat_copy_opts(
+    src_sec: &UciOrderedSection,
+    low_sec: &UciOrderedSection,
+) -> Result<Vec<(String, String)>, &'static str> {
+    let mut out = Vec::with_capacity(2);
+
+    let dtim_src = src_sec.get_str_joined("dtim_period").unwrap_or_default();
+    let dtim_low = low_sec.get_str_joined("dtim_period").unwrap_or_default();
+    let p_src = if dtim_src.is_empty() {
+        None
+    } else {
+        let Some(n) = parse_dtim_period(&dtim_src) else {
+            return Err("存在不支持的热点选项值");
+        };
+        Some(n)
+    };
+    let p_low = if dtim_low.is_empty() {
+        None
+    } else {
+        let Some(n) = parse_dtim_period(&dtim_low) else {
+            return Err("存在不支持的热点选项值");
+        };
+        Some(n)
+    };
+    let resolved_dtim = match (p_src, p_low) {
+        (None, None) => "1".to_string(),
+        (Some(n), None) | (None, Some(n)) => n.to_string(),
+        (Some(n5), Some(n2)) if n5 == n2 => n5.to_string(),
+        (Some(_), Some(_)) => {
+            return Err("两路热点的 DTIM 周期或 U-APSD 选项不一致，无法无损合并");
+        }
+    };
+    out.push(("dtim_period".to_string(), resolved_dtim));
+
+    let u_src = extract_ap_uapsd(src_sec)?;
+    let u_low = extract_ap_uapsd(low_sec)?;
+    match (u_src, u_low) {
+        (None, None) => out.push(("uapsd".to_string(), "0".to_string())),
+        (Some((k, v, _)), None) | (None, Some((k, v, _))) => out.push((k, v)),
+        (Some((k5, v5, b5)), Some((_, _, b2))) if b5 == b2 => out.push((k5, v5)),
+        (Some(_), Some(_)) => {
+            return Err("两路热点的 DTIM 周期或 U-APSD 选项不一致，无法无损合并");
+        }
+    }
+
+    Ok(out)
+}
+
 fn is_single_line_option(sec: &UciOrderedSection, key: &str) -> bool {
     match sec.get_entry(key) {
         Some(UciValue::Option(s)) => !s.contains('\n'),
@@ -1097,4 +1196,403 @@ fn poll_sleep_tick() {
         return;
     }
     std::thread::sleep(Duration::from_secs(1));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TestEnvGuard {
+        root: PathBuf,
+        old_sysroot: Option<String>,
+        old_path: Option<String>,
+        old_poll_ms: Option<String>,
+    }
+
+    impl TestEnvGuard {
+        fn new(prefix: &str) -> Self {
+            let root = create_temp_dir(&env::temp_dir(), prefix).expect("temp dir");
+            let old_sysroot = env::var("ZTE_SYSROOT").ok();
+            let old_path = env::var("PATH").ok();
+            let old_poll_ms = env::var("ZTE_WIFI7_POLL_MS").ok();
+
+            env::set_var("ZTE_SYSROOT", &root);
+            let new_path = match &old_path {
+                Some(p) => format!("{}:{p}", root.display()),
+                None => format!("{}:/usr/bin:/bin", root.display()),
+            };
+            env::set_var("PATH", new_path);
+            env::set_var("ZTE_WIFI7_POLL_MS", "0");
+
+            Self {
+                root,
+                old_sysroot,
+                old_path,
+                old_poll_ms,
+            }
+        }
+
+        fn write(&self, rel: &str, content: &str, exec: bool) {
+            let path = self.root.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create parent");
+            }
+            fs::write(&path, content).expect("write fixture file");
+            if exec {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            }
+        }
+
+        fn install_mock_bins(&self) {
+            self.write("iw", "#!/bin/sh\n[ \"$1\" = dev ] && [ \"$#\" = 1 ] && exit 0\nexit 1\n", true);
+            self.write("wifi", "#!/bin/sh\nexit 0\n", true);
+            self.write("hostapd_cli", "#!/bin/sh\nexit 0\n", true);
+            self.write("ubus", "#!/bin/sh\necho '\"mld_set\": {}'\n", true);
+            self.write("sync", "#!/bin/sh\nexit 0\n", true);
+            self.write("sleep", "#!/bin/sh\nexit 0\n", true);
+        }
+    }
+
+    impl Drop for TestEnvGuard {
+        fn drop(&mut self) {
+            match &self.old_sysroot {
+                Some(v) => env::set_var("ZTE_SYSROOT", v),
+                None => env::remove_var("ZTE_SYSROOT"),
+            }
+            match &self.old_path {
+                Some(v) => env::set_var("PATH", v),
+                None => env::remove_var("PATH"),
+            }
+            match &self.old_poll_ms {
+                Some(v) => env::set_var("ZTE_WIFI7_POLL_MS", v),
+                None => env::remove_var("ZTE_WIFI7_POLL_MS"),
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn make_wireless_cfg(extra_2g: &str, extra_5g: &str) -> String {
+        format!(
+            "config wifi-device 'radio0'\n\
+             \toption type 'mac80211'\n\
+             \toption path 'test/phy'\n\
+             \toption band '2g'\n\
+             \toption radio '0'\n\
+             \toption htmode 'EHT20'\n\n\
+             config wifi-device 'radio1'\n\
+             \toption type 'mac80211'\n\
+             \toption path 'test/phy'\n\
+             \toption band '5g'\n\
+             \toption radio '1'\n\
+             \toption htmode 'EHT160'\n\n\
+             config wifi-iface 'default_radio0'\n\
+             \toption device 'radio0'\n\
+             \toption mode 'ap'\n\
+             \toption network 'lan'\n\
+             \toption ssid 'ParityHome'\n\
+             \toption key '12345678'\n\
+             \toption encryption 'sae-mixed'\n\
+             \toption ocv '0'\n\
+             \toption ieee80211r '0'\n\
+             \toption disabled '0'\n\
+             {extra_2g}\n\
+             config wifi-iface 'default_radio1'\n\
+             \toption device 'radio1'\n\
+             \toption macaddr '02:00:00:00:00:4d'\n\
+             \toption mode 'ap'\n\
+             \toption network 'lan'\n\
+             \toption ssid 'ParityHome'\n\
+             \toption key '12345678'\n\
+             \toption encryption 'sae-mixed'\n\
+             \toption ocv '0'\n\
+             \toption ieee80211r '0'\n\
+             \toption disabled '0'\n\
+             {extra_5g}"
+        )
+    }
+
+    fn parse_pair(extra_2g: &str, extra_5g: &str) -> (UciOrderedSection, UciOrderedSection) {
+        let doc = UciDoc::parse_strict(&make_wireless_cfg(extra_2g, extra_5g)).expect("valid uci");
+        let low = doc.section_by_name("default_radio0").expect("2g").clone();
+        let src = doc.section_by_name("default_radio1").expect("5g").clone();
+        (src, low)
+    }
+
+    #[test]
+    fn test_resolve_lowlat_copy_opts_defaults_and_user_overrides() {
+        // 1. Both unset -> defaults dtim_period='1', uapsd='0'
+        let (src, low) = parse_pair("", "");
+        assert_eq!(
+            resolve_lowlat_copy_opts(&src, &low).unwrap(),
+            vec![
+                ("dtim_period".to_string(), "1".to_string()),
+                ("uapsd".to_string(), "0".to_string()),
+            ]
+        );
+
+        // 2. 5G AP has dtim_period='1', uapsd='0' while 2.4G AP unset -> allowed and preserved
+        let (src, low) = parse_pair("", "\toption dtim_period '1'\n\toption uapsd '0'\n");
+        assert_eq!(
+            resolve_lowlat_copy_opts(&src, &low).unwrap(),
+            vec![
+                ("dtim_period".to_string(), "1".to_string()),
+                ("uapsd".to_string(), "0".to_string()),
+            ]
+        );
+
+        // 3. Explicit user custom values on both APs -> preserved
+        let (src, low) = parse_pair(
+            "\toption dtim_period '3'\n\toption uapsd '1'\n",
+            "\toption dtim_period '3'\n\toption uapsd '1'\n",
+        );
+        assert_eq!(
+            resolve_lowlat_copy_opts(&src, &low).unwrap(),
+            vec![
+                ("dtim_period".to_string(), "3".to_string()),
+                ("uapsd".to_string(), "1".to_string()),
+            ]
+        );
+
+        // 3b. Explicit user custom values on 2.4G AP only (5G AP left unset to stay compatible) -> preserved
+        let (src, low) = parse_pair("\toption dtim_period '3'\n\toption uapsd '1'\n", "");
+        assert_eq!(
+            resolve_lowlat_copy_opts(&src, &low).unwrap(),
+            vec![
+                ("dtim_period".to_string(), "3".to_string()),
+                ("uapsd".to_string(), "1".to_string()),
+            ]
+        );
+
+        // 4. Canonical uapsd_advertisement_enabled on 5G AP only -> preserved without injecting uapsd
+        let (src, low) = parse_pair(
+            "",
+            "\toption dtim_period '4'\n\toption uapsd_advertisement_enabled '1'\n",
+        );
+        assert_eq!(
+            resolve_lowlat_copy_opts(&src, &low).unwrap(),
+            vec![
+                ("dtim_period".to_string(), "4".to_string()),
+                ("uapsd_advertisement_enabled".to_string(), "1".to_string()),
+            ]
+        );
+
+        // 5. Semantically equivalent alias across bands -> allowed
+        let (src, low) = parse_pair(
+            "\toption uapsd_advertisement_enabled 'off'\n",
+            "\toption uapsd '0'\n",
+        );
+        assert_eq!(
+            resolve_lowlat_copy_opts(&src, &low).unwrap(),
+            vec![
+                ("dtim_period".to_string(), "1".to_string()),
+                ("uapsd".to_string(), "0".to_string()),
+            ]
+        );
+
+        // 6. Conflicting explicit values across bands or within one AP -> rejected
+        let (src, low) = parse_pair("\toption dtim_period '3'\n", "\toption dtim_period '1'\n");
+        assert!(resolve_lowlat_copy_opts(&src, &low).is_err());
+
+        let (src, low) = parse_pair("\toption uapsd '1'\n", "\toption uapsd '0'\n");
+        assert!(resolve_lowlat_copy_opts(&src, &low).is_err());
+
+        let (src, low) = parse_pair(
+            "",
+            "\toption uapsd '0'\n\toption uapsd_advertisement_enabled '1'\n",
+        );
+        assert!(resolve_lowlat_copy_opts(&src, &low).is_err());
+
+        // 7. Invalid values rejected
+        let (src, low) = parse_pair("", "\toption dtim_period '0'\n");
+        assert!(resolve_lowlat_copy_opts(&src, &low).is_err());
+        let (src, low) = parse_pair("", "\toption dtim_period '256'\n");
+        assert!(resolve_lowlat_copy_opts(&src, &low).is_err());
+        let (src, low) = parse_pair("", "\toption uapsd '2'\n");
+        assert!(resolve_lowlat_copy_opts(&src, &low).is_err());
+    }
+
+    #[test]
+    fn test_mlo_merge_allows_5g_dtim1_uapsd0_and_preserves_custom_values() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnvGuard::new("wifi7-lowlat-unit-");
+        env.install_mock_bins();
+        let backup = env.root.join("etc/config/.zte-wifi7-original");
+
+        // Case A: 5G AP already has dtim_period='1' and uapsd='0' (v2.1.2/v2.1.3 default) while 2.4G unset
+        env.write(
+            "etc/config/wireless",
+            &make_wireless_cfg("", "\toption dtim_period '1'\n\toption uapsd '0'\n"),
+            false,
+        );
+        let mut ctx = Wifi7Context::new();
+        ctx.prepare();
+        assert!(ctx.state.supported, "unexpected block: {}", ctx.state.reason);
+        ctx.original_bytes = ctx.plan.snapshot_bytes.clone();
+        assert!(ctx.make_candidate(1), "make_candidate failed: {}", ctx.failure);
+        let cand_str = std::str::from_utf8(&ctx.candidate_bytes).expect("utf8");
+        let cand_doc = UciDoc::parse_strict(cand_str).expect("valid candidate uci");
+        let mlo = cand_doc.section_by_name(SECTION).expect("mlo section");
+        assert_eq!(mlo.get_option("dtim_period"), Some("1"));
+        assert_eq!(mlo.get_option("uapsd"), Some("0"));
+        let _ = fs::remove_dir_all(&backup);
+
+        // Case B: Neither AP specifies dtim_period or uapsd -> defaults injected into zte_wifi7_mlo
+        env.write("etc/config/wireless", &make_wireless_cfg("", ""), false);
+        let mut ctx = Wifi7Context::new();
+        ctx.prepare();
+        assert!(ctx.state.supported, "unexpected block: {}", ctx.state.reason);
+        ctx.original_bytes = ctx.plan.snapshot_bytes.clone();
+        assert!(ctx.make_candidate(1), "make_candidate failed: {}", ctx.failure);
+        let cand_doc =
+            UciDoc::parse_strict(std::str::from_utf8(&ctx.candidate_bytes).expect("utf8"))
+                .expect("valid candidate uci");
+        let mlo = cand_doc.section_by_name(SECTION).expect("mlo section");
+        assert_eq!(mlo.get_option("dtim_period"), Some("1"));
+        assert_eq!(mlo.get_option("uapsd"), Some("0"));
+        let _ = fs::remove_dir_all(&backup);
+
+        // Case C: User custom dtim_period='3' and uapsd='1' respected on zte_wifi7_mlo
+        env.write(
+            "etc/config/wireless",
+            &make_wireless_cfg(
+                "\toption dtim_period '3'\n\toption uapsd '1'\n",
+                "\toption dtim_period '3'\n\toption uapsd '1'\n",
+            ),
+            false,
+        );
+        let mut ctx = Wifi7Context::new();
+        ctx.prepare();
+        assert!(ctx.state.supported, "unexpected block: {}", ctx.state.reason);
+        ctx.original_bytes = ctx.plan.snapshot_bytes.clone();
+        assert!(ctx.make_candidate(1), "make_candidate failed: {}", ctx.failure);
+        let cand_doc =
+            UciDoc::parse_strict(std::str::from_utf8(&ctx.candidate_bytes).expect("utf8"))
+                .expect("valid candidate uci");
+        let mlo = cand_doc.section_by_name(SECTION).expect("mlo section");
+        assert_eq!(mlo.get_option("dtim_period"), Some("3"));
+        assert_eq!(mlo.get_option("uapsd"), Some("1"));
+        let _ = fs::remove_dir_all(&backup);
+
+        // Case D: Ownership digest must be exact — unrecorded dtim_period/uapsd additions are rejected,
+        // while a verified migration that updates owner + manifest remains valid and cleanly restores APs.
+        let legacy_mlo_str = format!(
+            "config wifi-device 'radio0'\n\
+             \toption type 'mac80211'\n\
+             \toption band '2g'\n\
+             \toption he_mu_edca_ac_vo_aifsn '2'\n\n\
+             config wifi-device 'radio1'\n\
+             \toption type 'mac80211'\n\
+             \toption band '5g'\n\
+             \toption he_mu_edca_ac_vo_aifsn '2'\n\n\
+             config wifi-iface '{SECTION}'\n\
+             \toption zte_owner '{OWNER}'\n\
+             \toption ifname '{IFNAME}'\n\
+             \tlist device 'radio0'\n\
+             \tlist device 'radio1'\n\
+             \toption mode 'ap'\n\
+             \toption network 'lan'\n\
+             \toption mlo '1'\n\
+             \toption ssid 'ParityHome'\n\
+             \toption disabled '0'\n"
+        );
+        let legacy_doc = UciDoc::parse_strict(&legacy_mlo_str).expect("legacy doc");
+        let legacy_sec = legacy_doc.section_by_name(SECTION).expect("legacy sec");
+        let orig_bytes = make_wireless_cfg("", "").into_bytes();
+        let aps_bytes = concat!(
+            "config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption ssid 'ParityHome'\n\n",
+            "config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption ssid 'ParityHome'\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let enabled_bytes = format!("{}\n", sha256_hex(legacy_mlo_str.as_bytes())).into_bytes();
+        let owner_bytes = format!("{}\n", Wifi7Context::owner_digest(legacy_sec)).into_bytes();
+        let manifest_str = format_sha256_manifest(&[
+            ("original", &orig_bytes),
+            ("aps", &aps_bytes),
+            ("enabled", &enabled_bytes),
+            ("owner", &owner_bytes),
+        ]);
+        fs::create_dir_all(&backup).expect("backup dir");
+        fs::write(backup.join("original"), &orig_bytes).expect("orig");
+        fs::write(backup.join("aps"), &aps_bytes).expect("aps");
+        fs::write(backup.join("enabled"), &enabled_bytes).expect("enabled");
+        fs::write(backup.join("owner"), &owner_bytes).expect("owner");
+        fs::write(backup.join("manifest"), manifest_str.as_bytes()).expect("manifest");
+
+        // Adding dtim_period='1' / uapsd='0' WITHOUT updating recorded owner digest MUST fail verification
+        let migrated_str = format!("{legacy_mlo_str}\toption dtim_period '1'\n\toption uapsd '0'\n");
+        let migrated_doc = UciDoc::parse_strict(&migrated_str).expect("migrated doc");
+        let migrated_sec = migrated_doc.section_by_name(SECTION).expect("migrated sec");
+        let ctx = Wifi7Context::new();
+        assert!(
+            !ctx.valid_backup(migrated_sec),
+            "unrecorded dtim_period/uapsd additions must NOT bypass exact owner digest verification"
+        );
+
+        // Recording the new post-migration owner digest + manifest keeps backup valid and preserves radio edits on disable
+        let new_owner_bytes = format!("{}\n", Wifi7Context::owner_digest(migrated_sec)).into_bytes();
+        let new_manifest_str = format_sha256_manifest(&[
+            ("original", &orig_bytes),
+            ("aps", &aps_bytes),
+            ("enabled", &enabled_bytes),
+            ("owner", &new_owner_bytes),
+        ]);
+        fs::write(backup.join("owner"), &new_owner_bytes).expect("new owner");
+        fs::write(backup.join("manifest"), new_manifest_str.as_bytes()).expect("new manifest");
+        env.write("etc/config/wireless", &migrated_str, false);
+
+        let mut ctx_migrated = Wifi7Context::new();
+        ctx_migrated.prepare();
+        assert!(ctx_migrated.state.managed);
+        assert!(ctx_migrated.state.supported, "recorded migrated digest must pass preflight: {}", ctx_migrated.state.reason);
+        assert!(ctx_migrated.valid_backup(migrated_sec));
+        assert!(ctx_migrated.make_candidate(0), "disable after recorded migration must succeed");
+        let restored_str = std::str::from_utf8(&ctx_migrated.candidate_bytes).expect("utf8");
+        let restored_doc = UciDoc::parse_strict(restored_str).expect("restored uci");
+        assert!(restored_doc.section_by_name(SECTION).is_none());
+        assert!(restored_doc.section_by_name("default_radio0").is_some());
+        assert!(restored_doc.section_by_name("default_radio1").is_some());
+        assert_eq!(
+            restored_doc.section_by_name("radio1").and_then(|s| s.get_option("he_mu_edca_ac_vo_aifsn")),
+            Some("2"),
+            "disabling migrated MLO must preserve independent radio lowlat tuning"
+        );
+
+        // Any subsequent unrecorded modification (dtim_period or ssid) fails verification
+        let tampered_dtim = UciDoc::parse_strict(&format!(
+            "{legacy_mlo_str}\toption dtim_period '3'\n\toption uapsd '0'\n"
+        ))
+        .expect("tampered doc");
+        assert!(
+            !ctx_migrated.valid_backup(tampered_dtim.section_by_name(SECTION).expect("sec")),
+            "modified dtim_period must fail backup owner verification"
+        );
+
+        let tampered_ssid = UciDoc::parse_strict(&migrated_str.replace("ParityHome", "EvilHome"))
+            .expect("tampered ssid");
+        assert!(
+            !ctx_migrated.valid_backup(tampered_ssid.section_by_name(SECTION).expect("sec")),
+            "modified ssid must fail backup owner verification"
+        );
+        let _ = fs::remove_dir_all(&backup);
+
+        // Foreign zte_wifi7_mlo (missing zte_owner or wrong ifname) must be rejected by preflight
+        let foreign_mlo = format!(
+            "config wifi-iface '{SECTION}'\n\
+             \toption ifname 'wlan0'\n\
+             \toption mode 'ap'\n\
+             \toption mlo '1'\n\
+             \toption ssid 'UserMLO'\n"
+        );
+        env.write("etc/config/wireless", &foreign_mlo, false);
+        let mut ctx_foreign = Wifi7Context::new();
+        ctx_foreign.prepare();
+        assert!(!ctx_foreign.state.managed);
+        assert!(!ctx_foreign.state.supported);
+    }
 }

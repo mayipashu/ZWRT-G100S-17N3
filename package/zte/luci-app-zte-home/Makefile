@@ -7,8 +7,8 @@ LUCI_DEPENDS:=+luci-base +rpcd +zte-pon-tools +zte-core
 LUCI_PKGARCH:=all
 
 PKG_NAME:=luci-app-zte-home
-PKG_VERSION:=2.1.2
-PKG_RELEASE:=1
+PKG_VERSION:=2.2.0
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0-only
 
 define Package/luci-app-zte-home/postinst

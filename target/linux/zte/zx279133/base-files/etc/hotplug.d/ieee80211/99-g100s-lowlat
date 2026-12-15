@@ -3,6 +3,8 @@
 # Re-apply low-latency Wi-Fi IRQ / mt76-tx* CPU1 pinning and AQL limits when
 # an ieee80211 phy registers (late async firmware/caldata probe or driver reset).
 
+[ -e /tmp/g100s-lowlat.stopped ] && exit 0
+
 case "$ACTION" in
 add|change) ;;
 *) exit 0 ;;
@@ -11,7 +13,14 @@ esac
 [ -x /etc/init.d/g100s-lowlat ] || exit 0
 /etc/init.d/g100s-lowlat enabled 2>/dev/null || exit 0
 
-/etc/init.d/g100s-lowlat reload >/dev/null 2>&1 || true
+lowlat_safe_reload() {
+	[ -e /tmp/g100s-lowlat.stopped ] && return 1
+	/etc/init.d/g100s-lowlat enabled 2>/dev/null || return 1
+	/etc/init.d/g100s-lowlat reload >/dev/null 2>&1 || true
+	[ ! -e /tmp/g100s-lowlat.stopped ]
+}
+
+lowlat_safe_reload || exit 0
 
 : > /tmp/g100s-lowlat-phy.rearm 2>/dev/null || true
 (
@@ -19,16 +28,13 @@ esac
 	trap 'rm -f /tmp/g100s-lowlat-phy.rearm 2>/dev/null; rmdir /tmp/g100s-lowlat-phy.lock 2>/dev/null' EXIT INT TERM
 	rm -f /tmp/g100s-lowlat-phy.rearm 2>/dev/null || true
 	sleep 3
-	/etc/init.d/g100s-lowlat enabled 2>/dev/null && \
-		/etc/init.d/g100s-lowlat reload >/dev/null 2>&1 || true
+	lowlat_safe_reload || exit 0
 	sleep 10
-	/etc/init.d/g100s-lowlat enabled 2>/dev/null && \
-		/etc/init.d/g100s-lowlat reload >/dev/null 2>&1 || true
+	lowlat_safe_reload || exit 0
 	if [ -e /tmp/g100s-lowlat-phy.rearm ]; then
 		rm -f /tmp/g100s-lowlat-phy.rearm 2>/dev/null || true
 		sleep 4
-		/etc/init.d/g100s-lowlat enabled 2>/dev/null && \
-			/etc/init.d/g100s-lowlat reload >/dev/null 2>&1 || true
+		lowlat_safe_reload || exit 0
 	fi
 ) >/dev/null 2>&1 &
 

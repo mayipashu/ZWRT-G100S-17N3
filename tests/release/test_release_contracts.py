@@ -33,11 +33,11 @@ class Contract(unittest.TestCase):
                 b'Ed' + bytes(range(8)) + bytes(SigningKey.generate().verify_key)) + b'\n'
         public, wrong = key(), key()
         build = 'cafe' * 10
-        rom = {'etc/zwrt_sequence': b'212\n', 'etc/zwrt_build': build.encode(), VERIFY['OTA_KEY']: public}
+        rom = {'etc/zwrt_sequence': b'220\n', 'etc/zwrt_build': build.encode(), VERIFY['OTA_KEY']: public}
         check = VERIFY['check_ota_payload']
         self.assertEqual(check(rom.__getitem__, public, build), build)
         for name, data in ((VERIFY['OTA_KEY'], wrong), ('etc/zwrt_build', b'1' * 40),
-                           ('etc/zwrt_build', b'0' * 40), ('etc/zwrt_sequence', b'211')):
+                           ('etc/zwrt_build', b'0' * 40), ('etc/zwrt_sequence', b'212')):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 check({**rom, name: data}.__getitem__, public, build)
 
@@ -46,7 +46,7 @@ class Contract(unittest.TestCase):
         lock = tomllib.loads((RUST / 'Cargo.lock').read_text())['package']
         self.assertEqual({p['name'] for p in lock}, set(crates))
         version = tomllib.loads((RUST / 'Cargo.toml').read_text())['workspace']['package']['version']
-        self.assertEqual(version, '2.1.2')
+        self.assertEqual(version, '2.2.0')
         for row in lock:
             crate = crates[row['name']]
             ver = crate['package']['version']
@@ -118,6 +118,7 @@ class Contract(unittest.TestCase):
         self.assertIn(b'--check-source-key', workflow)
         self.assertIn(b'prepare-ksmbd.py', workflow)
         self.assertIn(b'prepare-luci-theme.sh', workflow)
+        self.assertIn(b'prepare-ttyd.sh', workflow)
         self.assertIn(b'--require-ota-pubkey', (TOOLS / 'stage-dual-release.sh').read_bytes())
         for config in (ROOT / 'configs').glob('g100*-istoreos-25.12.defconfig'):
             text = config.read_text()
@@ -133,7 +134,7 @@ class Contract(unittest.TestCase):
                            'iptables-mod-ipopt', 'iptables-mod-filter'):
                 self.assertIn(f'CONFIG_PACKAGE_{compat}=m', text)
                 self.assertNotIn(f'CONFIG_PACKAGE_{compat}=y', text)
-            self.assertIn('CONFIG_VERSION_CODE="ZWRT-2.1.2"', text)
+            self.assertIn('CONFIG_VERSION_CODE="ZWRT-2.2.0"', text)
         base_files_mk = (ROOT / 'target/linux/zte/zx279133/base-files.mk').read_text()
         self.assertIn('Package/base-files/postinst', base_files_mk)
         self.assertIn('/targets\\/zte\\/zx279133\\//d', base_files_mk)

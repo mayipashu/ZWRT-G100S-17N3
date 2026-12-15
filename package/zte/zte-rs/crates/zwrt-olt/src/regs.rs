@@ -8,8 +8,21 @@
 
 use crate::hal::GemRoute;
 
-/// Maximum PON port index supported by ZX279201 indirect stride layout (0..=15; G100S uses PON 0).
-pub const MAX_PON_PORT: u8 = 15;
+/// Maximum PON port index supported by raw ZX279201 silicon indirect stride layout (`0..=15`).
+pub const SILICON_MAX_PON_PORT: u8 = 15;
+
+/// Actual board-supported FTTR Mini-OLT PON ports on G100S-17N3 / G100P-17N3 (aligned with kernel
+/// patch 765's `0x030000..=0x030fff` single-port ioctl allowlist).
+pub const BOARD_SUPPORTED_PON_PORTS: &[u8] = &[0];
+
+/// Maximum board-supported PON port index on this hardware (`0`).
+pub const MAX_PON_PORT: u8 = 0;
+
+/// Returns `true` iff `pon` is supported by the board and kernel `/dev/peripheral` ioctl window.
+#[inline]
+pub const fn is_supported_pon_port(pon: u8) -> bool {
+    pon == 0
+}
 
 /// Per-PON SPI word stride for `0x030000..0x030fff` PON MAC registers (`0x4000 >> 2`).
 pub const PON_SPI_STRIDE: u32 = 0x1000;
@@ -87,13 +100,25 @@ pub const fn put_bits64(val: u64, msb: u32, lsb: u32) -> u64 {
 }
 
 /// Chip-top, safety interlock, SerDes, and XMAC global registers.
+///
+/// **CRITICAL ZX279201 (`0x201d`) SILICON NOTE**:
+/// The `0x000000..0x0000ff` top APB SYSCTRL/CRM block ignores SPI address bits `[1:0]`
+/// (4-byte-aligned registers: e.g. `0x000003 & ~3 == 0x000000`, `0x000009 & ~3 == 0x00000a & ~3 == 0x000008`,
+/// `0x000010..0x000012` all alias `0x000010`). Legacy PCIe FPP metadata constants (`REG_PON_IRQ_MASK`
+/// `0x000003`, `REG_PON_IRQ_STA` `0x000004`, `REG_OLT_LED0` `0x000007`, `REG_OLT_LED1` `0x000008`)
+/// are retained for compatibility/diagnostics ONLY and **MUST NEVER BE WRITTEN** on ZX279201:
+/// writing `0x000003 = 0` zeroes `0x000000` (`0x40104051 -> 0`) and hangs the entire chip until cold power cycle.
 pub mod top {
     pub const REG_VERSION_DATA: u32 = 0x000000;
     pub const REG_CHECK_DATA: u32 = 0x000001;
+    /// Legacy FPP offset (`0x000003`); aliases ZX279201 TOP CRM `0x000000`. **DO NOT WRITE!**
     pub const REG_PON_IRQ_MASK: u32 = 0x000003;
+    /// Legacy FPP offset (`0x000004`); **DO NOT WRITE** on ZX279201.
     pub const REG_PON_IRQ_STA: u32 = 0x000004;
     pub const REG_INIT_STA: u32 = 0x000005;
+    /// Legacy FPP offset (`0x000007`); aliases `0x000004` on ZX279201. **DO NOT WRITE!**
     pub const REG_OLT_LED0: u32 = 0x000007;
+    /// Legacy FPP offset (`0x000008`); live TOP register on ZX279201. **DO NOT WRITE!**
     pub const REG_OLT_LED1: u32 = 0x000008;
     pub const REG_SERDES_RST_STATE: u32 = 0x000009;
     pub const REG_OPTICAL_STATE: u32 = 0x00000a;
@@ -132,6 +157,8 @@ pub mod top {
     /// XMAC0/1 inner-port link & error monitors.
     pub const REG_INNER_LINK: u32 = 0x0b0021;
     pub const REG_XMAC_ERR_MASK1: u32 = 0x0b0035;
+    /// Verified from stock `xmac_cfg_init` (`0x25674c`): RMW sets `err_type10` (BIT10) and `err_type4` (BIT4).
+    pub const XMAC_ERR_MASK1_INIT_BITS: u32 = (1 << 10) | (1 << 4);
     pub const REG_XMAC1_ERR: u32 = 0x0b0036;
 }
 
@@ -268,6 +295,7 @@ pub mod greg {
     pub const EPON_GINT_STA: u32 = 0x030012;
     pub const EPON_GINT_EN: u32 = 0x030013;
     pub const EPON_INITIAL_DONE: u32 = 0x030015;
+    /// Legacy FPP `epon_gpon_cfg` (`0x030018`, 0 callers in stock `xpondrvARM32.bin`; leave untouched in GPON/XG-PON).
     pub const EPON_GPON_CFG: u32 = 0x030018;
 
     pub const XEPON_GLRST_HW: u32 = 0x030020;
@@ -294,6 +322,10 @@ pub mod greg {
     /// Mode & polarity mux (`REG 810`):
     /// `ponmac_rx_en[24], oversampling_sel[11], gpon_sym_sel[10], gpon_bcdr_ratesel[9],
     /// bit_order_en[8], xgpon_bcdr_set_pol[6:2], xgpon_bcdr_pol[1], xgpon_sel[0]`.
+    ///
+    /// Verified from `fpp_dev_init` (`0x14e84`), `plat_132.ko` `zx_pon_clk_init_201` (`0x1213c`),
+    /// and live ZX279201 G100P-17N3 GPON hardware (`0x03004a = 0x00000f54`): ZX279201 always runs
+    /// the PON SerDes in 2.5G symmetric mode with 2x oversampling (`0x0f54`) for both GPON and GPON-SYM.
     pub const XGPON_SEL: u32 = 0x03004a;
     pub const XGPON_SEL_GPON_DEFAULT: u32 = 0x0000_0f54;
     pub const XGPON_SEL_XGPON_DEFAULT: u32 = 0x0000_0f55;
@@ -310,9 +342,11 @@ pub mod greg {
     /// Giant frame enable (`0x030064`).
     pub const GIANT_FRAME_EN: u32 = 0x030064;
 
-    /// Optical control configuration (`0x030065`): BIT3=tdm_opt_sel, BIT2=opt_txdis_pol.
+    /// Optical control configuration (`0x030065`): `tdm_opt_sel[3]=1, opt_txdis_pol[2]=0, opt_larst_pol[1]=0, opt_rssi_pol[0]=0`.
+    /// Verified from `fpp_regs.json` `REG[0x342]` and live ZX279201 GPON hardware (`opt_ctrl_cfg = 0x00000008`).
+    /// (`0x0b` is only written by stock `Fpp_Fpga_Register_Add` in XG-PON/TDM combo mode, never GPON.)
     pub const OPT_CTRL_CFG: u32 = 0x030065;
-    pub const OPT_CTRL_CFG_GPON_VERIFIED: u32 = 0x0000_000b;
+    pub const OPT_CTRL_CFG_GPON_VERIFIED: u32 = 0x0000_0008;
     pub const PONMAC_CLK_GATING_CTRL: u32 = 0x030074;
 
     /// `pon_greg` indirect sub-table IDs.
@@ -347,13 +381,15 @@ pub mod pub_fabric {
     /// Value enabling EPON packet path in MOPC.
     pub const MOPC_FILTER_EPON_ENABLE: u32 = 0x0000_0000;
 
-    /// PUB global clock/init registers (`0x041500..0x041520`).
+    /// Legacy FPP PCIe PUB global clock/init registers (`0x041500..0x041520`).
+    /// 0 callers in stock `xpondrvARM32.bin` and absent from ZX279201 PUB map (`0x040000..0x0407f0`);
+    /// retained for compatibility only and MUST NOT be written during ZX279201 init.
     pub const PUB_IRAM_SOFT_RSTB: u32 = 0x041500;
     pub const PUB_MMCT_MPMG_CLK_GATE_EN: u32 = 0x041501;
     pub const PUB_URSM_CLK_GATE_EN: u32 = 0x041502;
     pub const PUB_INIT_DONE: u32 = 0x041510;
 
-    /// XMAC1 Bridge FIFO & framing setup (`fpp_dev_init` Stage A + Stage B).
+    /// XMAC1 Bridge FIFO & framing setup (`fpp_dev_init` Stage A + `Drv_Mac_PreInitByLink` Stage B).
     pub const BRIDGE_CFG_09: u32 = 0x050009;
     pub const BRIDGE_CFG_0A: u32 = 0x05000a;
     pub const BRIDGE_CFG_0B: u32 = 0x05000b;
@@ -363,6 +399,11 @@ pub mod pub_fabric {
     pub const BRIDGE_CFG_11: u32 = 0x050011;
     pub const BRIDGE_XMAC1_TX_SHORT_BYTENUM: u32 = 0x050023;
     pub const BRIDGE_XMAC1_RX_SHORT_BYTENUM: u32 = 0x050036;
+    /// Verified from stock `Drv_Mac_PreInitByLink` (`0x25622c..0x256244`):
+    /// `write_pub2ethmac_cfg_xmac1_data_tx_short_bytenum(link, 17)` and
+    /// `write_ethmac2pub_cfg_xmac1_data_rx_short_bytenum(link, 21)`.
+    pub const BRIDGE_XMAC1_TX_SHORT_DEFAULT: u32 = 17;
+    pub const BRIDGE_XMAC1_RX_SHORT_DEFAULT: u32 = 21;
 
     /// Physical MMCT bank map descriptor (from `phy_mmct_bank_cfg_map` `0x0050b5a0`).
     pub const PHY_MMCT_BANK_CFG_MAP: [(u8, u16, u16); 8] = [
@@ -421,7 +462,15 @@ pub mod gpon {
     pub const GURX_PLOAMU_ERR: u32 = 0x030233;
     pub const GURX_PLOAMU_OK: u32 = 0x030234;
     pub const GURX_INIT_DONE: u32 = 0x030236;
+    /// `urxr_init_done[0] | udbr_init_done[1]` (`0x3` once GURX RAM self-clear completes after reset).
+    pub const GURX_INIT_DONE_MASK: u32 = 0x0000_0003;
     pub const GURX_PON_201: u32 = 0x030251;
+    /// `GURX_PON_201` (`REG[0x553]`) bitfields verified from `set_gpon_urx_pon_201` (`0x2abf08`):
+    /// `tcont_id_sn_sym[29:19]=0xff`, `urx2urc_sym_mode_sel[18]`, `rg_rst_caltime[17:14]=0x4`,
+    /// `urxr2urc_sn_dual_allocid[13:0]`.
+    pub const GURX_PON_201_SYM_MODE_SEL: u32 = 1 << 18;
+    pub const GURX_PON_201_SN_DUAL_ALLOCID_MASK: u32 = 0x0000_3fff;
+    pub const GURX_PON_201_SN_DUAL_ALLOCID_DEFAULT: u32 = 0x0000_07ff;
     pub const GURX_OPT_RSTCFG: u32 = 0x030290;
     pub const GURX_BCDR_HARD_RSTCFG: u32 = 0x030291;
     pub const GURX_BCDR_HARD_SETCFG: u32 = 0x030292;

@@ -2,6 +2,7 @@
 """Run the board's first-boot scripts on a private UCI database."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -23,13 +24,15 @@ def verify_defaults(cli):
         filt.chmod(0o755)
         env = dict(os.environ, PATH=tmp + ":" + os.environ["PATH"])
         script = (SCRIPTS / "96-g100s-wifi-mesh").read_text()
-        for prefix in ("/etc/", "/rom/", "/sys/", "/proc/", "/sbin/", "/tmp/"):
-            script = script.replace(prefix, "./" + prefix[1:])
+        script = re.sub(r"/(?:etc|rom|sys|proc|sbin|tmp|var/run)/", r".\g<0>", script)
         # Use relative paths inside the isolated tree. No real boot scripts run.
-        def run(code=script):
-            subprocess.run(["sh", "-c", code], cwd=root, env=env, check=True, timeout=8)
+        def run(code=script, check=True):
+            return subprocess.run(["sh", "-c", code], cwd=root, env=env, check=check, timeout=8)
         def get(key):
             return subprocess.check_output([shim, "-q", "get", key], cwd=root, env=env, text=True).strip()
+        def assert_missing(key):
+            result = subprocess.run([shim, "-q", "get", key], cwd=root, env=env, capture_output=True)
+            assert result.returncode == 1 and not result.stdout, (key, result)
         def initial(board="g100s-17n3", mode="EHT160"):
             (root / "proc/device-tree/compatible").write_bytes(f"zte,{board}\0zte,zx279133\0".encode())
             (cfg / "system").write_text("config system\n")
@@ -55,22 +58,44 @@ config wifi-iface 'default_radio{i}'
             return text
 
         expected_lowlat = {
+            "wireless.radio0.he_mu_edca_ac_vo_aifsn": "2",
+            "wireless.radio0.he_mu_edca_ac_vo_ecwmin": "3",
+            "wireless.radio0.he_mu_edca_ac_vo_ecwmax": "4",
+            "wireless.radio0.he_mu_edca_ac_vo_timer": "2",
+            "wireless.radio0.he_mu_edca_ac_vi_aifsn": "3",
+            "wireless.radio0.he_mu_edca_ac_vi_ecwmin": "4",
+            "wireless.radio0.he_mu_edca_ac_vi_ecwmax": "5",
+            "wireless.radio0.he_mu_edca_ac_vi_timer": "2",
+            "wireless.radio0.he_mu_edca_ac_be_aifsn": "3",
+            "wireless.radio0.he_mu_edca_ac_be_ecwmin": "4",
+            "wireless.radio0.he_mu_edca_ac_be_ecwmax": "7",
+            "wireless.radio0.he_mu_edca_ac_be_timer": "2",
+            "wireless.radio0.he_mu_edca_ac_bk_aifsn": "15",
+            "wireless.radio0.he_mu_edca_ac_bk_ecwmin": "6",
+            "wireless.radio0.he_mu_edca_ac_bk_ecwmax": "9",
+            "wireless.radio0.he_mu_edca_ac_bk_timer": "8",
+            "wireless.radio0.hostapd_options": "he_twt_responder=0",
             "wireless.radio1.he_mu_edca_ac_vo_aifsn": "2",
             "wireless.radio1.he_mu_edca_ac_vo_ecwmin": "3",
             "wireless.radio1.he_mu_edca_ac_vo_ecwmax": "4",
-            "wireless.radio1.he_mu_edca_ac_vo_timer": "4",
+            "wireless.radio1.he_mu_edca_ac_vo_timer": "2",
             "wireless.radio1.he_mu_edca_ac_vi_aifsn": "3",
             "wireless.radio1.he_mu_edca_ac_vi_ecwmin": "4",
             "wireless.radio1.he_mu_edca_ac_vi_ecwmax": "5",
-            "wireless.radio1.he_mu_edca_ac_vi_timer": "4",
-            "wireless.radio1.he_mu_edca_ac_be_aifsn": "6",
-            "wireless.radio1.he_mu_edca_ac_be_ecwmin": "5",
+            "wireless.radio1.he_mu_edca_ac_vi_timer": "2",
+            "wireless.radio1.he_mu_edca_ac_be_aifsn": "3",
+            "wireless.radio1.he_mu_edca_ac_be_ecwmin": "4",
             "wireless.radio1.he_mu_edca_ac_be_ecwmax": "7",
-            "wireless.radio1.he_mu_edca_ac_be_timer": "8",
+            "wireless.radio1.he_mu_edca_ac_be_timer": "2",
             "wireless.radio1.he_mu_edca_ac_bk_aifsn": "15",
             "wireless.radio1.he_mu_edca_ac_bk_ecwmin": "6",
             "wireless.radio1.he_mu_edca_ac_bk_ecwmax": "9",
             "wireless.radio1.he_mu_edca_ac_bk_timer": "8",
+            "wireless.radio1.hostapd_options": "he_twt_responder=0",
+            "wireless.radio1.tx_burst": "0",
+            "wireless.radio1.vht_txop_ps": "0",
+        }
+        expected_ap = {
             "wireless.default_radio1.dtim_period": "1",
             "wireless.default_radio1.uapsd": "0",
         }
@@ -84,9 +109,9 @@ config wifi-iface 'default_radio{i}'
             for idx in (0, 1):
                 assert get(f"wireless.default_radio{idx}.disabled") == "1"
                 assert get(f"wireless.default_radio{idx}.ssid") == "OpenWrt"
-            for key, val in expected_lowlat.items():
+            for key, val in {**expected_lowlat, **expected_ap}.items():
                 assert get(key) == val, f"{board}: {key}"
-            assert get("system.@system[0].g100s_wifi_lowlat_v212") == "1"
+            assert get("system.@system[0].g100s_wifi_lowlat_v213") == "1"
             saved = (cfg / "wireless").read_text().replace("EHT160", "EHT80")
             (cfg / "wireless").write_text(saved)
             run()
@@ -99,11 +124,19 @@ config wifi-iface 'default_radio{i}'
             (cfg / "wireless").write_text(modified)
             run()
             # Part B fresh-flash baseline stays untouched on user-modified configs;
-            # Part C gently populates unset 5 GHz lowlat defaults once.
+            # Part C gently populates unset lowlat defaults once across 2.4 GHz & 5 GHz.
             assert get("wireless.radio1.htmode") == "EHT80", field
             for key, val in expected_lowlat.items():
                 assert get(key) == val, f"{field}: {key}"
-            assert get("system.@system[0].g100s_wifi_lowlat_v212") == "1", field
+            if "option mlo '1'" in modified:
+                for idx in (0, 1):
+                    assert get(f"wireless.default_radio{idx}.mlo") == "1"
+                    assert_missing(f"wireless.default_radio{idx}.dtim_period")
+                    assert_missing(f"wireless.default_radio{idx}.uapsd")
+            else:
+                for key, val in expected_ap.items():
+                    assert get(key) == val, f"{field}: {key}"
+            assert get("system.@system[0].g100s_wifi_lowlat_v213") == "1", field
             migrated = (cfg / "wireless").read_text()
             run()
             assert (cfg / "wireless").read_text() == migrated, field
@@ -122,7 +155,7 @@ config wifi-iface 'default_radio{i}'
         assert get("wireless.default_radio1.dtim_period") == "3"
         assert get("wireless.default_radio1.uapsd") == "1"
         assert get("wireless.radio1.he_mu_edca_ac_vo_aifsn") == "2"
-        assert get("system.@system[0].g100s_wifi_lowlat_v212") == "1"
+        assert get("system.@system[0].g100s_wifi_lowlat_v213") == "1"
         after_custom = (cfg / "wireless").read_text()
         run()
         assert (cfg / "wireless").read_text() == after_custom
@@ -138,11 +171,21 @@ config wifi-iface 'default_radio{i}'
             if case == "staged":
                 (root / "tmp/.uci/wireless").write_text("pending\n")
             (cfg / "wireless").write_text(text)
-            run()
+            proc = run(check=(case != "staged"))
+            if case == "staged":
+                assert proc.returncode != 0, "staged wireless must defer with non-zero exit"
+                assert get("system.@system[0]") == "system"
+                assert_missing("system.@system[0].g100s_wifi_mesh_init")
+                assert_missing("system.@system[0].g100s_wifi_lowlat_v213")
             assert get("wireless.radio1.htmode") == ("HE80" if case == "legacy" else "EHT80"), case
             if case in ("staged", "other-board"):
                 assert (cfg / "wireless").read_text() == text
             (root / "tmp/.uci/wireless").unlink(missing_ok=True)
+            if case == "staged":
+                run(check=True)
+                assert get("wireless.radio1.htmode") == "EHT160"
+                assert get("system.@system[0].g100s_wifi_mesh_init") == "1"
+                assert get("system.@system[0].g100s_wifi_lowlat_v213") == "1"
 
         defaults = (SCRIPTS / "95-g100s-17n3-defaults").read_text()
         block = defaults[defaults.index("# Never undo an explicit offload"):defaults.index('if [ "$(uci -q get dhcp.')]

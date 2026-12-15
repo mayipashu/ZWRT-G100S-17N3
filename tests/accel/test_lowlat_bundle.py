@@ -216,6 +216,14 @@ class LowlatBundleTest(unittest.TestCase):
         self.assertIn("add|change)", ieee_hotplug)
         self.assertIn("/etc/init.d/g100s-lowlat enabled", ieee_hotplug)
         self.assertIn("/etc/init.d/g100s-lowlat reload", ieee_hotplug)
+        self.assertIn("lowlat_safe_reload", ieee_hotplug)
+
+        lowlat_init_src = LOWLAT_INIT.read_text(encoding="utf-8")
+        self.assertIn("lowlat_with_state_lock", lowlat_init_src)
+        self.assertIn("lowlat_do_reload", lowlat_init_src)
+        self.assertIn("lowlat_do_stop", lowlat_init_src)
+        reload_body = lowlat_init_src.split("reload() {", 1)[1].split("stop() {", 1)[0]
+        self.assertNotIn("rm -f", reload_body, "reload() must never clear the stopped marker")
 
         iface_hotplug = HOTPLUG_IFACE.read_text(encoding="utf-8")
         self.assertIn("ifup|ifupdate|reload)", iface_hotplug)

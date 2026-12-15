@@ -6,7 +6,9 @@
 use std::fs;
 use std::path::Path;
 
-use crate::io_adapter::CtlIo;
+use zte_sys::libc_ffi::EIO;
+
+use crate::io_adapter::{CtlIo, EBADMSG};
 
 #[derive(Clone, Debug)]
 pub struct UciOpt {
@@ -90,9 +92,16 @@ pub struct UciDoc {
 }
 
 impl UciDoc {
+    pub(crate) fn read_text(path: &Path) -> Result<String, i32> {
+        // Invalid UTF-8 has no OS errno. Only a real ENOENT permits disable/fallback.
+        fs::read_to_string(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidData => EBADMSG,
+            _ => e.raw_os_error().unwrap_or(EIO),
+        })
+    }
+
     pub fn load_path(path: &Path) -> Result<Self, i32> {
-        let text = fs::read_to_string(path).map_err(|e| e.raw_os_error().unwrap_or(2))?;
-        Ok(Self::parse(&text))
+        Ok(Self::parse(&Self::read_text(path)?))
     }
 
     pub fn load(io: &dyn CtlIo, abs_path: &str) -> Result<Self, i32> {

@@ -282,8 +282,8 @@ const page = Function(...Object.keys(env), src)(...Object.values(env));
 (async () => {
 	const loaded = await page.load();
 	assert.equal(headLinks.length, 2, 'must inject both shared zte-pon.css and zte-roam.css');
-	assert.match(headLinks[0].href, /zte-pon\.css\?v=50/);
-	assert.match(headLinks[1].href, /zte-roam\.css\?v=50/);
+	assert.match(headLinks[0].href, /zte-pon\.css\?v=52/);
+	assert.match(headLinks[1].href, /zte-roam\.css\?v=51/);
 
 	const root = await page.render(loaded);
 	assert.equal(root.className, 'zont-page zont-roam-page');

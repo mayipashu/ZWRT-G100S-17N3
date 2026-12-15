@@ -16,8 +16,8 @@ use std::sync::atomic::{compiler_fence, Ordering};
 use zte_sqm_engine::sqm_hist::{clock_synced_with, SystemHistClock};
 pub use zte_sqm_engine::sqm_hist::SQM_HIST_NTP_MARKER;
 use zte_sys::libc_ffi::{
-    close, fsync, ioctl, monotonic_ns, open_path, realtime_sec, EINVAL, EIO, O_CLOEXEC, O_RDONLY,
-    O_RDWR,
+    close, flock, fsync, ioctl, monotonic_ns, open_path, realtime_sec, EINTR, EINVAL, EIO,
+    LOCK_EX, LOCK_UN, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR,
 };
 use zte_sys::uapi_npu::{
     zte_npu_sqm_cmd_req, ZTE_NPU_CTL_DEV_PATH, ZTE_NPU_CTL_IOC_SQM_CMD, ZTE_NPU_CTL_VERSION,
@@ -25,6 +25,82 @@ use zte_sys::uapi_npu::{
 
 pub const E2BIG: i32 = 7;
 pub const EBADMSG: i32 = 74;
+pub const SQM_POLICY_LOCK_PATH: &str = "/var/lock/sqm-npu-policy.lock";
+
+const OAF_ABORT_CMD: &[u8] = b"oaf abort\n";
+
+/// Track whether a command chunk enters or leaves a kernel `oaf begin` / `oaf commit` / `oaf abort`
+/// staged transaction. Returns `(stage_touched, stage_open_after_chunk)`.
+fn scan_oaf_stage_chunk(chunk: &[u8], stage_open: bool) -> (bool, bool) {
+    let mut open = stage_open;
+    let mut touched = stage_open;
+    if let Ok(text) = std::str::from_utf8(chunk) {
+        for raw in text.split(['\n', ';']) {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut it = line.split_ascii_whitespace();
+            if it.next() == Some("oaf") {
+                match it.next() {
+                    Some("begin") => {
+                        open = true;
+                        touched = true;
+                    }
+                    Some("commit") | Some("abort") => {
+                        open = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (touched, open)
+}
+
+/// Exclusive writer lock serializing SQM policy mutations (`apply`, `start`,
+/// `reload`, `stop`, `oaf-reload`, `sync-mac-policy`) across processes and threads.
+pub struct PolicyLockGuard {
+    fd: c_int,
+}
+
+impl Drop for PolicyLockGuard {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                let _ = flock(self.fd, LOCK_UN);
+                let _ = close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+}
+
+pub fn acquire_policy_lock(io: &dyn CtlIo) -> Result<PolicyLockGuard, i32> {
+    let lock_path = io.resolve_path(SQM_POLICY_LOCK_PATH);
+    if let Some(parent) = lock_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.raw_os_error().unwrap_or(EIO))?;
+        }
+    }
+    let lock_str = lock_path.to_str().ok_or(EINVAL)?;
+    let fd = open_path(lock_str, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        .map_err(|e| e.raw_os_error().unwrap_or(EIO))?;
+    loop {
+        let rc = unsafe { flock(fd, LOCK_EX) };
+        if rc == 0 {
+            return Ok(PolicyLockGuard { fd });
+        }
+        let err = io::Error::last_os_error().raw_os_error().unwrap_or(EIO);
+        if err == EINTR {
+            continue;
+        }
+        unsafe {
+            let _ = close(fd);
+        }
+        return Err(err);
+    }
+}
 
 /// Broken-down local calendar time matching POSIX `struct tm`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -203,12 +279,15 @@ pub trait CtlIo {
 
     /// Send a multi-line SQM command text batch via `ZTE_NPU_CTL_IOC_SQM_CMD`,
     /// chunking at 48 KiB newline boundaries so each ioctl stays <= 64 KiB.
+    /// If any chunk fails while a kernel `oaf begin` staged transaction is active,
+    /// emits `oaf abort` before returning the error so live OAF tables remain intact.
     fn sqm_cmd(&self, cmd_text: &str) -> Result<(), i32> {
         let bytes = cmd_text.as_bytes();
         if bytes.is_empty() {
             return Ok(());
         }
         let mut pos = 0usize;
+        let mut stage_open = false;
         while pos < bytes.len() {
             let rem = bytes.len() - pos;
             let mut chunk = rem;
@@ -218,9 +297,25 @@ pub trait CtlIo {
                     chunk -= 1;
                 }
                 if chunk == 0 {
+                    if stage_open {
+                        let mut abort_req = zte_npu_sqm_cmd_req {
+                            version: ZTE_NPU_CTL_VERSION,
+                            flags: 0,
+                            len: OAF_ABORT_CMD.len() as u32,
+                            reserved: 0,
+                            buf_ptr: OAF_ABORT_CMD.as_ptr() as u64,
+                        };
+                        let _ = self.ctl_call(
+                            ZTE_NPU_CTL_IOC_SQM_CMD,
+                            &mut abort_req as *mut _ as *mut c_void,
+                            true,
+                        );
+                    }
                     return Err(E2BIG);
                 }
             }
+            let (stage_touched, next_stage_open) =
+                scan_oaf_stage_chunk(&bytes[pos..pos + chunk], stage_open);
             let mut req = zte_npu_sqm_cmd_req {
                 version: ZTE_NPU_CTL_VERSION,
                 flags: 0,
@@ -228,11 +323,28 @@ pub trait CtlIo {
                 reserved: 0,
                 buf_ptr: unsafe { bytes.as_ptr().add(pos) as u64 },
             };
-            self.ctl_call(
+            if let Err(err) = self.ctl_call(
                 ZTE_NPU_CTL_IOC_SQM_CMD,
                 &mut req as *mut _ as *mut c_void,
                 true,
-            )?;
+            ) {
+                if stage_touched {
+                    let mut abort_req = zte_npu_sqm_cmd_req {
+                        version: ZTE_NPU_CTL_VERSION,
+                        flags: 0,
+                        len: OAF_ABORT_CMD.len() as u32,
+                        reserved: 0,
+                        buf_ptr: OAF_ABORT_CMD.as_ptr() as u64,
+                    };
+                    let _ = self.ctl_call(
+                        ZTE_NPU_CTL_IOC_SQM_CMD,
+                        &mut abort_req as *mut _ as *mut c_void,
+                        true,
+                    );
+                }
+                return Err(err);
+            }
+            stage_open = next_stage_open;
             pos += chunk;
         }
         Ok(())
@@ -342,6 +454,8 @@ impl CtlIo for LinuxCtlIo {
         }
         let fd = self.open_ctl_fd(true)?;
         let mut pos = 0usize;
+        let mut stage_open = false;
+        let mut need_abort = false;
         let mut res = Ok(());
         while pos < bytes.len() {
             let rem = bytes.len() - pos;
@@ -352,10 +466,13 @@ impl CtlIo for LinuxCtlIo {
                     chunk -= 1;
                 }
                 if chunk == 0 {
+                    need_abort = stage_open;
                     res = Err(E2BIG);
                     break;
                 }
             }
+            let (stage_touched, next_stage_open) =
+                scan_oaf_stage_chunk(&bytes[pos..pos + chunk], stage_open);
             let mut req = zte_npu_sqm_cmd_req {
                 version: ZTE_NPU_CTL_VERSION,
                 flags: 0,
@@ -365,10 +482,28 @@ impl CtlIo for LinuxCtlIo {
             };
             let rc = unsafe { ioctl(fd, ZTE_NPU_CTL_IOC_SQM_CMD, &mut req as *mut _ as *mut c_void) };
             if rc < 0 {
+                need_abort = stage_touched;
                 res = Err(io::Error::last_os_error().raw_os_error().unwrap_or(EIO));
                 break;
             }
+            stage_open = next_stage_open;
             pos += chunk;
+        }
+        if need_abort {
+            let mut abort_req = zte_npu_sqm_cmd_req {
+                version: ZTE_NPU_CTL_VERSION,
+                flags: 0,
+                len: OAF_ABORT_CMD.len() as u32,
+                reserved: 0,
+                buf_ptr: OAF_ABORT_CMD.as_ptr() as u64,
+            };
+            unsafe {
+                let _ = ioctl(
+                    fd,
+                    ZTE_NPU_CTL_IOC_SQM_CMD,
+                    &mut abort_req as *mut _ as *mut c_void,
+                );
+            }
         }
         unsafe {
             close(fd);

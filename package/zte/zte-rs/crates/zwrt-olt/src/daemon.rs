@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bus::{LaserSafetyGuard, Zx279201Bus};
 use crate::gpon::{
@@ -39,6 +39,8 @@ use crate::ux3326::{Ux3326DiagSnapshot, Ux3326Transceiver};
 
 /// Live-verified 150 ms fast ranging poll interval while ONUs are in O2-O4 discovery/ranging.
 pub const FAST_RANGING_POLL_MS: u64 = 150;
+/// Bound retries when an assigned ONU never replies to a ranging grant.
+const RANGING_TIMEOUT_SECS: u64 = 10;
 /// Steady-state polling interval when ONUs are online or recently active.
 pub const STEADY_POLL_MS: u64 = 2_000;
 /// Medium idle backoff polling interval when no slave ONU responds.
@@ -275,7 +277,9 @@ pub enum CliCommand {
     LaserOff,
     Serve(ServeOptions),
     Onus,
-    Discover,
+    Discover {
+        state_file: PathBuf,
+    },
     Mode {
         target: Option<PonFamily>,
     },
@@ -352,7 +356,28 @@ pub fn parse_cli_command(args: &[&str]) -> Result<CliCommand> {
             Ok(CliCommand::Serve(opts))
         }
         "onus" | "onu" | "list" => Ok(CliCommand::Onus),
-        "discover" | "scan" => Ok(CliCommand::Discover),
+        "discover" | "scan" => {
+            let mut state_file = PathBuf::from(DEFAULT_SERVE_STATE_FILE);
+            let mut idx = 1usize;
+            while idx < args.len() {
+                match args[idx] {
+                    "--state-file" => {
+                        let raw = args.get(idx + 1).ok_or_else(|| {
+                            OltError::InvalidArg("参数 --state-file 缺少路径".to_string())
+                        })?;
+                        state_file = PathBuf::from(raw);
+                        idx += 2;
+                    }
+                    other => {
+                        return Err(OltError::InvalidArg(format!(
+                            "discover 子命令不支持参数 '{}'，可选: --state-file",
+                            other
+                        )));
+                    }
+                }
+            }
+            Ok(CliCommand::Discover { state_file })
+        }
         "mode" => {
             if args.len() == 1 || args[1].eq_ignore_ascii_case("status") {
                 Ok(CliCommand::Mode { target: None })
@@ -450,6 +475,7 @@ pub struct OltEngine {
     last_led_state: Option<bool>,
     initialized: bool,
     laser_enabled: bool,
+    fault_state: Option<String>,
     requested_mode: Option<PonFamily>,
     onus: BTreeMap<u16, OnuRecord>,
     serial_index: BTreeMap<[u8; 8], u16>,
@@ -481,6 +507,7 @@ impl OltEngine {
             last_led_state: None,
             initialized: false,
             laser_enabled: false,
+            fault_state: None,
             requested_mode: None,
             onus: BTreeMap::new(),
             serial_index: BTreeMap::new(),
@@ -549,6 +576,14 @@ impl OltEngine {
         self.laser_enabled
     }
 
+    pub fn is_faulted(&self) -> bool {
+        self.fault_state.is_some()
+    }
+
+    pub fn fault_reason(&self) -> Option<&str> {
+        self.fault_state.as_deref()
+    }
+
     pub fn policy(&self) -> &MonitoringPolicy {
         &self.policy
     }
@@ -615,6 +650,22 @@ impl OltEngine {
         }
     }
 
+    fn unavailable_gpio6_released(&self) -> bool {
+        if let Some(released) = self
+            .spi_bus
+            .as_deref()
+            .and_then(|bus| bus.read32(top::REG_GPIO_DIR_OUT).ok())
+            .map(|v| (v & top::GPIO6_UX3326_RST_N_BIT) != 0)
+        {
+            return released;
+        }
+        self.safety_guard
+            .as_ref()
+            .and_then(|g| g.read_sysfs_status().ok().flatten())
+            .and_then(|st| st.bob_reset_n)
+            .unwrap_or(false)
+    }
+
     /// Probes the attached UX3326S transceiver (read-only) and returns a live diagnostic snapshot.
     pub fn ux3326_diag_snapshot(&mut self) -> Ux3326DiagSnapshot {
         let laser_on = self.effective_laser_on();
@@ -622,13 +673,7 @@ impl OltEngine {
             let spi_ref = self.spi_bus.as_deref();
             return xcvr.probe_readonly(spi_ref, laser_on);
         }
-        let gpio6_released = self
-            .spi_bus
-            .as_deref()
-            .and_then(|bus| bus.read32(top::REG_GPIO_DIR_OUT).ok())
-            .map(|v| (v & top::GPIO6_UX3326_RST_N_BIT) != 0)
-            .unwrap_or(false);
-        Ux3326DiagSnapshot::unavailable(laser_on, false, gpio6_released)
+        Ux3326DiagSnapshot::unavailable(laser_on, false, self.unavailable_gpio6_released())
     }
 
     fn cached_ux3326_snapshot(&self) -> Ux3326DiagSnapshot {
@@ -636,38 +681,124 @@ impl OltEngine {
         if let Some(ref xcvr) = self.ux3326 {
             return xcvr.snapshot(laser_on);
         }
-        let gpio6_released = self
-            .spi_bus
-            .as_deref()
-            .and_then(|bus| bus.read32(top::REG_GPIO_DIR_OUT).ok())
-            .map(|v| (v & top::GPIO6_UX3326_RST_N_BIT) != 0)
-            .unwrap_or(false);
-        Ux3326DiagSnapshot::unavailable(laser_on, false, gpio6_released)
+        Ux3326DiagSnapshot::unavailable(laser_on, false, self.unavailable_gpio6_released())
     }
 
-    fn effective_laser_on(&self) -> bool {
-        if self.laser_enabled {
-            return true;
+    fn effective_laser_state(&self) -> Option<bool> {
+        if let Some(ref guard) = self.safety_guard {
+            if guard.fttr_status_path().is_some() {
+                return match guard.read_sysfs_status() {
+                    Ok(Some(st)) => {
+                        if st.confirms_laser_off() {
+                            Some(false)
+                        } else if st.confirms_laser_allowed() {
+                            Some(self.laser_enabled)
+                        } else if st.tx_disable == Some(false) {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+            }
         }
         if let Some(ref bus) = self.spi_bus {
             if let Ok(disabled) = bus.is_laser_disabled_hw() {
-                return !disabled;
+                return Some(!disabled);
             }
         }
-        false
+        if self.laser_enabled {
+            Some(true)
+        } else {
+            None
+        }
     }
 
-    /// 初始化 PON MAC 链路、释放 GPIO6 并初始化 UX3326S（如已挂载）、下发隔离策略并开启成帧/激光器。
+    fn effective_laser_on(&self) -> bool {
+        self.effective_laser_state() == Some(true)
+    }
+
+    /// Transitions the engine immediately to a verified laser-OFF fault state (P0-02).
+    fn enter_fault_safe_off(&mut self, reason: String) -> OltError {
+        let stop_res = self.stop();
+        let full_reason = match stop_res {
+            Ok(()) => reason,
+            Err(se) => format!("{reason}（安全关光校验附加告警: {}）", format_olt_error_zh(&se)),
+        };
+        self.fault_state = Some(full_reason.clone());
+        self.laser_enabled = false;
+        self.initialized = false;
+        OltError::SafetyInterlock(full_reason)
+    }
+
+    /// 严格按 Fail-Closed 安全联锁顺序初始化（P0-01）：
+    /// 1. 校验板级合法端口；开光模式强制要求已挂载 SPI 总线、有效 UX3326S 光模块（含已校验 5744B 标定）
+    ///    与已武装 `LaserSafetyGuard`，缺失任意一项前提立即拒绝并安全关光；
+    /// 2. 保持关光完成 GPIO6/`bob_reset=1` 释放与 UX3326S 解锁/写表/回读校验，确认 `init_verified=true`；
+    /// 3. 保持关光完成 PON MAC 链路初始化与策略下发；
+    /// 4. 仅当全部初始化与校验通过且 `enable_laser=true` 时，写 `tx_disable=0` 并完整回读 `fttr_status`
+    ///    确认开光许可后再解除 MAC 激光静默；
+    /// 5. 任何步骤失败立即调用 `stop()` 安全关光并拉低 GPIO6 退出。
     pub fn start(&mut self, enable_laser: bool) -> Result<()> {
-        let init_xcvr =
-            if let (Some(xcvr), Some(bus)) = (self.ux3326.as_mut(), self.spi_bus.as_deref()) {
-                xcvr.initialize(bus, false).map(|_| ())
-            } else {
-                Ok(())
+        crate::fabric::validate_pon_port(self.pon_port)?;
+        self.laser_enabled = false;
+        self.initialized = false;
+        self.fault_state = None;
+
+        if enable_laser {
+            if self.spi_bus.is_none() {
+                let _ = self.stop();
+                return Err(OltError::SafetyInterlock(
+                    "缺少 ZX279201 SPI 总线句柄，拒绝开启下行激光器".to_string(),
+                ));
+            }
+            if self.ux3326.is_none() {
+                let _ = self.stop();
+                return Err(OltError::SafetyInterlock(
+                    "未检测到有效 UX3326S 光模块对象，拒绝开启下行激光器".to_string(),
+                ));
+            }
+            if self.safety_guard.is_none() {
+                let _ = self.stop();
+                return Err(OltError::SafetyInterlock(
+                    "未武装激光安全联锁守护对象 (LaserSafetyGuard)，拒绝开启下行激光器"
+                        .to_string(),
+                ));
+            }
+        }
+
+        if self.ux3326.is_some() {
+            let Some(bus) = self.spi_bus.as_deref() else {
+                let _ = self.stop();
+                return Err(OltError::SafetyInterlock(
+                    "初始化 UX3326S 光模块缺少 SPI 总线句柄，拒绝继续".to_string(),
+                ));
             };
-        if let Err(e) = init_xcvr {
-            let _ = self.stop();
-            return Err(e);
+            let init_res = self
+                .ux3326
+                .as_mut()
+                .expect("ux3326 checked")
+                .initialize(bus, false);
+            match init_res {
+                Ok(snap) => {
+                    if !snap.hw_ready
+                        || !snap.gpio6_released
+                        || !snap.cal_loaded
+                        || !snap.init_verified
+                        || snap.brownout_alarm
+                    {
+                        let _ = self.stop();
+                        return Err(OltError::SafetyInterlock(
+                            "UX3326S 初始化状态未完整校验通过，拒绝放行开光".to_string(),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    let _ = self.stop();
+                    return Err(e);
+                }
+            }
         }
 
         if let Err(e) = self.hal.init_link(self.pon_port) {
@@ -680,12 +811,14 @@ impl OltEngine {
         }
 
         if enable_laser {
-            let guard_res = if let Some(guard) = self.safety_guard.as_ref() {
-                guard.request_laser_on(true)
-            } else {
-                Ok(())
-            };
-            if let Err(e) = guard_res {
+            let guard = self.safety_guard.as_ref().expect("safety_guard checked");
+            let xcvr = self.ux3326.as_mut().expect("ux3326 checked");
+            let bus = self.spi_bus.as_deref().expect("spi_bus checked");
+            // MAC setup can reset the module. Check again across the kernel unlock, before TXEN.
+            if let Err(e) = guard
+                .request_laser_on(true, xcvr)
+                .and_then(|_| xcvr.verify_for_transmit(bus))
+            {
                 let _ = self.stop();
                 return Err(e);
             }
@@ -701,11 +834,30 @@ impl OltEngine {
             let _ = self.stop();
             return Err(e);
         }
+        if enable_laser {
+            if let Some(ref mut xcvr) = self.ux3326 {
+                match xcvr.sample_ddm() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return Err(self.enter_fault_safe_off(
+                            "开光后 UX3326S 标定系数读回异常（未标定态），已立即安全关光"
+                                .to_string(),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(self.enter_fault_safe_off(format!(
+                            "开光后 UX3326S DDM 采样失败，已立即安全关光: {}",
+                            format_olt_error_zh(&e)
+                        )));
+                    }
+                }
+            }
+        }
         self.sync_pon_led();
         Ok(())
     }
 
-    /// 安全关闭激光器（GPON/10G 软关光 + 拉低 GPIO6 硬件复位）并清空活跃内核 GEM 列表。
+    /// 安全关闭激光器（GPON/10G 软关光 + 拉低 GPIO6 硬件复位 + 失活 `fttr_ctrl`）并清空活跃内核 GEM 列表。
     pub fn stop(&mut self) -> Result<()> {
         let mut first_err: Option<OltError> = None;
 
@@ -714,7 +866,7 @@ impl OltEngine {
         }
 
         if let Some(ref guard) = self.safety_guard {
-            if let Err(e) = guard.assert_laser_off() {
+            if let Err(e) = guard.shutdown_safe_off() {
                 first_err.get_or_insert(e);
             }
         } else if let Some(ref bus) = self.spi_bus {
@@ -740,12 +892,16 @@ impl OltEngine {
         }
 
         if let (Some(ref mut xcvr), Some(ref bus)) = (&mut self.ux3326, &self.spi_bus) {
-            let _ = xcvr.assert_hw_reset_low(bus.as_ref());
+            if let Err(e) = xcvr.assert_hw_reset_low(bus.as_ref()) {
+                first_err.get_or_insert(e);
+            }
         }
 
         self.laser_enabled = false;
         self.initialized = false;
-        let _ = self.policy.sync_active_gems(&[]);
+        if let Err(e) = self.policy.sync_active_gems(&[]) {
+            first_err.get_or_insert(e);
+        }
         self.sync_pon_led();
 
         if let Some(err) = first_err {
@@ -755,14 +911,40 @@ impl OltEngine {
         }
     }
 
-    /// Advances one service/ranging cycle (150 ms fast ranging during O2-O4, periodic UX3326 sentinel
-    /// & DDM check, and `/var/run/zte-leds-muted`-aware PON LED sync).
+    /// Advances one service/ranging cycle (150 ms fast ranging during O2-O4, strictly read-only
+    /// UX3326S integrity & DDM monitoring with immediate safe laser-off on any fault, and
+    /// `/var/run/zte-leds-muted`-aware PON LED sync).
     pub fn ranging_step(&mut self, now_secs: u64) -> Result<(TickSummary, u64)> {
         self.now_secs = now_secs;
         self.poll_tick = self.poll_tick.wrapping_add(1);
 
+        if let Some(ref reason) = self.fault_state {
+            return Err(OltError::SafetyInterlock(format!(
+                "下联光口已处于安全故障停机态，需受控重新初始化后方可恢复服务: {reason}"
+            )));
+        }
+
         if let Some(ref mut xcvr) = self.ux3326 {
-            let _ = xcvr.poll_periodic(true);
+            if let Some(bus) = self.spi_bus.as_deref() {
+                if let Err(e) = xcvr.check_reset_state(bus) {
+                    return Err(self.enter_fault_safe_off(format_olt_error_zh(&e)));
+                }
+            }
+            match xcvr.poll_periodic() {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(self.enter_fault_safe_off(
+                        "运行期监测到 UX3326S 标定完整性异常或掉电复位，已立即安全关光并停机（严禁运行期热写标定）"
+                            .to_string(),
+                    ));
+                }
+                Err(e) => {
+                    return Err(self.enter_fault_safe_off(format!(
+                        "运行期 UX3326S 光学通信/全 0xFF 故障监测触发，已立即安全关光并停机: {}",
+                        format_olt_error_zh(&e)
+                    )));
+                }
+            }
         }
 
         let mut summary = if self.laser_enabled {
@@ -782,7 +964,8 @@ impl OltEngine {
 
             if !ranging_ids.is_empty() {
                 for onu_id in ranging_ids {
-                    let _ = self.hal.open_discovery_window(self.pon_port, Some(onu_id));
+                    // This call programs the MAC; a hardware timeout here is not ONU silence.
+                    self.hal.open_discovery_window(self.pon_port, Some(onu_id))?;
                     let follow = self.tick(now_secs)?;
                     summary.control_msgs_processed += follow.control_msgs_processed;
                     summary.newly_discovered.extend(follow.newly_discovered);
@@ -792,8 +975,8 @@ impl OltEngine {
                     summary.alarms_raised.extend(follow.alarms_raised);
                 }
             } else if self.poll_tick % 3 == 1 {
-                let _ = self.send_broadcast_overhead();
-                let _ = self.hal.open_discovery_window(self.pon_port, None);
+                self.send_broadcast_overhead()?;
+                self.hal.open_discovery_window(self.pon_port, None)?;
                 let follow = self.tick(now_secs)?;
                 summary.control_msgs_processed += follow.control_msgs_processed;
                 summary.newly_discovered.extend(follow.newly_discovered);
@@ -819,34 +1002,125 @@ impl OltEngine {
         Ok((summary, self.recommended_poll_interval_ms()))
     }
 
+    /// Handles a pending single-owner discovery IPC request from `discover.req`, if present.
+    pub fn handle_discover_ipc_if_pending(&mut self, state_file: &Path, now_secs: u64) -> Result<bool> {
+        let req_path = serve_discover_req_path(state_file);
+        // Claim before reading: an expired caller can withdraw its request while another
+        // caller is publishing a new one. Never unlink the shared slot after reading it.
+        let claimed = state_file.with_file_name("discover.active");
+        if fs::rename(&req_path, &claimed).is_err() {
+            return Ok(false);
+        }
+        let raw_req = fs::read_to_string(&claimed).unwrap_or_default();
+        let _ = fs::remove_file(&claimed);
+        let req_id = raw_req.trim();
+        if req_id.is_empty() {
+            return Ok(false);
+        }
+
+        let resp_json = match self.execute_discover_action(now_secs) {
+            Ok(summary) => {
+                let mut j = JsonWriter::new();
+                j.begin_obj();
+                j.kv_bool("ok", true);
+                j.kv_str("req_id", req_id);
+                j.kv_str("操作", "触发光猫发现");
+                j.kv_str("结果", "已完成");
+                j.kv_str("当前制式编码", family_code(self.family()));
+                j.kv_str("当前制式", family_label_zh(self.family()));
+                j.kv_u64("已处理控制报文数", summary.control_msgs_processed as u64);
+                j.kv_u64("新发现从光猫数", summary.newly_discovered.len() as u64);
+                j.kv_u64("新完成下发数", summary.newly_provisioned.len() as u64);
+                j.kv_u64("当前在线从光猫数", self.online_onu_count() as u64);
+                j.end_obj();
+                j.finish()
+            }
+            // Peer failures were handled at the ONU. Never turn a shared hardware
+            // failure during a manual scan into a healthy running snapshot.
+            Err(e @ (OltError::Bus(_) | OltError::Io(_) | OltError::Timeout(_))) => return Err(e),
+            Err(e) => {
+                let mut j = JsonWriter::new();
+                j.begin_obj();
+                j.kv_bool("ok", false);
+                j.kv_str("req_id", req_id);
+                j.kv_str("error", &format_olt_error_zh(&e));
+                j.end_obj();
+                j.finish()
+            }
+        };
+
+        let resp_path = serve_discover_resp_path(state_file);
+        let _ = write_file_atomic(&resp_path, &resp_json);
+        let snapshot = self.serve_state_json(true, now_secs);
+        let _ = write_file_atomic(state_file, &snapshot);
+        Ok(true)
+    }
+
+    fn execute_discover_action(&mut self, now_secs: u64) -> Result<TickSummary> {
+        self.trigger_discovery()?;
+        self.tick(now_secs)
+    }
+
     /// Runs the on-demand foreground service loop until `stop_flag` becomes `true` (or `max_steps` reached).
     ///
-    /// Atomically publishes runtime snapshots to `opts.state_file`, and unconditionally runs
-    /// `stop()` + state-file cleanup on exit.
+    /// Atomically publishes runtime snapshots to `opts.state_file`, services single-owner discovery
+    /// IPC requests (`discover.req` -> `discover.resp`), and GUARANTEES `stop()` + state-file
+    /// cleanup on EVERY exit path (normal exit, error, or panic unwind).
     pub fn run_serve_loop(
         &mut self,
         opts: &ServeOptions,
         stop_flag: &AtomicBool,
         max_steps: Option<usize>,
     ) -> Result<()> {
+        struct ServeFilesGuard<'a>(&'a Path);
+        impl Drop for ServeFilesGuard<'_> {
+            fn drop(&mut self) {
+                cleanup_serve_runtime_files(self.0);
+            }
+        }
+
+        clear_serve_fault_file(&opts.state_file);
+        cleanup_serve_runtime_files(&opts.state_file);
+        let files_guard = ServeFilesGuard(&opts.state_file);
+
         let mut cfg = PolicyConfig::from_mode(opts.policy_mode);
         if let Some(iso) = opts.isolate_override {
             cfg.client_isolate = iso;
         }
-        let _ = self.policy.set_config(cfg);
-
-        if let Err(e) = self.start(opts.enable_laser) {
+        if let Err(e) = self.policy.set_config(cfg) {
             let _ = self.stop();
-            let _ = fs::remove_file(&opts.state_file);
+            drop(files_guard);
+            write_serve_fault_file(&opts.state_file, &format_olt_error_zh(&e));
             return Err(e);
         }
 
+        if let Err(e) = self.start(opts.enable_laser) {
+            let _ = self.stop();
+            drop(files_guard);
+            write_serve_fault_file(&opts.state_file, &format_olt_error_zh(&e));
+            return Err(e);
+        }
+
+        let mut loop_res: Result<()> = Ok(());
         let mut steps = 0usize;
         while !stop_flag.load(Ordering::SeqCst) {
             let now_secs = current_unix_secs();
-            let (_summary, next_ms) = self.ranging_step(now_secs)?;
+            if let Err(e) = self.handle_discover_ipc_if_pending(&opts.state_file, now_secs) {
+                loop_res = Err(e);
+                break;
+            }
+            let next_ms = match self.ranging_step(now_secs) {
+                Ok((_summary, ms)) => ms,
+                Err(e) => {
+                    loop_res = Err(e);
+                    break;
+                }
+            };
             let snapshot = self.serve_state_json(true, now_secs);
-            let _ = write_file_atomic(&opts.state_file, &snapshot);
+            if let Err(e) = write_file_atomic(&opts.state_file, &snapshot) {
+                loop_res = Err(e);
+                break;
+            }
 
             steps += 1;
             if let Some(limit) = max_steps {
@@ -855,24 +1129,49 @@ impl OltEngine {
                 }
             }
 
-            // Sleep in responsive slices (<= 50 ms) so SIGTERM/SIGINT exits promptly.
+            // Sleep in responsive slices (<= 50 ms) so SIGTERM/SIGINT and single-owner discovery
+            // IPC requests are processed promptly.
             let mut remaining = next_ms;
             while remaining > 0 && !stop_flag.load(Ordering::SeqCst) {
+                if let Err(e) =
+                    self.handle_discover_ipc_if_pending(&opts.state_file, current_unix_secs())
+                {
+                    loop_res = Err(e);
+                    break;
+                }
                 let slice = remaining.min(50);
                 thread::sleep(Duration::from_millis(slice));
                 remaining = remaining.saturating_sub(slice);
             }
+            if loop_res.is_err() {
+                break;
+            }
         }
 
-        let _ = self.stop();
-        let _ = fs::remove_file(&opts.state_file);
-        Ok(())
+        let stop_res = self.stop();
+        drop(files_guard);
+
+        match (loop_res, stop_res) {
+            (Err(e), _) => {
+                write_serve_fault_file(&opts.state_file, &format_olt_error_zh(&e));
+                Err(e)
+            }
+            (Ok(()), Err(e)) => {
+                write_serve_fault_file(&opts.state_file, &format_olt_error_zh(&e));
+                Err(e)
+            }
+            (Ok(()), Ok(())) => Ok(()),
+        }
     }
 
     /// 显式触发一轮发现窗口（向未注册光猫开放静默窗口 / MPCP 发现 GATE）。
+    ///
+    /// **单活安全约束**：严禁离线自动启动硬件！仅当本引擎已处于正常初始化且开光运行态时允许触发。
     pub fn trigger_discovery(&mut self) -> Result<()> {
-        if !self.initialized {
-            self.start(true)?;
+        if !self.initialized || !self.laser_enabled || self.fault_state.is_some() {
+            return Err(OltError::SafetyInterlock(
+                "下联光口当前未处于正常运行开光态，拒绝离线触发扫描".to_string(),
+            ));
         }
         self.send_broadcast_overhead()?;
         self.hal.open_discovery_window(self.pon_port, None)?;
@@ -896,11 +1195,32 @@ impl OltEngine {
 
         // 限制单次循环最大处理消息数，防异常光猫洪泛饿死主循环
         for _ in 0..64 {
-            let Some((msg, meta)) = self.hal.poll_control(self.pon_port)? else {
-                break;
+            let (msg, meta) = match self.hal.poll_control(self.pon_port) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                // The HAL popped this peer's bad CRC/MIC frame, not a failed SPI read.
+                Err(OltError::Protocol(_)) => continue,
+                Err(e) => return Err(e),
             };
             summary.control_msgs_processed += 1;
-            self.handle_control_msg(msg, meta, &mut summary)?;
+            match self.handle_control_msg(msg, meta, &mut summary) {
+                Ok(()) | Err(OltError::Protocol(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Drain queued replies first, then expire only ONUs still waiting for ranging.
+        let expired: Vec<_> = self
+            .onus
+            .values()
+            .filter(|onu| {
+                onu.state == OnuState::Ranging
+                    && now_secs.saturating_sub(onu.last_seen_secs) >= RANGING_TIMEOUT_SECS
+            })
+            .map(|onu| onu.onu_id)
+            .collect();
+        for onu_id in expired {
+            self.deactivate_unresponsive_onu(onu_id, &mut summary)?;
         }
 
         // 若到达光功率巡检周期，对所有已下发业务的在线光猫采集光功率/偏置/温度
@@ -929,22 +1249,27 @@ impl OltEngine {
         match family {
             PonFamily::Gpon | PonFamily::GponSym | PonFamily::XgPon | PonFamily::XgsPon => {
                 for (onu_id, serial_str, ani_g_inst) in targets {
-                    if let Ok(diag) = self.omci_master.query_ani_g_diagnostics(
+                    let diag = match self.omci_master.query_ani_g_diagnostics(
                         self.omci_transport.as_ref(),
                         family,
                         onu_id,
                         OmciFormat::Baseline,
                         ani_g_inst,
                     ) {
-                        let raised = self.policy.record_optical_sample(
-                            onu_id,
-                            &serial_str,
-                            diag,
-                            self.now_secs,
-                        );
-                        summary.optical_polled.push(onu_id);
-                        summary.alarms_raised.extend(raised);
-                    }
+                        Ok(diag) => diag,
+                        // Optional diagnostic attributes can be unsupported or unanswered.
+                        // A missed sample alone is not a failed bridge or a loss of signal.
+                        Err(OltError::Timeout(_) | OltError::Protocol(_)) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let raised = self.policy.record_optical_sample(
+                        onu_id,
+                        &serial_str,
+                        diag,
+                        self.now_secs,
+                    );
+                    summary.optical_polled.push(onu_id);
+                    summary.alarms_raised.extend(raised);
                 }
             }
             PonFamily::Epon1G | PonFamily::Epon10G => {
@@ -1042,13 +1367,13 @@ impl OltEngine {
                 Ok(j.finish())
             }
             CliCommand::Onus => Ok(self.onus_json()),
-            CliCommand::Discover => {
-                self.trigger_discovery()?;
-                let summary = self.tick(self.now_secs)?;
+            CliCommand::Discover { .. } => {
+                let summary = self.execute_discover_action(self.now_secs)?;
                 let mut j = JsonWriter::new();
                 j.begin_obj();
                 j.kv_str("操作", "触发光猫发现");
                 j.kv_str("结果", "已完成");
+                j.kv_str("当前制式编码", family_code(self.family()));
                 j.kv_str("当前制式", family_label_zh(self.family()));
                 j.kv_u64("已处理控制报文数", summary.control_msgs_processed as u64);
                 j.kv_u64("新发现从光猫数", summary.newly_discovered.len() as u64);
@@ -1135,13 +1460,33 @@ impl OltEngine {
 
     /// 输出干净中文 OLT 全局状态 JSON 快照。
     pub fn status_json(&self) -> String {
+        let laser_state = self.effective_laser_state();
+        let laser_state_code = match laser_state {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "unknown",
+        };
+        let run_state = if self.fault_state.is_some() {
+            "failed"
+        } else if self.initialized && self.laser_enabled {
+            "running"
+        } else {
+            "stopped"
+        };
         let mut j = JsonWriter::new();
         j.begin_obj();
         j.kv_str("制式编码", family_code(self.family()));
         j.kv_str("制式名称", family_label_zh(self.family()));
         j.kv_u64("光口号", u64::from(self.pon_port));
         j.kv_bool("已初始化", self.initialized);
-        j.kv_bool("下行激光已开启", self.laser_enabled);
+        j.kv_str("运行状态", run_state);
+        j.kv_bool("故障状态", self.fault_state.is_some());
+        if let Some(ref reason) = self.fault_state {
+            j.kv_str("故障原因", reason);
+        }
+        j.kv_bool("下行激光已开启", laser_state == Some(true));
+        j.kv_str("激光状态", laser_state_code);
+        j.kv_bool("激光状态已知", laser_state.is_some());
         j.kv_bool("免厂商白名单", true);
         j.kv_str("业务模式编码", self.policy.mode().as_code());
         j.kv_str("业务模式", self.policy.mode().label_zh());
@@ -1180,6 +1525,7 @@ impl OltEngine {
         let mut j = JsonWriter::new();
         j.begin_obj();
         j.kv_bool("running", running);
+        j.kv_u64("pid", u64::from(std::process::id()));
         j.kv_raw_json("status", &status);
         j.kv_raw_json("onus", &onus);
         j.kv_raw_json("alarms", &alarms);
@@ -1679,14 +2025,31 @@ impl OltEngine {
         self.policy.clear_link_alarms_on_recovery(onu_id);
         self.refresh_bwmap_and_gems()?;
 
-        // 执行免白名单即插即用 G.988 OMCI 透明桥接建链
-        let report = self.omci_master.provision_transparent_bridge(
+        self.provision_onu_bridge(onu_id, &serial_str, plan, summary)
+    }
+
+    fn provision_onu_bridge(
+        &mut self,
+        onu_id: u16,
+        serial_str: &str,
+        plan: OnuResourcePlan,
+        summary: &mut TickSummary,
+    ) -> Result<()> {
+        // Scope peer failures to the OMCI exchange. Never swallow Timeout from the
+        // MAC, SPI tables or laser interlock, which are shared by all ONUs.
+        let report = match self.omci_master.provision_transparent_bridge(
             self.omci_transport.as_ref(),
-            family,
+            self.family(),
             onu_id,
             plan.bridge_spec,
-        )?;
-        self.apply_omci_report(onu_id, &serial_str, report, summary);
+        ) {
+            Ok(report) => report,
+            Err(OltError::Timeout(_) | OltError::Protocol(_)) => {
+                return self.deactivate_unresponsive_onu(onu_id, summary);
+            }
+            Err(e) => return Err(e),
+        };
+        self.apply_omci_report(onu_id, serial_str, report, summary);
         summary.newly_provisioned.push(onu_id);
         Ok(())
     }
@@ -1765,7 +2128,12 @@ impl OltEngine {
                 self.hal.send_control(self.pon_port, &gate, 1)?;
             }
             epon_proto::MPCP_REGISTER_ACK => {
-                let Some(plan) = self.onus.get(&llid).map(|o| o.plan) else {
+                let Some(plan) = self
+                    .onus
+                    .get(&llid)
+                    .filter(|o| o.state == OnuState::Ranging)
+                    .map(|o| o.plan)
+                else {
                     return Ok(());
                 };
                 if let Some(rec) = self.onus.get_mut(&llid) {
@@ -2077,19 +2445,34 @@ impl OltEngine {
         };
         match family {
             PonFamily::Gpon | PonFamily::GponSym | PonFamily::XgPon | PonFamily::XgsPon => {
-                let mut dummy = TickSummary::default();
-                let report = self.omci_master.provision_transparent_bridge(
-                    self.omci_transport.as_ref(),
-                    family,
-                    onu_id,
-                    plan.bridge_spec,
-                )?;
-                self.apply_omci_report(onu_id, &serial_str, report, &mut dummy);
+                self.provision_onu_bridge(onu_id, &serial_str, plan, &mut TickSummary::default())?;
             }
             PonFamily::Epon1G | PonFamily::Epon10G => {
                 self.send_epon_ctc_provisioning(onu_id, plan)?;
             }
         }
+        Ok(())
+    }
+
+    fn deactivate_unresponsive_onu(&mut self, onu_id: u16, summary: &mut TickSummary) -> Result<()> {
+        let deactivate = match self.family() {
+            PonFamily::Gpon | PonFamily::GponSym => {
+                Some(crate::gpon::msg_deactivate_onu_id(onu_id as u8))
+            }
+            PonFamily::XgPon | PonFamily::XgsPon => Some(ControlMsg::XgponPloam {
+                onu_id,
+                msg_type: ploam::DS_DEACTIVATE_ONU_ID,
+                seq_no: 4,
+                body: [0; 36],
+                mic: [0; 8],
+            }),
+            PonFamily::Epon1G | PonFamily::Epon10G => None,
+        };
+        if let Some(msg) = deactivate {
+            self.hal.send_control(self.pon_port, &msg, 3)?;
+        }
+        self.cleanup_offline_onu(onu_id, OnuState::Offline)?;
+        summary.offline_cleaned.push(onu_id);
         Ok(())
     }
 
@@ -2104,17 +2487,13 @@ impl OltEngine {
         }
         let family = self.family();
         if !matches!(family, PonFamily::Epon1G | PonFamily::Epon10G) {
-            let _ = self.hal.bind_alloc(self.pon_port, onu_id, onu_id, false);
-            let _ = self
-                .hal
-                .bind_gem_route(self.pon_port, plan.omci_gem_id, GemRoute::Drop);
+            self.hal.bind_alloc(self.pon_port, onu_id, onu_id, false)?;
+            self.hal
+                .bind_gem_route(self.pon_port, plan.omci_gem_id, GemRoute::Drop)?;
         }
-        let _ = self
-            .hal
-            .bind_alloc(self.pon_port, plan.alloc_id, onu_id, false);
-        let _ = self
-            .hal
-            .bind_gem_route(self.pon_port, plan.traffic_gem_id, GemRoute::Drop);
+        self.hal.bind_alloc(self.pon_port, plan.alloc_id, onu_id, false)?;
+        self.hal
+            .bind_gem_route(self.pon_port, plan.traffic_gem_id, GemRoute::Drop)?;
 
         self.refresh_bwmap_and_gems()?;
         Ok(())
@@ -2185,8 +2564,7 @@ impl OltEngine {
             last.flags |= grant_flags::END_OF_FRAME | grant_flags::END_OF_MAP;
         }
         self.hal.program_bwmap(self.pon_port, &grants)?;
-        let _ = self.policy.sync_active_gems(&active_gems);
-        Ok(())
+        self.policy.sync_active_gems(&active_gems)
     }
 }
 
@@ -2318,6 +2696,7 @@ pub fn format_ux3326_diag_json(snap: &Ux3326DiagSnapshot) -> String {
     j.kv_bool("激光已开启", snap.laser_on);
     j.kv_bool("标定已加载", snap.cal_loaded);
     j.kv_opt_f64("发射光功率dBm", snap.tx_power_dbm);
+    j.kv_opt_f64("接收光功率dBm", snap.rx_power_dbm);
     j.kv_opt_f64("偏置电流mA", snap.bias_ma);
     j.kv_opt_f64("供电电压V", snap.vcc_v);
     j.kv_opt_f64("模块温度C", snap.temp_c);
@@ -2331,6 +2710,180 @@ fn current_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn current_unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// Returns the sibling discovery IPC request path for `state_file`.
+pub fn serve_discover_req_path(state_file: &Path) -> PathBuf {
+    state_file.with_file_name("discover.req")
+}
+
+/// Returns the sibling discovery IPC response path for `state_file`.
+pub fn serve_discover_resp_path(state_file: &Path) -> PathBuf {
+    state_file.with_file_name("discover.resp")
+}
+
+/// Returns the sibling fault-record path for `state_file`.
+pub fn serve_fault_file_path(state_file: &Path) -> PathBuf {
+    state_file.with_file_name("fault.json")
+}
+
+/// Removes active `serve` state & IPC files cleanly on every exit path.
+pub fn cleanup_serve_runtime_files(state_file: &Path) {
+    let _ = fs::remove_file(state_file);
+    let _ = fs::remove_file(serve_discover_req_path(state_file));
+    let _ = fs::remove_file(state_file.with_file_name("discover.active"));
+    let _ = fs::remove_file(serve_discover_resp_path(state_file));
+    if let Some(name) = state_file.file_name().and_then(|n| n.to_str()) {
+        let _ = fs::remove_file(state_file.with_file_name(format!("{name}.tmp")));
+        let _ = fs::remove_file(
+            state_file.with_file_name(format!(".{name}.tmp.{}", std::process::id())),
+        );
+    }
+}
+
+/// Atomically writes a fault record next to `state_file` so LuCI/rpcd distinguishes `failed`
+/// from cleanly `stopped`.
+pub fn write_serve_fault_file(state_file: &Path, reason: &str) {
+    let mut j = JsonWriter::new();
+    j.begin_obj();
+    j.kv_bool("failed", true);
+    j.kv_str("error", reason);
+    j.kv_u64("updated_at", current_unix_secs());
+    j.end_obj();
+    let _ = write_file_atomic(&serve_fault_file_path(state_file), &j.finish());
+}
+
+/// Clears any latched fault record next to `state_file`.
+pub fn clear_serve_fault_file(state_file: &Path) {
+    let _ = fs::remove_file(serve_fault_file_path(state_file));
+}
+
+/// Extracts a simple JSON string value for `"key":"value"` (with RFC 8259 unescaping).
+fn extract_json_str_field(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = &json[start..];
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+// Keep a stable inode across snapshots and service restarts. Closing the descriptor
+// releases the lock even when a client is killed before consuming its response.
+#[cfg(unix)]
+fn lock_discovery(state_file: &Path) -> Result<fs::File> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state_file.with_file_name("discover.lock"))?;
+    // SAFETY: file owns this live descriptor; flock(LOCK_EX | LOCK_NB) retains no pointers.
+    if unsafe { flock(file.as_raw_fd(), 2 | 4) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(err.into());
+        }
+        return Err(OltError::Protocol("扫描正忙，请稍后重试".to_string()));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn lock_discovery(_state_file: &Path) -> Result<fs::File> {
+    Err(OltError::Io("当前系统不支持扫描请求锁".to_string()))
+}
+
+/// Forwards an on-demand discovery scan to the single running `zwrt-olt serve` hardware owner.
+/// Strictly rejects offline scans (no running `state.json`) and mode mismatches without ever
+/// opening SPI/I2C hardware directly.
+pub fn forward_discover_to_running_owner(
+    state_file: &Path,
+    requested_mode: Option<PonFamily>,
+    timeout: Duration,
+) -> Result<String> {
+    let state_raw = fs::read_to_string(state_file).map_err(|_| {
+        OltError::SafetyInterlock(
+            "下联光口服务未运行，拒绝离线扫描（请先开启下联光口服务）".to_string(),
+        )
+    })?;
+    if !state_raw.contains("\"running\":true") {
+        return Err(OltError::SafetyInterlock(
+            "下联光口服务当前未处于正常运行状态，拒绝离线扫描".to_string(),
+        ));
+    }
+    if state_raw.contains("\"故障状态\":true") {
+        return Err(OltError::SafetyInterlock(
+            "下联光口当前处于故障停机态，请先排查故障并重新启动后再扫描".to_string(),
+        ));
+    }
+    if let Some(req_family) = requested_mode {
+        if let Some(active_code) = extract_json_str_field(&state_raw, "制式编码") {
+            let active_matches = parse_pon_family(&active_code).ok() == Some(req_family);
+            if !active_matches {
+                let want_code = family_code(req_family);
+                return Err(OltError::InvalidArg(format!(
+                    "当前运行制式为 {active_code}，与请求的扫描制式 {want_code} 不一致，请先保存并应用切换制式"
+                )));
+            }
+        }
+    }
+
+    // Hold the lock until the matching reply has been consumed or the request withdrawn,
+    // not just until serve takes the request out of the slot.
+    let _lock = lock_discovery(state_file)?;
+    let req_id = format!("{}-{}", std::process::id(), current_unix_nanos());
+    let req_path = serve_discover_req_path(state_file);
+    let resp_path = serve_discover_resp_path(state_file);
+    if req_path.try_exists()? {
+        return Err(OltError::Protocol("扫描正忙，请稍后重试".to_string()));
+    }
+    write_file_atomic(&req_path, &format!("{req_id}\n"))?;
+
+    let deadline = Instant::now() + timeout;
+    let marker = format!("\"req_id\":\"{req_id}\"");
+    while Instant::now() < deadline {
+        if let Ok(resp) = fs::read_to_string(&resp_path) {
+            if resp.contains(&marker) {
+                let _ = fs::remove_file(&resp_path);
+                if resp.contains("\"ok\":false") {
+                    let msg = extract_json_str_field(&resp, "error")
+                        .unwrap_or_else(|| "运行中下联光口服务执行扫描失败".to_string());
+                    return Err(OltError::Protocol(msg));
+                }
+                return Ok(resp);
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let _ = fs::remove_file(&req_path);
+    Err(OltError::Timeout(
+        "等待运行中下联光口服务响应扫描请求超时".to_string(),
+    ))
 }
 
 /// Atomically writes `content` to `path` via sibling temp file + `rename`.
@@ -2495,8 +3048,9 @@ mod tests {
     use crate::policy::MemoryFttrSysfs;
     use crate::regs::GponPloamuInfo;
     use crate::ux3326::{
-        Ux3326Calibration, Ux3326DdmCoeffs, REG_DDM_BIAS_HI, REG_DDM_TEMP_HI, REG_DDM_TXP_HI,
-        REG_DDM_VCC_HI, REG_LASER_APC_08, REG_SENTINEL_02, UX3326_INIT_BLOCK_LEN,
+        Ux3326Calibration, UX3326S_CNT_PAGE81, UX3326S_CNT_PAGE82, UX3326S_CNT_PAGE83,
+        UX3326S_CNT_PAGE84, UX3326S_CNT_PAGE85, UX3326S_LEN_LOWER_A2, UX3326S_LEN_PAGE80,
+        UX3326S_REG_CALIB_COEFF_START,
     };
 
     struct DummyOmci;
@@ -2517,12 +3071,18 @@ mod tests {
     }
 
     fn make_test_cal() -> Ux3326Calibration {
-        let mut init = [0x22u8; UX3326_INIT_BLOCK_LEN];
-        init[0x00] = 0x10;
-        init[REG_SENTINEL_02 as usize] = 0x4c;
-        init[REG_LASER_APC_08 as usize] = 0xa5;
-        let blob = Ux3326Calibration::build_blob(&init, &Ux3326DdmCoeffs::default(), true);
-        Ux3326Calibration::parse_bytes(&blob).unwrap()
+        let mut lower_a2 = [0x22u8; UX3326S_LEN_LOWER_A2];
+        lower_a2[UX3326S_REG_CALIB_COEFF_START as usize] = 0x5a;
+        lower_a2[UX3326S_REG_CALIB_COEFF_START as usize + 39] = 0xa5;
+        let mut page80 = [0x33u8; UX3326S_LEN_PAGE80];
+        page80[0x10] = 0x40;
+        let p81 = [0x155u16; UX3326S_CNT_PAGE81];
+        let p82 = [0x2aau16; UX3326S_CNT_PAGE82];
+        let p83 = [0x099u16; UX3326S_CNT_PAGE83];
+        let p84 = [0x301u16; UX3326S_CNT_PAGE84];
+        let p85 = [0x15u8; UX3326S_CNT_PAGE85];
+        let blob = Ux3326Calibration::build_5744_blob(&lower_a2, &page80, &p81, &p82, &p83, &p84, &p85);
+        Ux3326Calibration::parse_5744(&blob).unwrap()
     }
 
     #[test]
@@ -2560,6 +3120,11 @@ mod tests {
     #[test]
     fn fast_150ms_ranging_poll_and_led_mute_coordination() {
         let spi = Arc::new(InMemoryBus::new_zx279201());
+        let i2c = Arc::new(MockUx3326I2c::with_gpio6_bus(spi.clone()));
+        i2c.seed_ddm_6d([0x28, 0x80, 0x80, 0xe8, 0x18, 0x6a, 0x4e, 0x20, 0x00, 0x64]);
+        let guard = LaserSafetyGuard::arm(spi.clone(), 0, None, None).unwrap();
+        let xcvr = Ux3326Transceiver::new(i2c.clone(), Some(make_test_cal()))
+            .with_sleep_enabled(false);
         spi.set_laser_allowed(true);
         let hal = Box::new(GponMacHal::new(spi.clone(), PonFamily::Gpon).unwrap());
         let policy = MonitoringPolicy::new(
@@ -2568,7 +3133,8 @@ mod tests {
         );
         let led_ref = Arc::new(MemoryPonLedController::new());
         let mut engine = OltEngine::new(0, hal, Box::new(DummyOmci), policy)
-            .with_spi_bus(spi.clone())
+            .with_ux3326(xcvr, Some(spi.clone()))
+            .with_safety_guard(guard)
             .with_led_controller(Box::new(SharedLed(led_ref.clone())));
 
         // Before start (laser off) -> 10s slow interval
@@ -2589,17 +3155,21 @@ mod tests {
             ..Default::default()
         }
         .encode();
-        spi.push_gpon_ploamu(
-            0,
-            crate::bus::SimulatedGponPloamRx {
-                data0: words[0],
-                data1: words[1],
-                data2: words[2],
-                info3: f3,
-                info4: f4,
-                info5: f5,
-            },
-        );
+        let frame = crate::bus::SimulatedGponPloamRx {
+            data0: words[0],
+            data1: words[1],
+            data2: words[2],
+            info3: f3,
+            info4: f4,
+            info5: f5,
+        };
+        // A corrupt upstream message must not prevent the next ONU from ranging.
+        let bad = GponPloamuInfo { crc_error: true, ..Default::default() };
+        spi.push_gpon_ploamu(0, crate::bus::SimulatedGponPloamRx {
+            info3: bad.encode().0,
+            ..frame
+        });
+        spi.push_gpon_ploamu(0, frame);
 
         let (summary, next_ms) = engine.ranging_step(10).unwrap();
         assert_eq!(summary.newly_discovered.len(), 1);
@@ -2671,10 +3241,8 @@ mod tests {
     fn diag_status_laser_off_and_serve_lifecycle_json_contracts() {
         let spi = Arc::new(InMemoryBus::new_zx279201());
         let i2c = Arc::new(MockUx3326I2c::with_gpio6_bus(spi.clone()));
-        i2c.seed_be16(REG_DDM_TEMP_HI, 22_588);
-        i2c.seed_be16(REG_DDM_VCC_HI, 35_804);
-        i2c.seed_be16(REG_DDM_BIAS_HI, 7_433);
-        i2c.seed_be16(REG_DDM_TXP_HI, 1_015);
+        // Real SFF-8472 DDM @ 0x6D..=0x76: +40.50 C, 3.30 V, 12.50 mA, +3.01 dBm, -20.00 dBm
+        i2c.seed_ddm_6d([0x28, 0x80, 0x80, 0xe8, 0x18, 0x6a, 0x4e, 0x20, 0x00, 0x64]);
 
         let guard = LaserSafetyGuard::arm(spi.clone(), 0, None, None).unwrap();
         let xcvr = Ux3326Transceiver::new(i2c.clone(), Some(make_test_cal()))
@@ -2696,7 +3264,7 @@ mod tests {
         assert!(diag_cold.contains("\"发射光功率dBm\":null"));
         assert!(diag_cold.contains("\"光衰告警级别\":\"未知\""));
 
-        // Unlock laser & start -> GPIO6 released, 40B verified, live DDM present in diag & status
+        // Unlock laser & start -> GPIO6 released, 5744B pages verified, live DDM present in diag & status
         spi.set_laser_allowed(true);
         engine.start(true).unwrap();
 
@@ -2708,17 +3276,18 @@ mod tests {
         assert!(diag_live.contains("\"掉电复位告警\":false"));
         assert!(diag_live.contains("\"激光已开启\":true"));
         assert!(diag_live.contains("\"标定已加载\":true"));
-        assert!(diag_live.contains("\"发射光功率dBm\":-2.46"));
-        assert!(diag_live.contains("\"偏置电流mA\":19.00"));
+        assert!(diag_live.contains("\"发射光功率dBm\":3.01"));
+        assert!(diag_live.contains("\"接收光功率dBm\":-20.00"));
+        assert!(diag_live.contains("\"偏置电流mA\":12.50"));
         assert!(diag_live.contains("\"供电电压V\":3.30"));
-        assert!(diag_live.contains("\"模块温度C\":55.00"));
+        assert!(diag_live.contains("\"模块温度C\":40.50"));
         assert!(diag_live.contains("\"光衰告警级别\":\"正常\""));
 
         let status = engine.execute_cli(&["status"]).unwrap();
         assert!(status.contains("\"制式编码\":\"gpon\""));
         assert!(status.contains("\"下行激光已开启\":true"));
         assert!(status.contains("\"光模块\":{\"光模块型号\":\"UX3326S\""));
-        assert!(status.contains("\"发射光功率dBm\":-2.46"));
+        assert!(status.contains("\"发射光功率dBm\":3.01"));
 
         // Run 1-tick serve loop into temp state file -> verifies atomic JSON & cleanup + GPIO6 reset!
         let state_path = std::env::temp_dir().join(format!(
@@ -2728,6 +3297,7 @@ mod tests {
         let _ = fs::remove_file(&state_path);
         let snapshot_before_exit = engine.serve_state_json(true, 1_734_250_000);
         assert!(snapshot_before_exit.contains("\"running\":true"));
+        assert!(snapshot_before_exit.contains(&format!("\"pid\":{},", std::process::id())));
         assert!(snapshot_before_exit.contains("\"status\":{"));
         assert!(snapshot_before_exit.contains("\"onus\":{"));
         assert!(snapshot_before_exit.contains("\"alarms\":{"));
@@ -2758,5 +3328,406 @@ mod tests {
         assert!(loff.contains("\"操作\":\"安全关光\""));
         assert!(loff.contains("\"下行激光已开启\":false"));
         assert!(loff.contains("\"gpio6已释放\":false"));
+    }
+
+    #[test]
+    fn start_refuses_to_lie_when_sysfs_laser_allowed_is_zero_and_fails_safe_off() {
+        let spi = Arc::new(InMemoryBus::new_zx279201());
+        let i2c = Arc::new(MockUx3326I2c::with_gpio6_bus(spi.clone()));
+        i2c.seed_ddm_6d([0x28, 0x80, 0x80, 0xe8, 0x18, 0x6a, 0x4e, 0x20, 0x00, 0x64]);
+
+        let dir = std::env::temp_dir().join(format!(
+            "zwrt_olt_daemon_interlock_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctrl_path = dir.join("fttr_ctrl");
+        let status_path = dir.join("fttr_status");
+        // Kernel still reports laser_allowed=0 (tx_disable=1)
+        fs::write(
+            &status_path,
+            "ready=1 chip_id=0x201d0000 pon_abs=0 bob_reset_n=1 tx_disable=1 fttr_ctrl_en=1 pon_configured=1 compat_active=1 laser_allowed=0\n",
+        )
+        .unwrap();
+
+        let guard = LaserSafetyGuard::arm(spi.clone(), 0, Some(ctrl_path.clone()), None)
+            .unwrap()
+            .with_fttr_status_path(Some(status_path.clone()));
+        guard.enable_fttr_ctrl().unwrap();
+        assert!(!spi.is_laser_allowed());
+
+        let xcvr = Ux3326Transceiver::new(i2c.clone(), Some(make_test_cal()))
+            .with_sleep_enabled(false)
+            .with_fttr_sysfs(Some(ctrl_path.clone()), Some(status_path.clone()));
+        let hal = Box::new(GponMacHal::new(spi.clone(), PonFamily::Gpon).unwrap());
+        let policy = MonitoringPolicy::new(
+            PolicyConfig::transparent(),
+            Box::new(MemoryFttrSysfs::new()),
+        );
+        let mut engine = OltEngine::new(0, hal, Box::new(DummyOmci), policy)
+            .with_ux3326(xcvr, Some(spi.clone()))
+            .with_safety_guard(guard);
+
+        // Starting with enable_laser=true MUST FAIL because fttr_status still has laser_allowed=0!
+        let err = engine.start(true).unwrap_err();
+        assert!(matches!(err, OltError::SafetyInterlock(_)));
+        assert!(!engine.is_laser_enabled());
+        assert!(!engine.is_initialized());
+        assert!(!spi.is_laser_allowed());
+        assert_eq!(spi.peek_reg(gpon_reg::GDTX_TX_CFG) & 0x03, 0x01);
+        assert_eq!(
+            spi.peek_reg(top::REG_GPIO_DIR_OUT) & top::GPIO6_UX3326_RST_N_BIT,
+            0
+        );
+        assert_eq!(fs::read_to_string(&ctrl_path).unwrap(), "disable=1\n");
+
+        // status_json MUST NEVER falsely report laser enabled!
+        let status = engine.status_json();
+        assert!(status.contains("\"下行激光已开启\":false"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_01_start_fails_closed_for_every_missing_prerequisite() {
+        // 1. Missing spi_bus / ux3326 / safety_guard
+        {
+            let spi = Arc::new(InMemoryBus::new_zx279201());
+            let hal = Box::new(GponMacHal::new(spi.clone(), PonFamily::Gpon).unwrap());
+            let policy = MonitoringPolicy::new(
+                PolicyConfig::transparent(),
+                Box::new(MemoryFttrSysfs::new()),
+            );
+            let mut eng = OltEngine::new(0, hal, Box::new(DummyOmci), policy);
+            assert!(matches!(eng.start(true), Err(OltError::SafetyInterlock(_))));
+            assert!(!eng.is_laser_enabled());
+        }
+
+        // 2. Has spi_bus + guard, but missing UX3326S transceiver
+        {
+            let spi = Arc::new(InMemoryBus::new_zx279201());
+            let guard = LaserSafetyGuard::arm(spi.clone(), 0, None, None).unwrap();
+            spi.set_laser_allowed(true);
+            let hal = Box::new(GponMacHal::new(spi.clone(), PonFamily::Gpon).unwrap());
+            let policy = MonitoringPolicy::new(
+                PolicyConfig::transparent(),
+                Box::new(MemoryFttrSysfs::new()),
+            );
+            let mut eng = OltEngine::new(0, hal, Box::new(DummyOmci), policy)
+                .with_spi_bus(spi.clone())
+                .with_safety_guard(guard);
+            assert!(matches!(eng.start(true), Err(OltError::SafetyInterlock(_))));
+            assert!(!eng.is_laser_enabled());
+            assert!(!spi.is_laser_allowed());
+        }
+
+        // 3. Has spi_bus + UX3326S with valid cal, but missing LaserSafetyGuard
+        {
+            let spi = Arc::new(InMemoryBus::new_zx279201());
+            let i2c = Arc::new(MockUx3326I2c::with_gpio6_bus(spi.clone()));
+            i2c.seed_ddm_6d([0x28, 0x80, 0x80, 0xe8, 0x18, 0x6a, 0x4e, 0x20, 0x00, 0x64]);
+            let xcvr = Ux3326Transceiver::new(i2c, Some(make_test_cal())).with_sleep_enabled(false);
+            let hal = Box::new(GponMacHal::new(spi.clone(), PonFamily::Gpon).unwrap());
+            let policy = MonitoringPolicy::new(
+                PolicyConfig::transparent(),
+                Box::new(MemoryFttrSysfs::new()),
+            );
+            let mut eng = OltEngine::new(0, hal, Box::new(DummyOmci), policy)
+                .with_ux3326(xcvr, Some(spi.clone()));
+            assert!(matches!(eng.start(true), Err(OltError::SafetyInterlock(_))));
+            assert!(!eng.is_laser_enabled());
+        }
+
+        // 4. Has spi_bus + guard + UX3326S, but missing calibration (None)
+        {
+            let spi = Arc::new(InMemoryBus::new_zx279201());
+            let i2c = Arc::new(MockUx3326I2c::with_gpio6_bus(spi.clone()));
+            let guard = LaserSafetyGuard::arm(spi.clone(), 0, None, None).unwrap();
+            let xcvr = Ux3326Transceiver::new(i2c, None).with_sleep_enabled(false);
+            spi.set_laser_allowed(true);
+            let hal = Box::new(GponMacHal::new(spi.clone(), PonFamily::Gpon).unwrap());
+            let policy = MonitoringPolicy::new(
+                PolicyConfig::transparent(),
+                Box::new(MemoryFttrSysfs::new()),
+            );
+            let mut eng = OltEngine::new(0, hal, Box::new(DummyOmci), policy)
+                .with_ux3326(xcvr, Some(spi.clone()))
+                .with_safety_guard(guard);
+            assert!(matches!(eng.start(true), Err(OltError::SafetyInterlock(_))));
+            assert!(!eng.is_laser_enabled());
+            assert_eq!(
+                spi.peek_reg(top::REG_GPIO_DIR_OUT) & top::GPIO6_UX3326_RST_N_BIT,
+                0
+            );
+        }
+
+        // 5. Unsupported board port > 0
+        {
+            let spi = Arc::new(InMemoryBus::new_zx279201());
+            let hal = Box::new(GponMacHal::new(spi.clone(), PonFamily::Gpon).unwrap());
+            let policy = MonitoringPolicy::new(
+                PolicyConfig::transparent(),
+                Box::new(MemoryFttrSysfs::new()),
+            );
+            let mut eng = OltEngine::new(1, hal, Box::new(DummyOmci), policy);
+            assert!(matches!(eng.start(false), Err(OltError::InvalidArg(_))));
+        }
+    }
+
+    #[test]
+    fn p0_02_runtime_brownout_and_all_ff_transition_to_safe_fault_without_hot_write() {
+        let spi = Arc::new(InMemoryBus::new_zx279201());
+        let i2c = Arc::new(MockUx3326I2c::with_gpio6_bus(spi.clone()));
+        i2c.seed_ddm_6d([0x28, 0x80, 0x80, 0xe8, 0x18, 0x6a, 0x4e, 0x20, 0x00, 0x64]);
+        let guard = LaserSafetyGuard::arm(spi.clone(), 0, None, None).unwrap();
+        let xcvr = Ux3326Transceiver::new(i2c.clone(), Some(make_test_cal()))
+            .with_sleep_enabled(false);
+        spi.set_laser_allowed(true);
+
+        let hal = Box::new(GponMacHal::new(spi.clone(), PonFamily::Gpon).unwrap());
+        let policy = MonitoringPolicy::new(
+            PolicyConfig::transparent(),
+            Box::new(MemoryFttrSysfs::new()),
+        );
+        let mut engine = OltEngine::new(0, hal, Box::new(DummyOmci), policy)
+            .with_ux3326(xcvr, Some(spi.clone()))
+            .with_safety_guard(guard);
+
+        engine.start(true).unwrap();
+        assert!(engine.is_laser_enabled());
+
+        // Case A: Runtime POR brownout -> MUST shut down laser immediately with ZERO hot I2C writes!
+        i2c.clear_write_log();
+        i2c.inject_full_por_wipe();
+        let err = engine.ranging_step(10).unwrap_err();
+        assert!(matches!(err, OltError::SafetyInterlock(_)));
+        assert!(
+            i2c.write_log().is_empty(),
+            "runtime fault MUST NOT hot-write UX3326S calibration tables"
+        );
+        assert!(engine.is_faulted());
+        assert!(!engine.is_laser_enabled());
+        assert!(!spi.is_laser_allowed());
+        assert_eq!(spi.peek_reg(gpon_reg::GDTX_TX_CFG) & 0x03, 0x01);
+        assert_eq!(spi.peek_reg(xgpon_reg::XGDTX_TX_CFG) & 0x03, 0x01);
+        assert_eq!(
+            spi.peek_reg(top::REG_GPIO_DIR_OUT) & top::GPIO6_UX3326_RST_N_BIT,
+            0
+        );
+        let st = engine.status_json();
+        assert!(st.contains("\"故障状态\":true"));
+        assert!(st.contains("\"运行状态\":\"failed\""));
+        assert!(st.contains("\"下行激光已开启\":false"));
+
+        // Further ranging ticks stay blocked until controlled reinitialization!
+        assert!(matches!(
+            engine.ranging_step(11),
+            Err(OltError::SafetyInterlock(_))
+        ));
+
+        // Controlled recovery via start(true) restores operation
+        spi.set_laser_allowed(true);
+        engine.start(true).unwrap();
+        assert!(!engine.is_faulted());
+        assert!(engine.is_laser_enabled());
+
+        // Case B: Runtime all-0xFF I2C fault -> MUST shut down laser immediately with ZERO hot I2C writes!
+        for reg in UX3326S_REG_CALIB_COEFF_START..(UX3326S_REG_CALIB_COEFF_START + 40) {
+            i2c.inject_stuck_reg(reg, 0xff);
+        }
+        i2c.clear_write_log();
+        let err_ff = engine.ranging_step(20).unwrap_err();
+        assert!(matches!(err_ff, OltError::SafetyInterlock(_)));
+        assert!(i2c.write_log().is_empty());
+        assert!(engine.is_faulted());
+        assert!(!engine.is_laser_enabled());
+        assert_eq!(
+            spi.peek_reg(top::REG_GPIO_DIR_OUT) & top::GPIO6_UX3326_RST_N_BIT,
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_is_exclusive_until_the_matching_reply_is_consumed() {
+        let dir = std::env::temp_dir().join(format!("zwrt_olt_ipc_{}", current_unix_nanos()));
+        let state = dir.join("state.json");
+        let req = serve_discover_req_path(&state);
+        let resp = serve_discover_resp_path(&state);
+        write_file_atomic(&state, "{\"running\":true}").unwrap();
+        let client_state = state.clone();
+        let client = thread::spawn(move || {
+            forward_discover_to_running_owner(&client_state, None, Duration::from_secs(5))
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !req.exists() {
+            assert!(Instant::now() < deadline, "request was not published");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let first = fs::read_to_string(&req).unwrap();
+        let assert_busy = || {
+            let err = forward_discover_to_running_owner(&state, None, Duration::ZERO).unwrap_err();
+            assert!(matches!(err, OltError::Protocol(msg) if msg.contains("正忙")));
+        };
+        assert_busy();
+        assert_eq!(fs::read_to_string(&req).unwrap(), first);
+        fs::remove_file(&req).unwrap(); // owner claimed the request
+        let late = "{\"ok\":true,\"req_id\":\"expired\"}";
+        write_file_atomic(&resp, late).unwrap();
+        assert_busy();
+        assert!(!req.exists());
+        assert_eq!(fs::read_to_string(&resp).unwrap(), late);
+        let reply = format!("{{\"ok\":true,\"req_id\":\"{}\"}}", first.trim());
+        write_file_atomic(&resp, &reply).unwrap();
+        assert_eq!(client.join().unwrap().unwrap(), reply);
+        assert!(!resp.exists());
+        // An expired request releases the lock and removes only its own unclaimed slot.
+        assert!(matches!(
+            forward_discover_to_running_owner(&state, None, Duration::ZERO),
+            Err(OltError::Timeout(_))
+        ));
+        assert!(!req.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn p1_serve_loop_error_guarantees_stop_cleanup_and_single_owner_discover_ipc() {
+        let dir = std::env::temp_dir().join(format!(
+            "zwrt_olt_serve_cleanup_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("state.json");
+
+        let spi = Arc::new(InMemoryBus::new_zx279201());
+        let i2c = Arc::new(MockUx3326I2c::with_gpio6_bus(spi.clone()));
+        i2c.seed_ddm_6d([0x28, 0x80, 0x80, 0xe8, 0x18, 0x6a, 0x4e, 0x20, 0x00, 0x64]);
+        let guard = LaserSafetyGuard::arm(spi.clone(), 0, None, None).unwrap();
+        let xcvr = Ux3326Transceiver::new(i2c.clone(), Some(make_test_cal()))
+            .with_sleep_enabled(false);
+
+        // Offline discover MUST be rejected!
+        let hal = Box::new(GponMacHal::new(spi.clone(), PonFamily::Gpon).unwrap());
+        let policy = MonitoringPolicy::new(
+            PolicyConfig::transparent(),
+            Box::new(MemoryFttrSysfs::new()),
+        );
+        let mut engine = OltEngine::new(0, hal, Box::new(DummyOmci), policy)
+            .with_ux3326(xcvr, Some(spi.clone()))
+            .with_safety_guard(guard);
+        assert!(matches!(
+            engine.trigger_discovery(),
+            Err(OltError::SafetyInterlock(_))
+        ));
+        assert!(matches!(
+            forward_discover_to_running_owner(&state_path, None, Duration::from_millis(50)),
+            Err(OltError::SafetyInterlock(_))
+        ));
+
+        // Start & test single-owner discover IPC handling
+        spi.set_laser_allowed(true);
+        engine.start(true).unwrap();
+        let snap = engine.serve_state_json(true, 100);
+        write_file_atomic(&state_path, &snap).unwrap();
+        write_file_atomic(&serve_discover_req_path(&state_path), "req-42\n").unwrap();
+        assert!(engine
+            .handle_discover_ipc_if_pending(&state_path, 101)
+            .unwrap());
+        let resp = fs::read_to_string(serve_discover_resp_path(&state_path)).unwrap();
+        assert!(resp.contains("\"ok\":true"));
+        assert!(resp.contains("\"req_id\":\"req-42\""));
+        assert!(resp.contains("\"操作\":\"触发光猫发现\""));
+        let _ = engine.stop();
+
+        // Now trigger an early error inside `run_serve_loop` by failing on step 2 via brownout:
+        // Use a HAL wrapper that injects a brownout right after tick 1 completes!
+        struct BrownoutAfterFirstPollHal {
+            inner: GponMacHal,
+            i2c: Arc<MockUx3326I2c>,
+            polls: AtomicU64,
+        }
+        impl PonMacHal for BrownoutAfterFirstPollHal {
+            fn family(&self) -> PonFamily {
+                self.inner.family()
+            }
+            fn init_link(&self, pon: u8) -> Result<()> {
+                self.inner.init_link(pon)
+            }
+            fn set_tx_enable(&self, pon: u8, framing_en: bool, laser_on: bool) -> Result<()> {
+                self.inner.set_tx_enable(pon, framing_en, laser_on)
+            }
+            fn send_control(&self, pon: u8, msg: &ControlMsg, repeat: u8) -> Result<()> {
+                self.inner.send_control(pon, msg, repeat)
+            }
+            fn poll_control(&self, pon: u8) -> Result<Option<(ControlMsg, RangingMeta)>> {
+                let n = self.polls.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    self.i2c.inject_full_por_wipe();
+                }
+                self.inner.poll_control(pon)
+            }
+            fn open_discovery_window(&self, pon: u8, target_alloc: Option<u16>) -> Result<()> {
+                self.inner.open_discovery_window(pon, target_alloc)
+            }
+            fn program_bwmap(&self, pon: u8, grants: &[GrantEntry]) -> Result<()> {
+                self.inner.program_bwmap(pon, grants)
+            }
+            fn bind_alloc(&self, pon: u8, alloc_id: u16, onu_id: u16, enable: bool) -> Result<()> {
+                self.inner.bind_alloc(pon, alloc_id, onu_id, enable)
+            }
+            fn bind_gem_ds(&self, pon: u8, gem_id: u16, onu_id: u16, aes_en: bool) -> Result<()> {
+                self.inner.bind_gem_ds(pon, gem_id, onu_id, aes_en)
+            }
+            fn bind_gem_route(&self, pon: u8, gem_id: u16, route: GemRoute) -> Result<()> {
+                self.inner.bind_gem_route(pon, gem_id, route)
+            }
+        }
+
+        let spi2 = Arc::new(InMemoryBus::new_zx279201());
+        let i2c2 = Arc::new(MockUx3326I2c::with_gpio6_bus(spi2.clone()));
+        i2c2.seed_ddm_6d([0x28, 0x80, 0x80, 0xe8, 0x18, 0x6a, 0x4e, 0x20, 0x00, 0x64]);
+        let guard2 = LaserSafetyGuard::arm(spi2.clone(), 0, None, None).unwrap();
+        let xcvr2 = Ux3326Transceiver::new(i2c2.clone(), Some(make_test_cal()))
+            .with_sleep_enabled(false);
+        spi2.set_laser_allowed(true);
+
+        let hal2 = Box::new(BrownoutAfterFirstPollHal {
+            inner: GponMacHal::new(spi2.clone(), PonFamily::Gpon).unwrap(),
+            i2c: i2c2.clone(),
+            polls: AtomicU64::new(0),
+        });
+        let policy2 = MonitoringPolicy::new(
+            PolicyConfig::transparent(),
+            Box::new(MemoryFttrSysfs::new()),
+        );
+        let mut eng2 = OltEngine::new(0, hal2, Box::new(DummyOmci), policy2)
+            .with_ux3326(xcvr2, Some(spi2.clone()))
+            .with_safety_guard(guard2);
+
+        let opts = ServeOptions {
+            state_file: state_path.clone(),
+            policy_mode: BusinessMode::TransparentBridge,
+            isolate_override: None,
+            enable_laser: true,
+        };
+        let stop_flag = AtomicBool::new(false);
+        // Step 1 writes state.json & triggers brownout via poll_control; step 2 hits SafetyInterlock
+        // and MUST still run stop() + delete state.json + write fault.json!
+        let err = eng2.run_serve_loop(&opts, &stop_flag, Some(3)).unwrap_err();
+        assert!(matches!(err, OltError::SafetyInterlock(_)));
+        assert!(!state_path.exists(), "state.json MUST be cleaned up on early error exit");
+        assert!(
+            serve_fault_file_path(&state_path).exists(),
+            "fault.json should record startup/runtime fault"
+        );
+        assert_eq!(spi2.peek_reg(gpon_reg::GDTX_TX_CFG) & 0x03, 0x01);
+        assert_eq!(
+            spi2.peek_reg(top::REG_GPIO_DIR_OUT) & top::GPIO6_UX3326_RST_N_BIT,
+            0
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

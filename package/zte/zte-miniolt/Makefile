@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-miniolt
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/files $(CURDIR)/src
 
@@ -43,10 +43,11 @@ define Build/Compile
 endef
 
 define Package/zte-miniolt/install
-	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d $(1)/usr/sbin \
-		$(1)/usr/libexec/zte-miniolt/lib
+	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d $(1)/lib/upgrade/keep.d \
+		$(1)/usr/sbin $(1)/usr/libexec/zte-miniolt/lib
 	$(INSTALL_CONF) ./files/zte-miniolt.config $(1)/etc/config/zte-miniolt
 	$(INSTALL_BIN) ./files/zte-miniolt.init $(1)/etc/init.d/zte-miniolt
+	$(INSTALL_DATA) ./files/zte-miniolt.keep $(1)/lib/upgrade/keep.d/zte-miniolt
 	$(INSTALL_BIN) ./files/zte-miniolt-ctl $(1)/usr/sbin/zte-miniolt-ctl
 	$(INSTALL_BIN) ./files/run-miniolt.sh $(1)/usr/libexec/zte-miniolt/run-miniolt.sh
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/libctsgw.so $(1)/usr/libexec/zte-miniolt/lib/libctsgw.so

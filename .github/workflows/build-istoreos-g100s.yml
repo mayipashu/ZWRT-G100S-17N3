@@ -7,9 +7,9 @@ on:
         description: Version baked into the APK feed URL (no tag will be created)
         type: choice
         required: true
-        default: v2.1.2
+        default: v2.2.0
         options:
-          - v2.1.2
+          - v2.2.0
       publish_kmods:
         description: Reserved for compatibility. This build accepts false only.
         type: boolean
@@ -39,8 +39,8 @@ jobs:
       - name: Validate build-only request
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" == v2.1.2 && "$PUBLISH_KMODS" == false ]] || {
-            echo "::error::Only v2.1.2 builds with publish_kmods=false are supported."
+          [[ "$RELEASE_TAG" == v2.2.0 && "$PUBLISH_KMODS" == false ]] || {
+            echo "::error::Only v2.2.0 builds with publish_kmods=false are supported."
             exit 1
           }
 
@@ -100,6 +100,7 @@ jobs:
           tools/g100s-17n3/prepare-cpufreq.sh
           tools/g100s-17n3/prepare-luci-wireless.sh
           tools/g100s-17n3/prepare-luci-theme.sh
+          tools/g100s-17n3/prepare-ttyd.sh
           go_root=$(go env GOROOT)
           test -x "$go_root/bin/go"
           printf 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$go_root" > "$RUNNER_TEMP/go.config"
@@ -199,7 +200,7 @@ jobs:
       - name: Upload pre-signing candidates for offline signing
         uses: actions/upload-artifact@v4
         with:
-          name: istoreos-g100-dual-v2.1.2
+          name: istoreos-g100-dual-v2.2.0
           path: ${{ runner.temp }}/g100-out/release/
           if-no-files-found: error
           compression-level: 0
@@ -208,7 +209,7 @@ jobs:
       - name: Upload the signed kernel repository
         uses: actions/upload-artifact@v4
         with:
-          name: istoreos-g100-kmods-v2.1.2
+          name: istoreos-g100-kmods-v2.2.0
           path: ${{ runner.temp }}/g100-out/kmods/
           if-no-files-found: error
           compression-level: 0

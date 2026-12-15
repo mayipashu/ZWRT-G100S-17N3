@@ -11,10 +11,11 @@ Enforce a fail-safe TXDisable=1 interlock across both 0x004400 bit 0 and
 UX3326S reset, on driver unbind, and on /dev/peripheral writes to 0x030400
 whenever zx201_laser_allowed is false (preserving txen and other TX MAC bits).
 Complete zx201_miniolt_reg_allowed() with read-only top status (incl. init_sta
-0x000005), XMAC counters, global IRQ/LED registers, and GPIO6-masked UX3326S
-reset control (0x000038 BIT6/BIT22) required by the downstream GPON OLT stack
-while keeping writes to legacy TXDisable, GPIO_IN, other GPIO pins, and
-Ethernet SerDes/MAC control denied via ioctl.
+0x000005 and 4-byte-aligned TOP SYSCTRL/CRM 0x000000..0x00000a), XMAC counters,
+and GPIO6-masked UX3326S reset control (0x000038 BIT6/BIT22) required by the
+downstream GPON OLT stack while keeping writes to TOP CRM (0x000003 aliases
+0x000000 and kills chip clocks), legacy TXDisable, GPIO_IN, other GPIO pins,
+and Ethernet SerDes/MAC control denied via ioctl.
 
 --- a/drivers/mfd/zx279201.c
 +++ b/drivers/mfd/zx279201.c
@@ -113,10 +114,10 @@ Ethernet SerDes/MAC control denied via ioctl.
  
 -	return !write && (reg == ZX201_ID_REG || reg == ZX201_INNERPORT_MAC ||
 -			  reg == ZX201_INNERPORT_MAC + 1 || reg == ZX201_INNERPORT_MAC + 9);
-+	/* Global Mini-OLT IRQ mask/status, OLT LEDs, and GPIO6-masked UX3326S reset. */
-+	if (reg == ZX201_REG_PON_IRQ_MASK || reg == ZX201_REG_PON_IRQ_STA ||
-+	    reg == ZX201_REG_OLT_LED0 || reg == ZX201_REG_OLT_LED1 ||
-+	    reg == ZX201_REG_GPIO_DIR_OUT)
++	/* GPIO6-masked UX3326S reset only. TOP 0x000000..0x00000a are 4-byte-aligned
++	 * SYSCTRL/CRM (0x000003 aliases 0x000000 and hangs the chip), so stay RO below.
++	 */
++	if (reg == ZX201_REG_GPIO_DIR_OUT)
 +		return true;
 +
 +	if (write)

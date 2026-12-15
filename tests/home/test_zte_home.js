@@ -118,8 +118,8 @@ for (const forbidden of ['769', '770', 'PD0', 'D-13', 'woe-hw-d16', 'SHM 0.6ms']
 const openBraces = (cssSrc.match(/\{/g) || []).length;
 const closeBraces = (cssSrc.match(/\}/g) || []).length;
 assert.equal(openBraces, closeBraces, 'home.css braces must be balanced');
-assert.match(cssSrc, /:root\.dark/);
-assert.match(cssSrc, /body\[theme="dark"\]/);
+assert.doesNotMatch(cssSrc, /:root\.dark|body\[theme="dark"\]|\[data-darkmode="true"\]/i, 'home.css must enforce clean light-only theme without dark overrides');
+assert.match(cssSrc, /\.zwrt-home \.apps\s*\{[\s\S]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
 assert.match(cssSrc, /body\.zwrt-home-active/);
 
 // ── 2. Lightweight In-Process DOM + LuCI Runtime Harness ───────────────────
@@ -940,16 +940,12 @@ async function runLiveRenderSuite() {
 	document.dispatchEvent({ type: 'keydown', key: 'Enter', target: queryInput, preventDefault() {} });
 	assert.equal(window.location.href, '/cgi-bin/luci/admin/ont/config');
 
-	// Assert Theme Toggle persists localStorage & syncs html.dark + body[theme]
+	// Assert clean light-only enforcement (no dark-mode toggle button; stale dark state cleared)
+	assert.equal(root.querySelector('#theme'), null, 'homepage must not render dark-mode toggle button');
 	assert.equal(document.documentElement.classList.contains('dark'), false);
-	root.querySelector('#theme').click();
-	assert.equal(document.documentElement.classList.contains('dark'), true);
-	assert.equal(document.body.getAttribute('theme'), 'dark');
-	assert.equal(window.localStorage.getItem('zwrt_theme'), 'dark');
-	root.querySelector('#theme').click();
-	assert.equal(document.documentElement.classList.contains('dark'), false);
+	assert.equal(document.documentElement.classList.contains('light'), true);
+	assert.equal(document.documentElement.getAttribute('data-darkmode'), 'false');
 	assert.equal(document.body.getAttribute('theme'), 'light');
-	assert.equal(window.localStorage.getItem('zwrt_theme'), 'light');
 
 	// Assert empty active-apps fallback state
 	curApps = { available: false, total_apps: 0, clients: 0, apps: [] };
@@ -958,8 +954,11 @@ async function runLiveRenderSuite() {
 	assert.equal(document.body.classList.contains('zwrt-home-active'), false, 'cleanup must remove zwrt-home-active');
 	assert.equal(document.documentElement.classList.contains('zwrt-home-active'), false);
 
-	// Fresh render with empty apps & no OTA check yet -> no shell, no unsolicited check
+	// Fresh render with empty apps & stale dark localStorage -> light mode enforced, no shell, no unsolicited check
 	const dom2 = createFakeDom();
+	dom2.document.documentElement.classList.add('dark');
+	dom2.document.body.setAttribute('theme', 'dark');
+	dom2.window.localStorage.setItem('zwrt_theme', 'dark');
 	let bgCheckCalled = false;
 	const viewDef2 = loadLuciView(jsSrc, {
 		view,
@@ -991,6 +990,9 @@ async function runLiveRenderSuite() {
 	dom2.document.body.appendChild(root2);
 	await flushMicrotasks();
 	assert.equal(bgCheckCalled, false, 'opening home may not start a background check');
+	assert.equal(dom2.document.documentElement.classList.contains('dark'), false, 'stale dark class must be cleared');
+	assert.equal(dom2.document.body.getAttribute('theme'), 'light', 'stale dark theme attr must be reset to light');
+	assert.equal(dom2.window.localStorage.getItem('zwrt_theme'), null, 'stale dark localStorage key must be cleared');
 	assert.equal(root2.querySelector('#otaPill').classList.contains('hide'), true, 'OTA pill must stay hidden when no update available');
 	assert.equal(root2.querySelector('#apps .apps-empty').textContent, '暂无活跃应用');
 	viewDef2._zwrtCleanup();

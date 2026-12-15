@@ -188,11 +188,71 @@ lowlat_apply_aql() {
 	done
 }
 
+LOWLAT_STOPPED="${LOWLAT_STOPPED:-/tmp/g100s-lowlat.stopped}"
+LOWLAT_STATE_LOCK="${LOWLAT_STATE_LOCK:-/tmp/g100s-lowlat.state.lock}"
+
 lowlat_apply_all() {
 	lowlat_tune_irqs
 	lowlat_pin_control_plane 0 5
 	lowlat_pin_wifi_threads 2
 	lowlat_apply_aql lowlat
+}
+
+lowlat_with_state_lock() {
+	local _fn="$1"
+	local _lockfile="${LOWLAT_STATE_LOCK}.fd"
+	local _tries _owner
+
+	if command -v flock >/dev/null 2>&1; then
+		(
+			flock -x 9 || exit 1
+			"$_fn"
+		) 9>"$_lockfile"
+		return $?
+	fi
+
+	(
+		_tries=0
+		while ! mkdir "$LOWLAT_STATE_LOCK" 2>/dev/null; do
+			if [ -r "$LOWLAT_STATE_LOCK/pid" ]; then
+				IFS= read -r _owner < "$LOWLAT_STATE_LOCK/pid" 2>/dev/null || _owner=""
+				case "$_owner" in
+				''|*[!0-9]*) ;;
+				*)
+					if ! kill -0 "$_owner" 2>/dev/null; then
+						rm -rf "$LOWLAT_STATE_LOCK" 2>/dev/null || true
+						continue
+					fi
+					;;
+				esac
+			fi
+			_tries=$((_tries + 1))
+			[ "$_tries" -ge 50 ] && exit 1
+			sleep 1
+		done
+		trap 'rm -f "$LOWLAT_STATE_LOCK/pid" "$LOWLAT_STATE_LOCK/pid.tmp" 2>/dev/null; rmdir "$LOWLAT_STATE_LOCK" 2>/dev/null' EXIT INT TERM
+		if sh -c 'printf "%s\n" "$PPID"' > "$LOWLAT_STATE_LOCK/pid.tmp" 2>/dev/null; then
+			mv -f "$LOWLAT_STATE_LOCK/pid.tmp" "$LOWLAT_STATE_LOCK/pid" 2>/dev/null || true
+		fi
+		"$_fn"
+	)
+}
+
+lowlat_do_start() {
+	rm -f "$LOWLAT_STOPPED" 2>/dev/null || true
+	lowlat_apply_all
+}
+
+lowlat_do_reload() {
+	[ -e "$LOWLAT_STOPPED" ] && return 0
+	lowlat_apply_all
+}
+
+lowlat_do_stop() {
+	: > "$LOWLAT_STOPPED" 2>/dev/null || true
+	lowlat_apply_aql default
+	lowlat_pin_wifi_threads all
+	lowlat_pin_control_plane all 0
 }
 
 lowlat_schedule_delayed() {
@@ -206,37 +266,34 @@ lowlat_schedule_delayed() {
 		trap 'rm -f /tmp/g100s-lowlat.rearm 2>/dev/null; rmdir /tmp/g100s-lowlat.lock 2>/dev/null' EXIT INT TERM
 		rm -f /tmp/g100s-lowlat.rearm 2>/dev/null || true
 		sleep 12
-		[ -e /tmp/g100s-lowlat.stopped ] && exit 0
-		lowlat_apply_all
+		[ -e "$LOWLAT_STOPPED" ] && exit 0
+		lowlat_with_state_lock lowlat_do_reload
 		sleep 18
-		[ -e /tmp/g100s-lowlat.stopped ] && exit 0
-		lowlat_apply_all
+		[ -e "$LOWLAT_STOPPED" ] && exit 0
+		lowlat_with_state_lock lowlat_do_reload
 		if [ -e /tmp/g100s-lowlat.rearm ]; then
 			rm -f /tmp/g100s-lowlat.rearm 2>/dev/null || true
 			sleep 6
-			[ -e /tmp/g100s-lowlat.stopped ] && exit 0
-			lowlat_apply_all
+			[ -e "$LOWLAT_STOPPED" ] && exit 0
+			lowlat_with_state_lock lowlat_do_reload
 		fi
 	) >/dev/null 2>&1 &
 }
 
 start() {
 	is_ram_rescue && return 0
-	rm -f /tmp/g100s-lowlat.stopped 2>/dev/null || true
-	lowlat_apply_all
+	lowlat_with_state_lock lowlat_do_start
 	lowlat_schedule_delayed
 }
 
 reload() {
 	is_ram_rescue && return 0
-	rm -f /tmp/g100s-lowlat.stopped 2>/dev/null || true
-	lowlat_apply_all
+	[ -e "$LOWLAT_STOPPED" ] && return 0
+	lowlat_with_state_lock lowlat_do_reload
 }
 
 stop() {
 	is_ram_rescue && return 0
-	: > /tmp/g100s-lowlat.stopped 2>/dev/null || true
-	lowlat_apply_aql default
-	lowlat_pin_wifi_threads all
-	lowlat_pin_control_plane all 0
+	: > "$LOWLAT_STOPPED" 2>/dev/null || true
+	lowlat_with_state_lock lowlat_do_stop || lowlat_do_stop
 }

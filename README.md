@@ -7,7 +7,7 @@
 **[下载 v2.1.2](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v2.1.2)** · [文件校验清单][sums] · [v2.1.2 内核软件源][kmods-v2] · [OTA 更新清单][ota-manifest] · [架构文档](docs/architecture/PATCH-INDEX.md) · [无线实测](docs/G100_WIFI_VALIDATION_ZH.md) · [问题反馈](https://github.com/Heroicus/ZWRT-G100S-17N3/issues)
 
 > [!WARNING]
-> **按闪存大小选包，不按外壳印的 S / P 区分。** G100S-17N3 与 G100P-17N3 主板硬件相同（均为 **512M 运行内存**），区别在于板载 **SPI-NAND 闪存大小（512M / 256M）** 与对应 UBI 分区布局（464M / 213M），不能互刷。为兼容既有设备一键在线 OTA，底层 `.bin` 文件名维持不变（`g100s-17n3` 对应 512M 闪存版，`g100p-17n3-256m` 对应 256M 闪存版）。其他 ZX279133 机型也不适用。
+> **按闪存大小选包，不按外壳印的 S / P 区分。** G100S-17N3 与 G100P-17N3 主控、512M 运行内存、Wi-Fi 7、双光口与 2.5G + 千兆网口完全相同，仅板载 **SPI-NAND 闪存容量（512M / 256M）**（对应 UBI 分区布局 464M / 213M，不能互刷）与 **RJ11 语音口数量**（G100P 为 4 口、G100S 为 1 口；开源固件当前均维持 SLIC 安全复位不启用 VoIP，专项逆向评估中）不同。为兼容既有设备一键在线 OTA，底层 `.bin` 文件名维持不变（512M 闪存选 `zte_g100s-17n3` / `g100s-17n3`，256M 闪存选 `zte_g100p-17n3-256m` / `g100p-17n3-256m`）。其他 ZX279133 机型也不适用。
 
 ## 按闪存大小选对固件
 

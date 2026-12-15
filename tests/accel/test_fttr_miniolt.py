@@ -152,17 +152,17 @@ int main(void)
 {
     /* RO allowed */
     assert(zx201_miniolt_reg_allowed(0x000000U, false));
+    assert(zx201_miniolt_reg_allowed(0x000003U, false));
+    assert(zx201_miniolt_reg_allowed(0x000004U, false));
     assert(zx201_miniolt_reg_allowed(0x000005U, false)); /* init_sta */
+    assert(zx201_miniolt_reg_allowed(0x000007U, false));
+    assert(zx201_miniolt_reg_allowed(0x000008U, false));
     assert(zx201_miniolt_reg_allowed(0x00000aU, false));
     assert(zx201_miniolt_reg_allowed(0x004400U, false)); /* TXDisable RO */
     assert(zx201_miniolt_reg_allowed(0x0b0036U, false));
     assert(zx201_miniolt_reg_allowed(0x09081cU, false));
     assert(zx201_miniolt_reg_allowed(0x0a09a0U, false));
     /* RW allowed (0x030400 bit 0 masked when !zx201_laser_allowed; 0x000038 masked to GPIO6) */
-    assert(zx201_miniolt_reg_allowed(0x000003U, true));
-    assert(zx201_miniolt_reg_allowed(0x000004U, true));
-    assert(zx201_miniolt_reg_allowed(0x000007U, true));
-    assert(zx201_miniolt_reg_allowed(0x000008U, true));
     assert(zx201_miniolt_reg_allowed(0x000038U, false));
     assert(zx201_miniolt_reg_allowed(0x000038U, true));
     assert(zx201_miniolt_reg_allowed(0x030000U, true));
@@ -175,9 +175,22 @@ int main(void)
     assert(zx201_miniolt_reg_allowed(0x0304a0U, true));
     assert(zx201_miniolt_reg_allowed(0x04032eU, true));
     assert(zx201_miniolt_reg_allowed(0x050000U, true));
-    /* Strictly DENIED writes (legacy TXDisable, GPIO_IN, PON/CPU/RJ45 SerDes, XMAC ctrl) */
-    assert(!zx201_miniolt_reg_allowed(0x060100U, true));
+    /* Strictly DENIED writes (TOP CRM 0x000000..0a, legacy TXDisable, GPIO_IN, SerDes, XMAC ctrl) */
+    assert(!zx201_miniolt_reg_allowed(0x000000U, true));
+    assert(!zx201_miniolt_reg_allowed(0x000003U, true));
+    assert(!zx201_miniolt_reg_allowed(0x000004U, true));
     assert(!zx201_miniolt_reg_allowed(0x000005U, true));
+    assert(!zx201_miniolt_reg_allowed(0x000007U, true));
+    assert(!zx201_miniolt_reg_allowed(0x000008U, true));
+    assert(!zx201_miniolt_reg_allowed(0x00000aU, true));
+    /* Exhaustive TOP 0x000000..0x0000ff guard: ONLY 0x000038 (GPIO6-masked) is writable */
+    for (unsigned int r = 0x000000U; r <= 0x0000ffU; r++) {
+        bool expect_w = (r == 0x000038U);
+        bool expect_r = (r <= 0x00000aU) || (r == 0x000038U) || (r == 0x00004cU);
+        assert(zx201_miniolt_reg_allowed(r, true) == expect_w);
+        assert(zx201_miniolt_reg_allowed(r, false) == expect_r);
+    }
+    assert(!zx201_miniolt_reg_allowed(0x060100U, true));
     assert(!zx201_miniolt_reg_allowed(0x004400U, true));
     assert(!zx201_miniolt_reg_allowed(0x00003cU, false));
     assert(!zx201_miniolt_reg_allowed(0x00003cU, true));
@@ -722,6 +735,55 @@ int main(void)
                               'import-oem', str(oem_src)], env=ctl_env,
                              capture_output=True, text=True, timeout=10)
         self.assertNotEqual(bad.returncode, 0)
+
+    def test_miniolt_sysupgrade_keep_d_preserves_oem_runtime(self):
+        keep_file = MINIOLT / 'files/zte-miniolt.keep'
+        self.assertTrue(keep_file.is_file(), 'zte-miniolt.keep must exist under files/')
+        keep_lines = [
+            line.strip()
+            for line in keep_file.read_text().splitlines()
+            if line.strip() and not line.strip().startswith('#')
+        ]
+        self.assertIn('/etc/zte-miniolt', keep_lines)
+        self.assertNotIn('/etc/zte-miniolt/', keep_lines)
+
+        mk_txt = (MINIOLT / 'Makefile').read_text()
+        install_block = mk_txt.split('define Package/zte-miniolt/install\n', 1)[1].split('endef\n', 1)[0]
+        self.assertIn('$(1)/lib/upgrade/keep.d', install_block)
+        self.assertRegex(
+            install_block,
+            r'\$\(INSTALL_DATA\)\s+\./files/zte-miniolt\.keep\s+\$\(1\)/lib/upgrade/keep\.d/zte-miniolt',
+        )
+
+        # Verify OpenWrt sysupgrade & zte-overlay-rescue keep.d parsing preserves all OEM runtime files
+        staged_root = self.root / 'staged_root'
+        oem_lib = staged_root / 'etc/zte-miniolt/lib'
+        oem_lib.mkdir(parents=True)
+        expected_rel = [
+            'etc/zte-miniolt/xpondrvARM32.bin',
+            'etc/zte-miniolt/lib/ld-linux-armhf.so.3',
+            'etc/zte-miniolt/lib/libc.so.6',
+            'etc/zte-miniolt/lib/libm.so.6',
+        ]
+        for rel in expected_rel:
+            (staged_root / rel).write_bytes(b'\x7fELF')
+
+        parsed = subprocess.run(
+            ['sed', '-ne', '/^[[:space:]]*$/d; /^#/d; p', str(keep_file)],
+            check=True, capture_output=True, text=True, timeout=10,
+        ).stdout.splitlines()
+        self.assertEqual(parsed, ['/etc/zte-miniolt'])
+
+        kept_paths = []
+        for entry in parsed:
+            target = staged_root / entry.lstrip('/')
+            self.assertTrue(target.exists())
+            found = subprocess.run(
+                ['find', str(target), '(', '-type', 'f', '-o', '-type', 'l', ')'],
+                check=True, capture_output=True, text=True, timeout=10,
+            ).stdout.splitlines()
+            kept_paths.extend(str(Path(p).relative_to(staged_root)) for p in found)
+        self.assertEqual(sorted(kept_paths), sorted(expected_rel))
 
     def test_pon_onus_mk_symmetric_sp_packages(self):
         txt = PON_ONUS.read_text()

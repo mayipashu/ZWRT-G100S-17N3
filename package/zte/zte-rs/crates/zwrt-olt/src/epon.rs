@@ -427,6 +427,7 @@ impl EponMacHal {
         self.bus
             .write32(regs::pon_reg(reg::MPCP_OAM_OUI, pon), oui_val)?;
 
+        fabric::check_chip_alive(self.bus.as_ref(), "Stage C/D EPON MAC/EDBA/MPCP 配置后")?;
         Ok(())
     }
 }
@@ -619,7 +620,8 @@ impl PonMacHal for EponMacHal {
         self.bus.write32(cpu_ctrl, 1)?;
         let mut ack = false;
         for _ in 0..5_000 {
-            if (self.bus.read32(chs)? & 0x3) != 0 {
+            let v = fabric::reject_all_ones_spi(self.bus.read32(chs)?, chs, "EPON EDBA 授权等待")?;
+            if (v & 0x3) != 0 {
                 ack = true;
                 break;
             }
@@ -1124,5 +1126,46 @@ mod tests {
             assert!(s3.ctc_bridge_configured);
             assert_eq!(s3.state, OnuState::OmciProvisioned);
         }
+    }
+
+    #[test]
+    fn epon_init_never_writes_forbidden_regs_and_aborts_on_spi_hang() {
+        use crate::bus::BusOp;
+        use crate::regs::{greg, pub_fabric};
+
+        for family in [PonFamily::Epon1G, PonFamily::Epon10G] {
+            let bus = Arc::new(InMemoryBus::new_zx279201());
+            let hal = EponMacHal::new(bus.clone(), family).unwrap();
+            hal.init_link(0).unwrap();
+
+            assert_eq!(bus.peek_reg(pub_fabric::BRIDGE_XMAC1_TX_SHORT_BYTENUM), 17);
+            assert_eq!(bus.peek_reg(pub_fabric::BRIDGE_XMAC1_RX_SHORT_BYTENUM), 21);
+            assert_eq!(
+                bus.peek_reg(top::REG_XMAC_ERR_MASK1) & top::XMAC_ERR_MASK1_INIT_BITS,
+                top::XMAC_ERR_MASK1_INIT_BITS
+            );
+
+            let ops = bus.ops();
+            for forbidden in [
+                top::REG_PON_IRQ_MASK,
+                top::REG_PON_IRQ_STA,
+                top::REG_OLT_LED0,
+                top::REG_OLT_LED1,
+                pub_fabric::PUB_IRAM_SOFT_RSTB,
+                pub_fabric::PUB_MMCT_MPMG_CLK_GATE_EN,
+                pub_fabric::PUB_URSM_CLK_GATE_EN,
+                greg::EPON_GPON_CFG,
+            ] {
+                assert!(
+                    !ops.iter().any(|op| matches!(op, BusOp::Write { addr, .. } if *addr == forbidden)),
+                    "EPON ({family:?}) init 不应写入寄存器 0x{forbidden:06x}"
+                );
+            }
+        }
+
+        let bus = Arc::new(InMemoryBus::new_zx279201());
+        bus.seed_reg(top::REG_CHIP_ID, 0xffff_ffff);
+        let hal = EponMacHal::new(bus, PonFamily::Epon1G).unwrap();
+        assert!(matches!(hal.init_link(0), Err(OltError::Bus(_))));
     }
 }
