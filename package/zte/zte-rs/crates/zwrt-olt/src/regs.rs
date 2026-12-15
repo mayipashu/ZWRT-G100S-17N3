@@ -105,6 +105,14 @@ pub mod top {
     pub const REG_GPIO_IN: u32 = 0x00003c;
     pub const REG_CHIP_ID: u32 = 0x00004c;
 
+    /// ZX279201 GPIO6 active-low UX3326S reset (`RST_N`):
+    /// BIT6 = output data (1 = released/active, 0 = held in reset),
+    /// BIT22 = direction (0 = output, 1 = input).
+    pub const GPIO6_UX3326_PIN: u32 = 6;
+    pub const GPIO6_UX3326_RST_N_BIT: u32 = 1 << 6;
+    pub const GPIO6_UX3326_DIR_BIT: u32 = 1 << (16 + 6);
+    pub const GPIO6_UX3326_MASK: u32 = GPIO6_UX3326_DIR_BIT | GPIO6_UX3326_RST_N_BIT;
+
     /// Expected upper 16 bits (`val >> 16`) of `REG_CHIP_ID` for ZX279201 silicon.
     pub const CHIP_ID_ZX279201: u16 = 0x201d;
 
@@ -121,7 +129,8 @@ pub mod top {
     pub const SERDES_CTRL_RESET: u32 = 0x0020_0100;
     pub const SERDES_CTRL_ENABLE: u32 = 0x0020_0101;
 
-    /// XMAC0/1 inner-port error monitors.
+    /// XMAC0/1 inner-port link & error monitors.
+    pub const REG_INNER_LINK: u32 = 0x0b0021;
     pub const REG_XMAC_ERR_MASK1: u32 = 0x0b0035;
     pub const REG_XMAC1_ERR: u32 = 0x0b0036;
 }
@@ -292,7 +301,18 @@ pub mod greg {
     pub const XGPON_SEL_GPON_SYM_SEL: u32 = 1 << 10;
     pub const XGPON_SEL_PONMAC_RX_EN: u32 = 1 << 24;
 
+    /// Rogue ONU continuous-laser detector configuration (`0x030055`):
+    /// write `0x0` so `sd_test_en` (BIT31) does not hijack OPT_SD during GPON registration.
+    pub const ROGUE_CFG0: u32 = 0x030055;
+    pub const ROGUE_CFG0_SAFE_DEFAULT: u32 = 0x0000_0000;
+    pub const ROGUE_RESULT: u32 = 0x030058;
+
+    /// Giant frame enable (`0x030064`).
+    pub const GIANT_FRAME_EN: u32 = 0x030064;
+
+    /// Optical control configuration (`0x030065`): BIT3=tdm_opt_sel, BIT2=opt_txdis_pol.
     pub const OPT_CTRL_CFG: u32 = 0x030065;
+    pub const OPT_CTRL_CFG_GPON_VERIFIED: u32 = 0x0000_000b;
     pub const PONMAC_CLK_GATING_CTRL: u32 = 0x030074;
 
     /// `pon_greg` indirect sub-table IDs.
@@ -398,21 +418,26 @@ pub mod gpon {
     pub const GURX_UPPPFDTS: u32 = 0x03022c;
     pub const GURX_PON_POWER: u32 = 0x03022d;
     pub const GURX_PLM_CRC_FIL_EN: u32 = 0x03022f;
+    pub const GURX_PLOAMU_ERR: u32 = 0x030233;
+    pub const GURX_PLOAMU_OK: u32 = 0x030234;
+    pub const GURX_INIT_DONE: u32 = 0x030236;
     pub const GURX_PON_201: u32 = 0x030251;
     pub const GURX_OPT_RSTCFG: u32 = 0x030290;
     pub const GURX_BCDR_HARD_RSTCFG: u32 = 0x030291;
     pub const GURX_BCDR_HARD_SETCFG: u32 = 0x030292;
+    pub const GURX_UGTC_PLOAM_CNT: u32 = 0x0302a2;
     pub const GURX_AES_SM4: u32 = 0x0302bc;
 
-    /// Verified ZX279201 Stage C golden GPON GURX values.
-    pub const GURX_DELCFG_DEFAULT: u32 = (1 << 29) | (3 << 26) | (3 << 24) | 0x00ab_5983;
-    pub const GURX_WINCFG_DEFAULT: u32 = 0x301d_211d;
-    pub const GURX_PONRST_DEFAULT: u32 = 0xa62e_9939;
+    /// Live-verified ZX279201 GPON GURX golden register values.
+    pub const GURX_TRDIS_DEFAULT: u32 = 0x1a00_0000;
+    pub const GURX_DELCFG_DEFAULT: u32 = 0x0fab_5983;
+    pub const GURX_WINCFG_DEFAULT: u32 = 0x2f29_ffff;
+    pub const GURX_PONRST_DEFAULT: u32 = 0x9022_8300;
     pub const GURX_OPT_RSTCFG_DEFAULT: u32 = 0x000d_0039;
     pub const GURX_BCDR_HARD_RSTCFG_DEFAULT: u32 = 0x0000_142e;
     pub const GURX_BCDR_HARD_SETCFG_DEFAULT: u32 = 0x0000_1430;
     pub const GURX_ALARMCFG_DEFAULT: u32 = (3 << 8) | (4 << 4) | 4;
-    pub const GURX_RXCFG_DEFAULT: u32 = (1 << 7) | (1 << 3) | (1 << 2) | (1 << 1);
+    pub const GURX_RXCFG_DEFAULT: u32 = 0x0000_10ee;
 
     // GURX indirect sub-table IDs
     pub const SUB_GURX_ONU_INFO: u8 = 0;
@@ -435,13 +460,26 @@ pub mod gpon {
     /// Base GPON TX framing bits (`tx_bit_order=1, aesen=1, scren=1` = `0x34`).
     pub const GDTX_TX_CFG_BASE: u32 =
         GDTX_TX_CFG_BIT_ORDER | GDTX_TX_CFG_AESEN | GDTX_TX_CFG_SCREN;
+    /// Live-verified GPON downstream laser-ON register value (`0x36`: `txen=1, pondis_soft=0`).
+    pub const GDTX_TX_CFG_LASER_ON: u32 = GDTX_TX_CFG_BASE | GDTX_TX_CFG_TXEN;
+    /// Live-verified GPON downstream laser-OFF register value (`0x35`: `BIT0=1, BIT1=0`).
+    pub const GDTX_TX_CFG_LASER_OFF: u32 = GDTX_TX_CFG_BASE | GDTX_TX_CFG_PONDIS_SOFT;
 
+    pub const GDTX_SUPERCNT: u32 = 0x030401;
+    pub const GDTX_TX_STA: u32 = 0x030403;
+    pub const GDTX_PSYNC_CFG: u32 = 0x030410;
+    /// ITU-T G.984.3 GPON downstream physical synchronization pattern (`0xb6ab31e0`).
+    pub const GDTX_PSYNC_CFG_DEFAULT: u32 = 0xb6ab_31e0;
     pub const GDTX_IDLE_LEVEL: u32 = 0x030413;
     pub const GDTX_IDLE_LEVEL_DEFAULT: u32 = 0x00c0_0080;
+    pub const GDTX_PONDIS_HWSEL: u32 = 0x030416;
     pub const GDTX_DPLM_CTL: u32 = 0x0304a0;
+    /// Verified 3x PLOAMd burst control word (`[2:1]=3` send 3x, `BIT0=1` trigger -> `0x07`).
+    pub const GDTX_DPLM_CTL_SEND_3X: u32 = 0x0000_0007;
     pub const GDTX_DPLM_DATA0: u32 = 0x0304a1;
     pub const GDTX_DPLM_DATA1: u32 = 0x0304a2;
     pub const GDTX_DPLM_DATA2: u32 = 0x0304a3;
+    pub const GDTX_DPLM_STA: u32 = 0x0304a4;
     pub const GDTX_DESP_IN_FIFO_GAP: u32 = 0x0304ec;
     pub const GDTX_DESP_IN_FIFO_GAP_DEFAULT: u32 = 0x15;
 
@@ -457,7 +495,10 @@ pub mod gpon {
     pub const TDBA_CYCMAPB_G: u32 = 0x030a42;
     pub const TDBA_CYCMAPB_XG: u32 = 0x030a43;
     pub const TDBA_CBAC: u32 = 0x030a44; // cbardy_g[16], cbardy_xg[15], swovr[8], cbae[0]
+    pub const TDBA_CBAC_SWOVR_EN: u32 = 0x0001_0101;
     pub const TDBA_TMCTRL: u32 = 0x030a45; // timer_cnt[31:17], tmrsel[1], tmren[0]
+    pub const TDBA_TMCTRL_RST: u32 = 0x0002_0000;
+    pub const TDBA_TMCTRL_EN: u32 = 0x0002_0001;
     pub const TDBA_CBAS: u32 = 0x030a80; // actmap[16] (0=MapA, 1=MapB)
     pub const TDBA_SYM_GPON_CFG: u32 = 0x030a8c; // sym_mode_sel[1], mix_mode_en[0]
     pub const TDBA_ACCESS1: u32 = 0x030ac0;

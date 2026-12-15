@@ -85,6 +85,9 @@ class MiniOltTests(unittest.TestCase):
         ioctl_fn = extract_func(src, 'static long zx201_miniolt_ioctl(')
         self.assertIn('reg == ZX201_REG_GPON_DTX_TX_CFG && !zx201_laser_allowed', ioctl_fn)
         self.assertIn('wval |= ZX201_GPON_DTX_PONDIS_SOFT;', ioctl_fn)
+        self.assertIn('reg == ZX201_REG_GPIO_DIR_OUT', ioctl_fn)
+        self.assertIn('regmap_update_bits(zx201_miniolt_map, reg, mask', ioctl_fn)
+        self.assertIn('ZX201_GPIO_BOB_CHIP_RESET', ioctl_fn)
 
         status_fn = extract_func(src, 'static ssize_t fttr_status_show(')
         self.assertIn('unsigned int tx_dis_reg = ZX201_MINIOLT_TX_DIS_BIT;', status_fn)
@@ -113,6 +116,7 @@ typedef uint32_t u32;
 #define ZX201_REG_OLT_LED0 0x000007U
 #define ZX201_REG_OLT_LED1 0x000008U
 #define ZX201_REG_OPTICAL_STATE 0x00000aU
+#define ZX201_REG_GPIO_DIR_OUT 0x000038U
 #define ZX201_REG_MINIOLT_TX_DIS 0x004400U
 #define ZX201_MINIOLT_TX_DIS_BIT BIT(0)
 #define ZX201_REG_GPON_OPT_CTRL_CFG 0x030065U
@@ -154,22 +158,28 @@ int main(void)
     assert(zx201_miniolt_reg_allowed(0x0b0036U, false));
     assert(zx201_miniolt_reg_allowed(0x09081cU, false));
     assert(zx201_miniolt_reg_allowed(0x0a09a0U, false));
-    /* RW allowed (0x030400 bit 0 masked in ioctl when !zx201_laser_allowed) */
+    /* RW allowed (0x030400 bit 0 masked when !zx201_laser_allowed; 0x000038 masked to GPIO6) */
     assert(zx201_miniolt_reg_allowed(0x000003U, true));
     assert(zx201_miniolt_reg_allowed(0x000004U, true));
     assert(zx201_miniolt_reg_allowed(0x000007U, true));
     assert(zx201_miniolt_reg_allowed(0x000008U, true));
+    assert(zx201_miniolt_reg_allowed(0x000038U, false));
+    assert(zx201_miniolt_reg_allowed(0x000038U, true));
     assert(zx201_miniolt_reg_allowed(0x030000U, true));
+    assert(zx201_miniolt_reg_allowed(0x030055U, true));
     assert(zx201_miniolt_reg_allowed(0x030065U, true));
+    assert(zx201_miniolt_reg_allowed(0x030221U, true));
+    assert(zx201_miniolt_reg_allowed(0x030225U, true));
     assert(zx201_miniolt_reg_allowed(0x030400U, true));
+    assert(zx201_miniolt_reg_allowed(0x030410U, true));
+    assert(zx201_miniolt_reg_allowed(0x0304a0U, true));
     assert(zx201_miniolt_reg_allowed(0x04032eU, true));
     assert(zx201_miniolt_reg_allowed(0x050000U, true));
-    /* Strictly DENIED writes (legacy TXDisable, GPIO, PON/CPU/RJ45 SerDes, XMAC ctrl) */
+    /* Strictly DENIED writes (legacy TXDisable, GPIO_IN, PON/CPU/RJ45 SerDes, XMAC ctrl) */
     assert(!zx201_miniolt_reg_allowed(0x060100U, true));
     assert(!zx201_miniolt_reg_allowed(0x000005U, true));
     assert(!zx201_miniolt_reg_allowed(0x004400U, true));
-    assert(!zx201_miniolt_reg_allowed(0x000038U, false));
-    assert(!zx201_miniolt_reg_allowed(0x000038U, true));
+    assert(!zx201_miniolt_reg_allowed(0x00003cU, false));
     assert(!zx201_miniolt_reg_allowed(0x00003cU, true));
     assert(!zx201_miniolt_reg_allowed(0x070000U, true));
     assert(!zx201_miniolt_reg_allowed(0x080000U, true));

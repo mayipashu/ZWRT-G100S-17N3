@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use crate::hal::{OltError, Result};
 use crate::regs::{self, gpon, top, xgpon, IndirBase};
 
-/// `/dev/peripheral` SPI ioctl command numbers (verified against kernel patch 765 & `xpondrv`).
+/// `/dev/peripheral` SPI ioctl command numbers for ZX279201 companion register access.
 pub const ZX201_IOC_READ: u32 = 0x35;
 pub const ZX201_IOC_WRITE: u32 = 0x36;
 pub const ZX201_IOC_READ1: u32 = 0x37;
@@ -133,6 +133,7 @@ pub const fn is_kernel_ioctl_allowed(reg: u32, write: bool) -> bool {
         || reg == top::REG_PON_IRQ_STA
         || reg == top::REG_OLT_LED0
         || reg == top::REG_OLT_LED1
+        || reg == top::REG_GPIO_DIR_OUT
     {
         return true;
     }
@@ -315,12 +316,32 @@ mod linux_ffi {
     use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
 
     pub const O_RDONLY: c_int = 0;
+    pub const O_RDWR: c_int = 2;
     pub const O_SYNC: c_int = 0o4010000;
     pub const O_CLOEXEC: c_int = 0o2000000;
     pub const AF_PACKET: c_int = 17;
     pub const SOCK_RAW: c_int = 3;
     pub const ETH_P_ALL: u16 = 0x0003;
+    pub const I2C_SLAVE: c_ulong = 0x0703;
+    pub const I2C_RDWR: c_ulong = 0x0707;
+    pub const I2C_M_RD: u16 = 0x0001;
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct I2cMsg {
+        pub addr: u16,
+        pub flags: u16,
+        pub len: u16,
+        pub buf: *mut u8,
+    }
+
+    #[repr(C)]
+    pub struct I2cRdwrIoctlData {
+        pub msgs: *mut I2cMsg,
+        pub nmsgs: u32,
+    }
+
+    #[allow(non_camel_case_types)]
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     pub struct sockaddr_ll {
@@ -336,6 +357,8 @@ mod linux_ffi {
     extern "C" {
         pub fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
         pub fn close(fd: c_int) -> c_int;
+        pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
         pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
         pub fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
         pub fn bind(fd: c_int, addr: *const c_void, len: u32) -> c_int;
@@ -358,18 +381,117 @@ mod linux_ffi {
         pub fn if_nametoindex(ifname: *const c_char) -> c_uint;
     }
 
-    pub fn open_dev(path: &Path) -> io::Result<c_int> {
+    pub fn open_dev_flags(path: &Path, flags: c_int) -> io::Result<c_int> {
         let s = path
             .to_str()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
         let c = CString::new(s)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interior NUL"))?;
-        let fd = unsafe { open(c.as_ptr(), O_RDONLY | O_SYNC | O_CLOEXEC, 0) };
+        let fd = unsafe { open(c.as_ptr(), flags, 0) };
         if fd < 0 {
             Err(io::Error::last_os_error())
         } else {
             Ok(fd)
         }
+    }
+
+    pub fn open_dev(path: &Path) -> io::Result<c_int> {
+        open_dev_flags(path, O_RDONLY | O_SYNC | O_CLOEXEC)
+    }
+
+    pub fn do_i2c_read_reg(path: &Path, addr: u16, reg: u8) -> io::Result<u8> {
+        let fd = open_dev_flags(path, O_RDWR | O_CLOEXEC)?;
+        let mut reg_buf = [reg];
+        let mut val_buf = [0u8];
+        let mut msgs = [
+            I2cMsg {
+                addr,
+                flags: 0,
+                len: 1,
+                buf: reg_buf.as_mut_ptr(),
+            },
+            I2cMsg {
+                addr,
+                flags: I2C_M_RD,
+                len: 1,
+                buf: val_buf.as_mut_ptr(),
+            },
+        ];
+        let mut data = I2cRdwrIoctlData {
+            msgs: msgs.as_mut_ptr(),
+            nmsgs: 2,
+        };
+        let rc = unsafe { ioctl(fd, I2C_RDWR, &mut data as *mut I2cRdwrIoctlData) };
+        let res = if rc >= 0 {
+            Ok(val_buf[0])
+        } else {
+            let err = io::Error::last_os_error();
+            // Fallback to I2C_SLAVE + write/read on adapters without I2C_RDWR support.
+            if matches!(err.raw_os_error(), Some(25) | Some(95)) {
+                let s_rc = unsafe { ioctl(fd, I2C_SLAVE, addr as c_ulong) };
+                if s_rc < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    let wn = unsafe { write(fd, reg_buf.as_ptr() as *const c_void, 1) };
+                    if wn != 1 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        let rn = unsafe { read(fd, val_buf.as_mut_ptr() as *mut c_void, 1) };
+                        if rn != 1 {
+                            Err(io::Error::last_os_error())
+                        } else {
+                            Ok(val_buf[0])
+                        }
+                    }
+                }
+            } else {
+                Err(err)
+            }
+        };
+        unsafe {
+            close(fd);
+        }
+        res
+    }
+
+    pub fn do_i2c_write_reg(path: &Path, addr: u16, reg: u8, val: u8) -> io::Result<()> {
+        let fd = open_dev_flags(path, O_RDWR | O_CLOEXEC)?;
+        let mut buf = [reg, val];
+        let mut msg = I2cMsg {
+            addr,
+            flags: 0,
+            len: 2,
+            buf: buf.as_mut_ptr(),
+        };
+        let mut data = I2cRdwrIoctlData {
+            msgs: &mut msg as *mut I2cMsg,
+            nmsgs: 1,
+        };
+        let rc = unsafe { ioctl(fd, I2C_RDWR, &mut data as *mut I2cRdwrIoctlData) };
+        let res = if rc >= 0 {
+            Ok(())
+        } else {
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(25) | Some(95)) {
+                let s_rc = unsafe { ioctl(fd, I2C_SLAVE, addr as c_ulong) };
+                if s_rc < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    let wn = unsafe { write(fd, buf.as_ptr() as *const c_void, 2) };
+                    if wn != 2 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                }
+            } else {
+                Err(err)
+            }
+        };
+        unsafe {
+            close(fd);
+        }
+        res
     }
 
     pub fn do_spi_ioctl(path: &Path, cmd: u32, req: &mut super::Zx201SpiRequest) -> io::Result<()> {
@@ -493,7 +615,7 @@ impl Zx279201Bus for LinuxSpiBus {
         if spi_word_addr == top::REG_GUARDED_NOOP_WRITE {
             return Ok(());
         }
-        // Fail-safe mirror of kernel 765 interlock before sending over SPI:
+        // Fail-safe mirror of the kernel dual-register laser interlock before sending over SPI:
         if !self.is_laser_allowed() {
             if spi_word_addr == gpon::GDTX_TX_CFG {
                 val |= gpon::GDTX_TX_CFG_PONDIS_SOFT;
@@ -605,7 +727,7 @@ struct InMemoryState {
 ///   bit-28 vs bit-29 read flag, and 9-bit PUB URSM `mem_id`)
 /// - GPON TDBA & XG-PON ODBA Ping-Pong BWmap switching (`cbac.swovr` -> toggles `cbas.actmap`)
 /// - GPON & XG-PON SPI PLOAMd/PLOAMu FIFOs
-/// - Kernel 765 dual-register laser safety interlock (`0x004400` + `0x030400`)
+/// - Dual-register laser safety interlock (`0x004400` + `0x030400`) & GPIO6 reset masking
 pub struct InMemoryBus {
     state: Mutex<InMemoryState>,
     laser_allowed: AtomicBool,
@@ -627,7 +749,10 @@ impl InMemoryBus {
         st.regs.insert(top::REG_INIT_STA, 0x0000_0015);
         st.regs.insert(top::REG_SERDES_RST_STATE, 0x0000_0003);
         st.regs.insert(top::REG_OPTICAL_STATE, 0x0000_0000);
-        // Fail-safe boot defaults matching kernel patch 765: both laser TXDisable bits = 1
+        // Active-low UX3326S GPIO6 reset held LOW on cold boot; inner link up.
+        st.regs.insert(top::REG_GPIO_DIR_OUT, 0x0000_0000);
+        st.regs.insert(top::REG_INNER_LINK, 0x0000_0003);
+        // Fail-safe boot defaults: all laser TXDisable bits = 1
         st.regs.insert(top::REG_MINIOLT_TX_DIS, top::MINIOLT_TX_DIS_BIT);
         st.regs.insert(gpon::GDTX_TX_CFG, gpon::GDTX_TX_CFG_PONDIS_SOFT);
         st.regs.insert(xgpon::XGDTX_TX_CFG, xgpon::XGDTX_TX_CFG_PONDIS);
@@ -1008,6 +1133,18 @@ impl Zx279201Bus for InMemoryBus {
         if spi_word_addr == top::REG_GUARDED_NOOP_WRITE {
             return Ok(());
         }
+        if spi_word_addr == top::REG_GPIO_DIR_OUT {
+            // Mirror kernel GPIO6-only mask: clear BIT22 (output) and update BIT6 (RST_N).
+            let mut st = self.state.lock().unwrap();
+            let cur = st.regs.get(&spi_word_addr).copied().unwrap_or(0);
+            let next = (cur & !top::GPIO6_UX3326_MASK) | (val & top::GPIO6_UX3326_RST_N_BIT);
+            st.regs.insert(spi_word_addr, next);
+            st.ops.push(BusOp::Write {
+                addr: spi_word_addr,
+                val: next,
+            });
+            return Ok(());
+        }
         if self.enforce_interlock_mask.load(Ordering::SeqCst) && !self.is_laser_allowed() {
             if spi_word_addr == gpon::GDTX_TX_CFG {
                 val |= gpon::GDTX_TX_CFG_PONDIS_SOFT;
@@ -1384,25 +1521,381 @@ impl FttrGemTable {
 }
 
 // ============================================================================
-// RAII Dual-Register Laser Safety Interlock Guard (`0x004400` + `0x030400`)
+// UX3326S BOSA I2C Bus Abstraction (Linux `/dev/i2c-*` + Offline Mock Model)
+// ============================================================================
+
+/// Live-verified 7-bit I2C slave address of the UX3326S BOSA transceiver (`0x60`).
+pub const UX3326_I2C_ADDR: u16 = 0x60;
+
+/// Device-tree fallback paths for resolving `zte,fttr-i2c` across ZX279133 & ZX279132 boards.
+pub const UX3326_DT_FALLBACK_PATHS: &[&str] = &[
+    "/sys/firmware/devicetree/base/soc/spi@14f05000/ethernet-switch@0/zte,fttr-i2c",
+    "/proc/device-tree/soc/spi@14f05000/ethernet-switch@0/zte,fttr-i2c",
+    "/sys/firmware/devicetree/base/soc/ssp@14f05000/ethernet-switch@0/zte,fttr-i2c",
+    "/proc/device-tree/soc/ssp@14f05000/ethernet-switch@0/zte,fttr-i2c",
+    "/sys/firmware/devicetree/base/soc/spi@10e06000/ethernet-switch@0/zte,fttr-i2c",
+    "/proc/device-tree/soc/spi@10e06000/ethernet-switch@0/zte,fttr-i2c",
+    "/proc/device-tree/soc/ssp@10e06000/ethernet-switch@0/zte,fttr-i2c",
+];
+
+/// Abstract I2C register bus for the UX3326S BOSA optical transceiver (`addr = 0x60`).
+pub trait Ux3326I2cBus: Send + Sync {
+    /// Reads a single 8-bit register from 7-bit I2C slave `addr`.
+    fn read_reg(&self, addr: u16, reg: u8) -> Result<u8>;
+
+    /// Writes a single 8-bit register to 7-bit I2C slave `addr`.
+    fn write_reg(&self, addr: u16, reg: u8, val: u8) -> Result<()>;
+
+    /// Reads a big-endian 16-bit ADC value from consecutive registers `(reg_hi, reg_hi + 1)`.
+    fn read_be16(&self, addr: u16, reg_hi: u8) -> Result<u16> {
+        let hi = self.read_reg(addr, reg_hi)?;
+        let lo = self.read_reg(addr, reg_hi.wrapping_add(1))?;
+        Ok(u16::from_be_bytes([hi, lo]))
+    }
+
+    /// Human-readable bus identifier for diagnostics.
+    fn bus_label(&self) -> String {
+        String::from("i2c")
+    }
+}
+
+fn read_be32_file(path: &Path) -> Option<u32> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() < 4 {
+        return None;
+    }
+    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Resolves the Linux I2C bus number bound to `zte,fttr-i2c` via sysfs/device-tree phandles.
+pub fn discover_ux3326_i2c_bus() -> Option<u32> {
+    let fallbacks: Vec<&Path> = UX3326_DT_FALLBACK_PATHS.iter().map(Path::new).collect();
+    discover_ux3326_i2c_bus_in(
+        Path::new("/sys/bus/spi/devices"),
+        Path::new("/sys/bus/i2c/devices"),
+        &fallbacks,
+    )
+}
+
+/// Testable phandle resolver matching `zte,fttr-i2c` against `i2c-<N>/of_node/phandle`.
+pub fn discover_ux3326_i2c_bus_in(
+    spi_devices_dir: &Path,
+    i2c_devices_dir: &Path,
+    fallback_dt_paths: &[&Path],
+) -> Option<u32> {
+    let mut target_phandle: Option<u32> = None;
+
+    if let Ok(entries) = fs::read_dir(spi_devices_dir) {
+        let mut names: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        names.sort();
+        for dev_dir in names {
+            let prop = dev_dir.join("of_node").join("zte,fttr-i2c");
+            if let Some(ph) = read_be32_file(&prop) {
+                if ph != 0 {
+                    target_phandle = Some(ph);
+                    break;
+                }
+            }
+        }
+    }
+
+    if target_phandle.is_none() {
+        for path in fallback_dt_paths {
+            if let Some(ph) = read_be32_file(path) {
+                if ph != 0 {
+                    target_phandle = Some(ph);
+                    break;
+                }
+            }
+        }
+    }
+
+    let want_ph = target_phandle?;
+    let entries = fs::read_dir(i2c_devices_dir).ok()?;
+    let mut devs: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let Some(num_str) = name.strip_prefix("i2c-") else {
+            continue;
+        };
+        if let Ok(bus_num) = num_str.parse::<u32>() {
+            devs.push((bus_num, entry.path()));
+        }
+    }
+    devs.sort_by_key(|(n, _)| *n);
+    for (bus_num, dev_dir) in devs {
+        let ph_path = dev_dir.join("of_node").join("phandle");
+        if read_be32_file(&ph_path) == Some(want_ph) {
+            return Some(bus_num);
+        }
+    }
+    None
+}
+
+/// Real Linux `/dev/i2c-*` bus talking to UX3326S via `I2C_RDWR` (with `I2C_SLAVE` fallback).
+pub struct LinuxUx3326I2c {
+    dev_path: PathBuf,
+    io_lock: Mutex<()>,
+}
+
+impl LinuxUx3326I2c {
+    pub fn new(dev_path: impl Into<PathBuf>) -> Self {
+        Self {
+            dev_path: dev_path.into(),
+            io_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn from_bus_num(bus_num: u32) -> Self {
+        Self::new(format!("/dev/i2c-{bus_num}"))
+    }
+
+    pub fn discover() -> Option<Self> {
+        discover_ux3326_i2c_bus().map(Self::from_bus_num)
+    }
+
+    pub fn dev_path(&self) -> &Path {
+        &self.dev_path
+    }
+}
+
+impl Ux3326I2cBus for LinuxUx3326I2c {
+    #[cfg(target_os = "linux")]
+    fn read_reg(&self, addr: u16, reg: u8) -> Result<u8> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| OltError::Bus("I2C 总线互斥锁异常".to_string()))?;
+        linux_ffi::do_i2c_read_reg(&self.dev_path, addr, reg).map_err(|e| {
+            OltError::Bus(format!(
+                "I2C 读取 {} @0x{addr:02x} reg 0x{reg:02x} 失败: {e}",
+                self.dev_path.display()
+            ))
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read_reg(&self, addr: u16, reg: u8) -> Result<u8> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| OltError::Bus("I2C 总线互斥锁异常".to_string()))?;
+        Err(OltError::Io(format!(
+            "当前宿主机非 Linux 环境，无法读取 {} @0x{addr:02x} reg 0x{reg:02x}",
+            self.dev_path.display()
+        )))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_reg(&self, addr: u16, reg: u8, val: u8) -> Result<()> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| OltError::Bus("I2C 总线互斥锁异常".to_string()))?;
+        linux_ffi::do_i2c_write_reg(&self.dev_path, addr, reg, val).map_err(|e| {
+            OltError::Bus(format!(
+                "I2C 写入 {} @0x{addr:02x} reg 0x{reg:02x}=0x{val:02x} 失败: {e}",
+                self.dev_path.display()
+            ))
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn write_reg(&self, addr: u16, reg: u8, val: u8) -> Result<()> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| OltError::Bus("I2C 总线互斥锁异常".to_string()))?;
+        Err(OltError::Io(format!(
+            "当前宿主机非 Linux 环境，无法写入 {} @0x{addr:02x} reg 0x{reg:02x}=0x{val:02x}",
+            self.dev_path.display()
+        )))
+    }
+
+    fn bus_label(&self) -> String {
+        self.dev_path.display().to_string()
+    }
+}
+
+#[derive(Debug)]
+struct MockUx3326State {
+    expected_addr: u16,
+    regs: [u8; 256],
+    stuck_regs: HashMap<u8, u8>,
+    nack_all: bool,
+    writes: Vec<(u16, u8, u8)>,
+}
+
+/// Deterministic in-memory UX3326S I2C register model for offline unit tests.
+///
+/// Optionally couples to an [`InMemoryBus`] so pulling ZX279201 GPIO6 (`0x000038 BIT6`)
+/// low puts the mock transceiver in hardware reset (NACK + POR wipe of `0x00..0x27`).
+pub struct MockUx3326I2c {
+    state: Mutex<MockUx3326State>,
+    gpio_bus: Option<Arc<InMemoryBus>>,
+}
+
+impl Default for MockUx3326I2c {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockUx3326I2c {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(MockUx3326State {
+                expected_addr: UX3326_I2C_ADDR,
+                regs: [0u8; 256],
+                stuck_regs: HashMap::new(),
+                nack_all: false,
+                writes: Vec::new(),
+            }),
+            gpio_bus: None,
+        }
+    }
+
+    /// Creates a mock UX3326S coupled to `bus` GPIO6 (`0x000038 BIT6` active-low `RST_N`).
+    pub fn with_gpio6_bus(bus: Arc<InMemoryBus>) -> Self {
+        Self {
+            state: Mutex::new(MockUx3326State {
+                expected_addr: UX3326_I2C_ADDR,
+                regs: [0u8; 256],
+                stuck_regs: HashMap::new(),
+                nack_all: false,
+                writes: Vec::new(),
+            }),
+            gpio_bus: Some(bus),
+        }
+    }
+
+    /// Forces all I2C transfers to NACK (simulates missing/unpowered hardware).
+    pub fn set_nack_all(&self, nack: bool) {
+        self.state.lock().unwrap().nack_all = nack;
+    }
+
+    /// Seeds a single register directly into the mock bank.
+    pub fn seed_reg(&self, reg: u8, val: u8) {
+        self.state.lock().unwrap().regs[reg as usize] = val;
+    }
+
+    /// Seeds a big-endian 16-bit ADC value into `(reg_hi, reg_hi + 1)`.
+    pub fn seed_be16(&self, reg_hi: u8, val: u16) {
+        let [hi, lo] = val.to_be_bytes();
+        let mut st = self.state.lock().unwrap();
+        st.regs[reg_hi as usize] = hi;
+        st.regs[reg_hi.wrapping_add(1) as usize] = lo;
+    }
+
+    /// Injects a stuck register (writes are logged, but reads always return `stuck_val`).
+    pub fn inject_stuck_reg(&self, reg: u8, stuck_val: u8) {
+        self.state.lock().unwrap().stuck_regs.insert(reg, stuck_val);
+    }
+
+    /// Clears a previously injected stuck register fault.
+    pub fn clear_stuck_reg(&self, reg: u8) {
+        self.state.lock().unwrap().stuck_regs.remove(&reg);
+    }
+
+    /// Simulates a brown-out POR corruption on register `reg` (e.g. `0x02` or `0x08`).
+    pub fn inject_brownout(&self, reg: u8, corrupted_val: u8) {
+        self.state.lock().unwrap().regs[reg as usize] = corrupted_val;
+    }
+
+    /// Peeks a register value from the mock bank.
+    pub fn peek_reg(&self, reg: u8) -> u8 {
+        self.state.lock().unwrap().regs[reg as usize]
+    }
+
+    /// Returns all recorded `(addr, reg, val)` writes.
+    pub fn write_log(&self) -> Vec<(u16, u8, u8)> {
+        self.state.lock().unwrap().writes.clone()
+    }
+
+    /// Clears the recorded write log.
+    pub fn clear_write_log(&self) {
+        self.state.lock().unwrap().writes.clear();
+    }
+
+    fn sync_gpio6(&self, st: &mut MockUx3326State) -> Result<()> {
+        if st.nack_all {
+            return Err(OltError::Bus("模拟 I2C 无应答 (NACK)".to_string()));
+        }
+        if let Some(ref bus) = self.gpio_bus {
+            let high = (bus.peek_reg(top::REG_GPIO_DIR_OUT) & top::GPIO6_UX3326_RST_N_BIT) != 0;
+            if !high {
+                // Holding active-low RST_N LOW resets init block 0x00..0x27 and silences I2C.
+                st.regs[..0x28].fill(0);
+                return Err(OltError::Bus(
+                    "UX3326S GPIO6 处于低电平复位态，I2C 不可访问".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Ux3326I2cBus for MockUx3326I2c {
+    fn read_reg(&self, addr: u16, reg: u8) -> Result<u8> {
+        let mut st = self.state.lock().unwrap();
+        self.sync_gpio6(&mut st)?;
+        if addr != st.expected_addr {
+            return Err(OltError::Bus(format!(
+                "UX3326S I2C 地址不匹配: 访问 0x{addr:02x}，硬件实测地址为 0x{:02x}",
+                st.expected_addr
+            )));
+        }
+        if let Some(&stuck) = st.stuck_regs.get(&reg) {
+            return Ok(stuck);
+        }
+        Ok(st.regs[reg as usize])
+    }
+
+    fn write_reg(&self, addr: u16, reg: u8, val: u8) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        self.sync_gpio6(&mut st)?;
+        if addr != st.expected_addr {
+            return Err(OltError::Bus(format!(
+                "UX3326S I2C 地址不匹配: 访问 0x{addr:02x}，硬件实测地址为 0x{:02x}",
+                st.expected_addr
+            )));
+        }
+        st.writes.push((addr, reg, val));
+        st.regs[reg as usize] = val;
+        Ok(())
+    }
+
+    fn bus_label(&self) -> String {
+        String::from("mock-i2c-ux3326")
+    }
+}
+
+// ============================================================================
+// RAII Dual-Register + GPIO6 Laser Safety Interlock Guard
 // ============================================================================
 
 /// RAII laser safety guard enforcing the dual-register TXDisable interlock
-/// (`0x004400` bit 0 + `0x030400` bit 0, plus `0x030800` bit 0 for 10G modes).
+/// (`0x004400` bit 0 + `0x030400` bit 0, plus `0x030800` bit 0 for 10G modes)
+/// tightly bound with ZX279201 GPIO6 active-low UX3326S reset (`0x000038 BIT6`).
 ///
 /// On [`Drop`] (including unwind or early exit), this guard **unconditionally**
-/// forces the downstream optical laser OFF (`tx_disable=1`, `pondis_soft=1`,
-/// `pondis=1`) and clears `fttr_gem_list` when configured.
+/// forces the downstream optical laser OFF (`tx_disable=1`, `pondis_soft=1`/`txen=0`,
+/// `pondis=1`/`txen=0`), pulls `GPIO6` LOW (`BIT6=0`) to hold UX3326S in safe reset,
+/// and clears `fttr_gem_list` when configured.
 pub struct LaserSafetyGuard {
     bus: Arc<dyn Zx279201Bus>,
     pon: u8,
     fttr_ctrl_path: Option<PathBuf>,
     fttr_gem_list_path: Option<PathBuf>,
     laser_active: AtomicBool,
+    gpio6_released: AtomicBool,
 }
 
 impl LaserSafetyGuard {
-    /// Arms a new fail-safe guard and immediately asserts laser OFF before returning.
+    /// Arms a new fail-safe guard and immediately asserts laser OFF + GPIO6 reset LOW.
     pub fn arm(
         bus: Arc<dyn Zx279201Bus>,
         pon: u8,
@@ -1415,6 +1908,7 @@ impl LaserSafetyGuard {
             fttr_ctrl_path,
             fttr_gem_list_path,
             laser_active: AtomicBool::new(false),
+            gpio6_released: AtomicBool::new(false),
         };
         guard.assert_laser_off()?;
         Ok(guard)
@@ -1425,9 +1919,38 @@ impl LaserSafetyGuard {
         self.laser_active.load(Ordering::SeqCst)
     }
 
-    /// Unconditionally forces the downstream optical laser OFF across both registers and sysfs.
+    /// Returns whether GPIO6 active-low reset (`BIT6`) is currently released HIGH.
+    pub fn is_gpio6_released(&self) -> bool {
+        self.gpio6_released.load(Ordering::SeqCst)
+    }
+
+    /// Proactively releases ZX279201 GPIO6 (`0x000038 BIT6 = 1`, `BIT22 = 0`) if currently held low.
+    ///
+    /// Returns `Ok(true)` when GPIO6 transitioned `0 -> 1` (caller should allow chip settle time),
+    /// or `Ok(false)` if BIT6 was already HIGH (avoiding reset glitches on warm restart).
+    pub fn release_ux3326_reset(&self) -> Result<bool> {
+        let cur = self.bus.read32(top::REG_GPIO_DIR_OUT)?;
+        if (cur & top::GPIO6_UX3326_RST_N_BIT) != 0 {
+            self.gpio6_released.store(true, Ordering::SeqCst);
+            return Ok(false);
+        }
+        self.bus
+            .write32(top::REG_GPIO_DIR_OUT, top::GPIO6_UX3326_RST_N_BIT)?;
+        self.gpio6_released.store(true, Ordering::SeqCst);
+        Ok(true)
+    }
+
+    /// Pulls ZX279201 GPIO6 (`0x000038 BIT6 = 0`) LOW to force UX3326S into safe hardware reset.
+    pub fn assert_ux3326_reset_low(&self) -> Result<()> {
+        self.gpio6_released.store(false, Ordering::SeqCst);
+        self.bus.write32(top::REG_GPIO_DIR_OUT, 0)
+    }
+
+    /// Unconditionally forces the downstream optical laser OFF across GPON/10G MACs,
+    /// legacy sysfs control, AND ZX279201 GPIO6 hardware reset LOW (`0x000038 BIT6=0`).
     pub fn assert_laser_off(&self) -> Result<()> {
         self.laser_active.store(false, Ordering::SeqCst);
+        self.gpio6_released.store(false, Ordering::SeqCst);
 
         let mut first_err: Option<OltError> = None;
 
@@ -1439,13 +1962,28 @@ impl LaserSafetyGuard {
             }
         }
 
+        // GPON laser-off: BIT0=1 (pondis_soft), BIT1=0 (txen)
         let gpon_cfg = regs::pon_reg(gpon::GDTX_TX_CFG, self.pon);
-        if let Err(e) = self.bus.modify32(gpon_cfg, 0, gpon::GDTX_TX_CFG_PONDIS_SOFT) {
+        if let Err(e) = self.bus.modify32(
+            gpon_cfg,
+            gpon::GDTX_TX_CFG_TXEN,
+            gpon::GDTX_TX_CFG_PONDIS_SOFT,
+        ) {
             first_err.get_or_insert(e);
         }
 
+        // 10G laser-off: BIT0=1 (pondis), BIT1=0 (txen)
         let xg_cfg = regs::pon_reg(xgpon::XGDTX_TX_CFG, self.pon);
-        if let Err(e) = self.bus.modify32(xg_cfg, 0, xgpon::XGDTX_TX_CFG_PONDIS) {
+        if let Err(e) = self.bus.modify32(
+            xg_cfg,
+            xgpon::XGDTX_TX_CFG_TXEN,
+            xgpon::XGDTX_TX_CFG_PONDIS,
+        ) {
+            first_err.get_or_insert(e);
+        }
+
+        // Hardware UX3326S reset LOW: clear GPIO6 BIT6 (0x000038)
+        if let Err(e) = self.bus.write32(top::REG_GPIO_DIR_OUT, 0) {
             first_err.get_or_insert(e);
         }
 
@@ -1477,6 +2015,12 @@ impl LaserSafetyGuard {
             ));
         }
 
+        // Ensure UX3326S GPIO6 reset is released HIGH before permitting laser emission.
+        if let Err(e) = self.release_ux3326_reset() {
+            let _ = self.assert_laser_off();
+            return Err(e);
+        }
+
         // Verify legacy hardware TXDisable (0x004400 bit 0) is cleared before enabling MAC laser
         if let Some(ref ctrl) = self.fttr_ctrl_path {
             fs::write(ctrl, "tx_disable=0\n").map_err(|e| {
@@ -1500,7 +2044,7 @@ impl LaserSafetyGuard {
 
 impl Drop for LaserSafetyGuard {
     fn drop(&mut self) {
-        // Fail-safe invariant: unconditionally force laser OFF on drop/panic.
+        // Fail-safe invariant: unconditionally force laser OFF + GPIO6 reset LOW on drop/panic.
         let _ = self.assert_laser_off();
     }
 }
@@ -1652,13 +2196,89 @@ mod tests {
             assert_eq!(bus.peek_reg(gpon::GDTX_TX_CFG) & 1, 0);
         }
 
-        // Guard dropped -> laser MUST be forced OFF and GEM list cleared!
+        // Guard dropped -> laser MUST be forced OFF (BIT0=1, BIT1=0), GPIO6 reset LOW, and GEM list cleared!
         assert_eq!(fs::read_to_string(&tmp_ctrl).unwrap(), "tx_disable=1\n");
         assert_eq!(bus.peek_reg(gpon::GDTX_TX_CFG) & gpon::GDTX_TX_CFG_PONDIS_SOFT, 1);
+        assert_eq!(bus.peek_reg(gpon::GDTX_TX_CFG) & gpon::GDTX_TX_CFG_TXEN, 0);
         assert_eq!(bus.peek_reg(xgpon::XGDTX_TX_CFG) & xgpon::XGDTX_TX_CFG_PONDIS, 1);
+        assert_eq!(bus.peek_reg(xgpon::XGDTX_TX_CFG) & xgpon::XGDTX_TX_CFG_TXEN, 0);
+        assert_eq!(
+            bus.peek_reg(top::REG_GPIO_DIR_OUT) & top::GPIO6_UX3326_RST_N_BIT,
+            0
+        );
         assert_eq!(fs::read_to_string(&tmp_gems).unwrap(), "");
 
         let _ = fs::remove_file(&tmp_ctrl);
         let _ = fs::remove_file(&tmp_gems);
+    }
+
+    #[test]
+    fn gpio6_masked_allowlist_and_mock_i2c_reset_coupling() {
+        assert!(is_kernel_ioctl_allowed(top::REG_GPIO_DIR_OUT, false));
+        assert!(is_kernel_ioctl_allowed(top::REG_GPIO_DIR_OUT, true));
+        assert!(!is_kernel_ioctl_allowed(top::REG_GPIO_IN, true));
+        assert!(!is_kernel_ioctl_allowed(top::REG_MINIOLT_TX_DIS, true));
+
+        let bus = Arc::new(InMemoryBus::new_zx279201());
+        // Seed unrelated GPIO pins (bits 0..2 + bit 22 input dir) to verify GPIO6-only mask.
+        bus.seed_reg(top::REG_GPIO_DIR_OUT, 0x0040_0005);
+        let i2c = MockUx3326I2c::with_gpio6_bus(bus.clone());
+
+        // While GPIO6 BIT6 is LOW, UX3326S is in hardware reset -> I2C access fails.
+        assert!(i2c.read_reg(UX3326_I2C_ADDR, 0x00).is_err());
+
+        {
+            let guard = LaserSafetyGuard::arm(bus.clone(), 0, None, None).unwrap();
+            assert!(!guard.is_gpio6_released());
+            // Release GPIO6 HIGH -> transitions 0 -> 1, clears BIT22 (output), preserves bits 0..2.
+            assert!(guard.release_ux3326_reset().unwrap());
+            assert!(guard.is_gpio6_released());
+            assert_eq!(bus.peek_reg(top::REG_GPIO_DIR_OUT), 0x0000_0045);
+            // Second release is a no-op (returns false, no reset pulse).
+            assert!(!guard.release_ux3326_reset().unwrap());
+
+            // Now I2C @ 0x60 responds cleanly, while wrong slave address is rejected.
+            i2c.write_reg(UX3326_I2C_ADDR, 0x08, 0x5a).unwrap();
+            assert_eq!(i2c.read_reg(UX3326_I2C_ADDR, 0x08).unwrap(), 0x5a);
+            assert!(i2c.read_reg(0x50, 0x00).is_err());
+        }
+
+        // Guard dropped -> GPIO6 BIT6 pulled LOW (bits 0..2 preserved), I2C silenced again.
+        assert_eq!(bus.peek_reg(top::REG_GPIO_DIR_OUT), 0x0000_0005);
+        assert!(i2c.read_reg(UX3326_I2C_ADDR, 0x00).is_err());
+    }
+
+    #[test]
+    fn ux3326_dt_phandle_discovery_resolves_matching_i2c_bus() {
+        let root = std::env::temp_dir().join(format!(
+            "zwrt_olt_i2c_dt_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let spi_dir = root.join("spi");
+        let i2c_dir = root.join("i2c");
+        fs::create_dir_all(spi_dir.join("spi0.0/of_node")).unwrap();
+        fs::create_dir_all(i2c_dir.join("i2c-0/of_node")).unwrap();
+        fs::create_dir_all(i2c_dir.join("i2c-2/of_node")).unwrap();
+
+        fs::write(
+            spi_dir.join("spi0.0/of_node/zte,fttr-i2c"),
+            0x0000_0042u32.to_be_bytes(),
+        )
+        .unwrap();
+        fs::write(
+            i2c_dir.join("i2c-0/of_node/phandle"),
+            0x0000_0011u32.to_be_bytes(),
+        )
+        .unwrap();
+        fs::write(
+            i2c_dir.join("i2c-2/of_node/phandle"),
+            0x0000_0042u32.to_be_bytes(),
+        )
+        .unwrap();
+
+        let found = discover_ux3326_i2c_bus_in(&spi_dir, &i2c_dir, &[]);
+        assert_eq!(found, Some(2));
+        let _ = fs::remove_dir_all(&root);
     }
 }

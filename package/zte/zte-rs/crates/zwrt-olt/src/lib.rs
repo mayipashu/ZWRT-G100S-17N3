@@ -18,19 +18,68 @@ pub mod mock_ont;
 pub mod omci;
 pub mod policy;
 pub mod regs;
+pub mod ux3326;
 pub mod xgpon;
 
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use crate::bus::{LinuxSpiBus, MiniOltRawSocket, Zx279201Bus};
-use crate::daemon::{format_olt_error_zh, parse_pon_family, OltEngine};
+use crate::bus::{
+    LaserSafetyGuard, LinuxSpiBus, LinuxUx3326I2c, MiniOltRawSocket, Zx279201Bus,
+    DEFAULT_FTTR_GEM_LIST_PATH,
+};
+use crate::daemon::{
+    format_olt_error_zh, parse_cli_command, parse_pon_family, CliCommand, LinuxPonLedController,
+    OltEngine, PonLedController,
+};
 use crate::epon::EponMacHal;
 use crate::fabric::probe_chip;
 use crate::gpon::GponMacHal;
 use crate::hal::{OltError, PonFamily, PonMacHal, Result};
 use crate::omci::{decode_miniolt_rx_frame, encode_miniolt_tx_frame, OmciTransport};
 use crate::policy::{LinuxFttrSysfs, MonitoringPolicy, PolicyConfig};
+use crate::regs::{gpon as gpon_reg, top, xgpon as xgpon_reg};
+use crate::ux3326::{Ux3326Calibration, Ux3326Transceiver};
 use crate::xgpon::XgponMacHal;
+
+/// Process-wide async-signal-safe stop flag for `zwrt-olt serve` (`SIGTERM` / `SIGINT`).
+static SERVE_STOP_FLAG: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+mod unix_signals {
+    use std::os::raw::c_int;
+    use std::sync::atomic::Ordering;
+
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
+
+    extern "C" {
+        fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+    }
+
+    extern "C" fn handle_stop_signal(_sig: c_int) {
+        super::SERVE_STOP_FLAG.store(true, Ordering::SeqCst);
+    }
+
+    pub fn install_serve_stop_handlers() {
+        super::SERVE_STOP_FLAG.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = signal(SIGINT, handle_stop_signal);
+            let _ = signal(SIGTERM, handle_stop_signal);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod unix_signals {
+    use std::sync::atomic::Ordering;
+
+    pub fn install_serve_stop_handlers() {
+        super::SERVE_STOP_FLAG.store(false, Ordering::SeqCst);
+    }
+}
 
 /// 懒绑定 `mini-olt` (`0x0701`) 原始套接字的真实 Linux OMCI 传输实现。
 pub struct LinuxOmciTransport {
@@ -90,11 +139,17 @@ fn print_cli_help() {
          \x20 --mode <gpon|gpon-sym|xgpon|xgspon|epon-1g|epon-10g>  指定制式（默认 gpon）\n\
          \x20 --port <0..3>                                          指定 PON 端口（默认 0）\n\
          \x20 --spi-dev <路径>                                       SPI 设备路径（默认 /dev/peripheral）\n\
+         \x20 --i2c-dev <路径>                                       光模块 I2C 设备路径（默认自动发现）\n\
+         \x20 --cal-file <路径>                                      UX3326S 标定文件路径（默认自动搜索）\n\
          \x20 --omci-iface <网口>                                    OMCI 通道网口（默认 mini-olt）\n\
          \x20 --fttr-sysfs <目录>                                    FTTR 网口 sysfs 目录\n\
          子命令:\n\
          \x20 probe                                                  探测 ZX279201 芯片标识\n\
-         \x20 status                                                 输出当前 OLT 状态 JSON\n\
+         \x20 status                                                 输出当前 OLT 状态及光模块 JSON\n\
+         \x20 diag                                                   输出 UX3326S 光模块实时诊断 JSON\n\
+         \x20 laser-off                                              一次性安全关光并拉低 GPIO6 复位\n\
+         \x20 serve [--state-file 路径] [--policy transparent|surveillance] [--isolate on|off] [--enable-laser]\n\
+         \x20                                                        按需前台运行测距与监控服务（默认不驻留）\n\
          \x20 onus                                                   列出在线从光猫列表 JSON\n\
          \x20 discover                                               触发一次静默发现窗口\n\
          \x20 mode [制式]                                            查询或请求切换 PON 制式\n\
@@ -102,6 +157,64 @@ fn print_cli_help() {
          \x20 alarms [--all]                                         查询光衰/断纤/掉电告警\n\
          \x20 isolate [on|off|status]                                控制或查询 fttr0 客户端隔离"
     );
+}
+
+fn run_one_shot_laser_off(
+    linux_bus: &LinuxSpiBus,
+    pon_port: u8,
+    gem_list_path: &Path,
+    explicit_spi: bool,
+) -> i32 {
+    let mut hard_err: Option<String> = None;
+
+    if let Some(ctrl) = linux_bus.fttr_ctrl_path() {
+        if let Err(e) = fs::write(ctrl, "tx_disable=1\n") {
+            hard_err.get_or_insert_with(|| format!("写入内核关光控制节点失败: {e}"));
+        }
+    }
+
+    if linux_bus.dev_path().exists() || explicit_spi {
+        let gpon_cfg = regs::pon_reg(gpon_reg::GDTX_TX_CFG, pon_port);
+        if let Err(e) = linux_bus.modify32(
+            gpon_cfg,
+            gpon_reg::GDTX_TX_CFG_TXEN,
+            gpon_reg::GDTX_TX_CFG_PONDIS_SOFT,
+        ) {
+            hard_err.get_or_insert_with(|| format_olt_error_zh(&e));
+        }
+
+        let xg_cfg = regs::pon_reg(xgpon_reg::XGDTX_TX_CFG, pon_port);
+        if let Err(e) = linux_bus.modify32(
+            xg_cfg,
+            xgpon_reg::XGDTX_TX_CFG_TXEN,
+            xgpon_reg::XGDTX_TX_CFG_PONDIS,
+        ) {
+            hard_err.get_or_insert_with(|| format_olt_error_zh(&e));
+        }
+
+        if let Err(e) = linux_bus.write32(top::REG_GPIO_DIR_OUT, 0) {
+            hard_err.get_or_insert_with(|| format_olt_error_zh(&e));
+        }
+    }
+
+    if gem_list_path.exists() {
+        let _ = fs::write(gem_list_path, "");
+    }
+
+    let led = LinuxPonLedController::default();
+    if !led.is_muted() {
+        let _ = led.set_brightness(false);
+    }
+
+    if let Some(err) = hard_err {
+        eprintln!("{err}");
+        return 1;
+    }
+
+    println!(
+        "{{\"操作\":\"安全关光\",\"结果\":\"已完成\",\"下行激光已开启\":false,\"gpio6已释放\":false,\"说明\":\"已关闭下行激光器并将光模块硬件复位脚拉低\"}}"
+    );
+    0
 }
 
 /// 按需 CLI 主入口（0 常驻后台线程，既可供独立 `zwrt-olt` 调用也可复用为 `zte-core` 多调用子命令）。
@@ -113,6 +226,8 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut family = PonFamily::Gpon;
     let mut pon_port: u8 = 0;
     let mut spi_dev: Option<String> = None;
+    let mut i2c_dev: Option<String> = None;
+    let mut cal_file: Option<PathBuf> = None;
     let mut omci_iface = String::from("mini-olt");
     let mut fttr_sysfs: Option<String> = None;
     let mut sub_args: Vec<&str> = Vec::new();
@@ -160,6 +275,22 @@ pub fn run_cli(args: &[String]) -> i32 {
                 spi_dev = Some(val.clone());
                 i += 2;
             }
+            "--i2c-dev" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("参数错误: --i2c-dev 缺少设备路径");
+                    return 2;
+                };
+                i2c_dev = Some(val.clone());
+                i += 2;
+            }
+            "--cal-file" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("参数错误: --cal-file 缺少文件路径");
+                    return 2;
+                };
+                cal_file = Some(PathBuf::from(val));
+                i += 2;
+            }
             "--omci-iface" => {
                 let Some(val) = args.get(i + 1) else {
                     eprintln!("参数错误: --omci-iface 缺少网口名称");
@@ -183,10 +314,12 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     }
 
-    let bus: Arc<dyn Zx279201Bus> = match spi_dev {
-        Some(path) => Arc::new(LinuxSpiBus::new(path, None, None)),
-        None => Arc::new(LinuxSpiBus::open_default()),
-    };
+    let explicit_spi = spi_dev.is_some();
+    let linux_bus = Arc::new(match spi_dev {
+        Some(path) => LinuxSpiBus::new(path, None, None),
+        None => LinuxSpiBus::open_default(),
+    });
+    let bus: Arc<dyn Zx279201Bus> = linux_bus.clone();
 
     if sub_args.first().copied() == Some("probe") {
         return match probe_chip(bus.as_ref()) {
@@ -204,7 +337,27 @@ pub fn run_cli(args: &[String]) -> i32 {
         };
     }
 
-    let hal = match build_hal(bus, family) {
+    let gem_list_path = match fttr_sysfs {
+        Some(ref dir) => PathBuf::from(dir).join("fttr_gem_list"),
+        None => PathBuf::from(DEFAULT_FTTR_GEM_LIST_PATH),
+    };
+
+    if matches!(
+        sub_args.first().copied(),
+        Some("laser-off" | "laser_off" | "stop-hw")
+    ) {
+        return run_one_shot_laser_off(linux_bus.as_ref(), pon_port, &gem_list_path, explicit_spi);
+    }
+
+    let parsed_cmd = match parse_cli_command(&sub_args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{}", format_olt_error_zh(&e));
+            return 2;
+        }
+    };
+
+    let hal = match build_hal(bus.clone(), family) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("{}", format_olt_error_zh(&e));
@@ -221,7 +374,56 @@ pub fn run_cli(args: &[String]) -> i32 {
         hal,
         Box::new(LinuxOmciTransport::new(omci_iface)),
         policy,
-    );
+    )
+    .with_spi_bus(bus.clone());
+
+    let cal = match cal_file {
+        Some(ref path) => Ux3326Calibration::load_file(path).ok(),
+        None => Ux3326Calibration::load_default(),
+    };
+    let i2c_opt = match i2c_dev {
+        Some(path) => Some(LinuxUx3326I2c::new(path)),
+        None => LinuxUx3326I2c::discover(),
+    };
+    if let Some(i2c) = i2c_opt {
+        engine = engine.with_ux3326(Ux3326Transceiver::new(Arc::new(i2c), cal), Some(bus.clone()));
+    }
+
+    if let CliCommand::Serve(opts) = parsed_cmd {
+        unix_signals::install_serve_stop_handlers();
+
+        if opts.enable_laser {
+            if let Some(ctrl) = linux_bus.fttr_ctrl_path() {
+                if fs::write(ctrl, "enable=1\n").is_ok() {
+                    linux_bus.set_laser_allowed(true);
+                }
+            } else {
+                let _ = linux_bus.refresh_laser_allowed_from_sysfs();
+            }
+        }
+
+        let guard = match LaserSafetyGuard::arm(
+            bus.clone(),
+            pon_port,
+            linux_bus.fttr_ctrl_path().map(Path::to_path_buf),
+            Some(gem_list_path),
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("{}", format_olt_error_zh(&e));
+                return 1;
+            }
+        };
+        engine = engine.with_safety_guard(guard);
+
+        return match engine.run_serve_loop(&opts, &SERVE_STOP_FLAG, None) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{}", format_olt_error_zh(&e));
+                1
+            }
+        };
+    }
 
     match engine.execute_cli(&sub_args) {
         Ok(json) => {
@@ -292,16 +494,26 @@ mod integration_tests {
                     .unwrap();
             }
 
-            // Dropping LaserSafetyGuard must re-assert both GPON and 10G laser disable bits!
+            // Dropping LaserSafetyGuard must re-assert GPON/10G laser disable bits AND pull GPIO6 LOW!
             assert_eq!(
                 bus.peek_reg(crate::regs::gpon::GDTX_TX_CFG)
                     & crate::regs::gpon::GDTX_TX_CFG_PONDIS_SOFT,
                 1
             );
             assert_eq!(
+                bus.peek_reg(crate::regs::gpon::GDTX_TX_CFG)
+                    & crate::regs::gpon::GDTX_TX_CFG_TXEN,
+                0
+            );
+            assert_eq!(
                 bus.peek_reg(crate::regs::xgpon::XGDTX_TX_CFG)
                     & crate::regs::xgpon::XGDTX_TX_CFG_PONDIS,
                 1
+            );
+            assert_eq!(
+                bus.peek_reg(crate::regs::top::REG_GPIO_DIR_OUT)
+                    & crate::regs::top::GPIO6_UX3326_RST_N_BIT,
+                0
             );
         }
     }
