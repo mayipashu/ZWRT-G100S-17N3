@@ -307,8 +307,12 @@ hostapd_bss_get_clients(struct ubus_context *ctx, struct ubus_object *obj,
 				       !!(sta->flags & sta_flags[i].flag));
 
 #ifdef CONFIG_IEEE80211BE
-		if (hapd->conf->mld_ap)
+		if (hapd->conf->mld_ap) {
 			blobmsg_add_u8(&b, "mld_sta", !!ap_sta_is_mld(hapd, sta));
+			if (ap_sta_is_mld(hapd, sta))
+				blobmsg_add_u32(&b, "mld_assoc_link_id",
+						sta->mld_assoc_link_id);
+		}
 #endif
 #ifdef CONFIG_MBO
 		blobmsg_add_u8(&b, "mbo", !!(sta->cell_capa));
@@ -410,6 +414,9 @@ hostapd_bss_get_status(struct ubus_context *ctx, struct ubus_object *obj,
 	if (hapd->conf->mld_ap) {
 		blobmsg_add_string(&b, "ifname", hapd->conf->iface);
 		blobmsg_add_u32(&b, "mld_link_id", hapd->mld_link_id);
+		blobmsg_add_u32(&b, "mlo_5g_steered", hapd->mlo_probe.steered);
+		blobmsg_add_u32(&b, "mlo_5g_fallback_admit",
+				hapd->mlo_probe.fallback_admit);
 		blobmsg_add_u32(&b, "dtim_period", hapd->conf->dtim_period);
 		blobmsg_add_u32(&b, "uapsd_advertisement_enabled",
 				hapd->conf->wmm_uapsd);
