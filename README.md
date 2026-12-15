@@ -2,7 +2,7 @@
 
 基于 iStoreOS 25.12.6 和 Linux 7.3.8 的社区固件，面向采用 ZX279133 平台和 MT7993 无线芯片的两款中兴光猫。可以在 LuCI 中管理光纤接入、宽带拨号、Wi-Fi 7、硬件加速和流控。
 
-**[下载 v1.4.4](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v1.4.4)** · [文件校验清单][sums] · [架构文档](docs/architecture/PATCH-INDEX.md) · [无线实测](docs/G100_WIFI_VALIDATION_ZH.md) · [问题反馈](https://github.com/Heroicus/ZWRT-G100S-17N3/issues)
+**[下载 v1.5.0](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v1.5.0)** · [文件校验清单][sums] · [架构文档](docs/architecture/PATCH-INDEX.md) · [无线实测](docs/G100_WIFI_VALIDATION_ZH.md) · [问题反馈](https://github.com/Heroicus/ZWRT-G100S-17N3/issues)
 
 > [!WARNING]
 > **先核对型号和分区。** G100S 的 464M 指 UBI 分区容量，G100P 的 256M 指整片闪存容量。两款设备的内核位置和启动环境不同，不能互刷。其他 ZX279133 机型也不适用。
@@ -14,17 +14,17 @@
 | **G100S-17N3** | 512 / 464 MiB | `zte,g100s-17n3` | `2.0` | [下载 G100S .bin][s-bin] · [安装指南](docs/INSTALL_GUIDE_ZH.md) |
 | **G100P-17N3** | 256 / 213 MiB | `zte,g100p-17n3-256m` | `1.0` | [下载 G100P .bin][p-bin] · [安装指南](docs/G100P_256M_PORT_ZH.md) |
 
-**验证范围**　v1.4.4（`r0-f601f4f6`，`LINUX_RELEASE=10`）已在 G100S-17N3 实机完成 Wi-Fi 保留配置升级与全项实测：新增内核补丁 `984` 打通 Broadcom Fullcone NAT（`fullcone=2`）与 NPU/Flowtable IPv4 UDP 硬件加速共存及 240s 期望自动续期（实机抓证 `PERMANENT BCM-NAT` + `[HW_OFFLOAD]` + 18 条真实 NPU ZCAM `udp` 表项且 `dmesg` 零报错）；落地双核隔离（`zte-core 1.3-r16` `cpupin` + `g100s-lowlat` 将全部 7 个控制面守护进程 12 个线程钉在 CPU0 `nice +5`，`mt7996e` 与 `zx-woe-rx` 独占 CPU1）、MT7993 低延迟 AQL 调优（`VO/VI/BE 2000`、`aql_threshold=12000`）、`performance` 电竞定频 `1200 MHz`（空闲整机 CPU `1.7%`、`50.0°C`）、`99-zte-wifi-fw4` MLO `zte-mld[0-9]*` 补齐、`sqm-npu-autorate` 10 Gbps 上限钳制，以及 `luci-app-zte-sqm 2.1.0-r10`（轮询 fork 降 85%、后台标签暂停、真实 `zcam_used` 计数与 `autorate` 参数/待机提示防呆）。双板型升级镜像、过渡镜像与 249 个签名内核包均已通过完整离线构建、固定轨 DTB/SquashFS 权限门禁与逐包签名核验（G100P-17N3 与过渡镜像未在本版实机启动）。
+**验证范围**　v1.5.0（`r0+1-063b815b7b`，`LINUX_RELEASE=10`）已在 G100S-17N3 实机完成刷入验证：在完整继承 v1.4.4 硬件加速、BCM-NAT Fullcone 共存、双核隔离与全部 iStoreOS/LuCI/Samba4 功能的基础上，将全部 21 个 ZTE 用户态工具、守护进程与重型 Shell 脚本全面重写为零外部依赖、4 层解耦的纯 Rust 工作空间（[package/zte/zte-rs](package/zte/zte-rs)，11 个无环 Crate / 74,780 行代码，`-D warnings` 零警告），编译为单一动态 musl AArch64 PIE 多调用入口 `/usr/sbin/zte-core`（`1,575,547 B` / `.apk` `820 KiB`），并通过 C `_Static_assert` 逐字节对齐内核 UAPI 与 `rpcd_zte_pon.so` 3,224 B SeqLock v4 共享内存；实测原生 ARM64 `zte-npu-status` 纯内核路径提速 **14.28×**（`9.571 ms → 0.670 ms`，0 次子进程派生，缺页中断 -98.0%）、含外部工具完整路径提速 **6.12×**（`16.707 ms → 2.730 ms`）；同步关闭 `TRANSPARENT_HUGEPAGE=ALWAYS`、`KSM`、`HUGETLBFS`、`DEBUG_INFO`、`KPROBES`、`FTRACE` 并启用 ZRAM `LZ4`+`zstd` 双后端与 sysctl 调优，未压缩内核 `Image` 直降 **-966,656 B**。双板型升级镜像、过渡镜像与 251 个签名内核包均已通过 146 项 Rust 单测、全量仓库门禁、DTB/SquashFS 权限检查与逐包签名核验（G100P-17N3 与过渡镜像未在本版实机启动）。
 
 <details>
-<summary>查看 v1.4.4 两个升级镜像的 SHA-256</summary>
+<summary>查看 v1.5.0 两个升级镜像的 SHA-256</summary>
 
 | 文件 | SHA-256 |
 | --- | --- |
-| G100S 464M | `c2f9d0cf8f4889f19d2aa8a5c11127e6639bf620d3213e2dc567d303fde9a691` |
-| G100P 256M | `b229b915fc7ead3bef2b7b90eddaa90fbf618c99e9658197c7c1cfdb21a1b32e` |
+| G100S 464M | `87b4ece107409a9f21be035f6d42139f48fb79504813e8a7129f95abfcda64e8` |
+| G100P 256M | `4fed89741d49811525bc4221f0ad20a8731edde2db4c05c9e880cfe9405fca86` |
 
-镜像中的系统修订号为 `r0-f601f4f6`。对应的[固件源码](https://github.com/Heroicus/ZWRT-G100S-17N3/commit/f601f4f6f8c87d0d24c5f2fe1b94fe2e8a569acb)与发布提交差异仅涉及 README；249 个内核软件包（`LINUX_RELEASE=10`）均通过 [GitHub Actions 签名任务](https://github.com/Heroicus/ZWRT-G100S-17N3/actions/runs/49342064161)逐包签署并发布至 `gh-pages`。过渡镜像与工具的校验值见[完整清单][sums]。
+镜像中的系统修订号为 `r0+1-063b815b7b`。对应的[固件源码](https://github.com/Heroicus/ZWRT-G100S-17N3/commit/063b815b7bc94c163a57f802644f3554158a1193)与发布提交差异仅涉及 README；251 个内核软件包（`7.3.8~6806ade43db518a8b23bba3cbff831c9-r10`）均使用官方发布公钥对应私钥逐包签署并发布至 `gh-pages`。过渡镜像与工具的校验值见[完整清单][sums]。
 
 </details>
 
@@ -135,14 +135,14 @@ iw dev | grep -E 'Interface|channel'
 
 ## 软件源与构建
 
-[软件源目录](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/) · [v1.4.4 签名索引](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.4.4/packages.adb) · [构建工作流](.github/workflows/build-istoreos-g100s.yml)
+[软件源目录](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/) · [v1.5.0 签名索引](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.5.0/packages.adb) · [构建工作流](.github/workflows/build-istoreos-g100s.yml)
 
 发布流程为仓库内的 kernel 和 kmod APK 逐包签名，同时签署软件源索引。固件和过渡镜像用下载页的 SHA-256 清单核对。APK 公钥的 DER SHA-256 指纹为 `56b9ce0342b6c975d5223b160d7a9ec4b76953600908d3a165b1a2b680f12f2c`。
 
 <details>
 <summary>从源码构建两个板型</summary>
 
-使用独立的 Linux 构建目录。参考工作流安装依赖及 Go 工具链。[G100S 配置](configs/g100s-17n3-istoreos-25.12.defconfig)和 [G100P 配置](configs/g100p-17n3-256m-istoreos-25.12.defconfig)共用一次内核编译。调频准备脚本先核对上游文件指纹，再更新此构建目录里的原生调频服务。
+使用独立的 Linux 构建目录。参考工作流安装依赖及 Go / Rust（`aarch64-unknown-linux-musl`）工具链。[G100S 配置](configs/g100s-17n3-istoreos-25.12.defconfig)和 [G100P 配置](configs/g100p-17n3-256m-istoreos-25.12.defconfig)共用一次内核编译。调频准备脚本先核对上游文件指纹，再更新此构建目录里的原生调频服务。
 
 ```bash
 git clone https://github.com/Heroicus/ZWRT-G100S-17N3.git
@@ -176,8 +176,8 @@ tools/g100s-17n3/stage-dual-release.sh "$work/result" "$fingerprint"
 
 基于 [iStoreOS](https://github.com/istoreos/istoreos)、[OpenWrt](https://openwrt.org/) 和 [ZWRT](https://github.com/fxfall/ZWRT) 的工作。感谢 [Allen-1002](https://github.com/Allen-1002) 对平台、G100P 和 Wi-Fi 转发的贡献。项目按 [GPL-2.0-only](COPYING) 发布，各组件遵循其适用许可。
 
-[s-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.4.4/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin
-[p-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.4.4/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin
-[s-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.4.4/istoreos-zte-zx279133-zte_g100s-17n3.manifest
-[p-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.4.4/istoreos-zte-zx279133-zte_g100p-17n3-256m.manifest
-[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.4.4/SHA256SUMS.txt
+[s-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.5.0/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin
+[p-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.5.0/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin
+[s-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.5.0/istoreos-zte-zx279133-zte_g100s-17n3.manifest
+[p-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.5.0/istoreos-zte-zx279133-zte_g100p-17n3-256m.manifest
+[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.5.0/SHA256SUMS.txt
