@@ -112,15 +112,33 @@ static uint64_t g_cpu_prev_ms = 0ULL;
 static struct rpc_cpu_pct g_cpu_last_pct;
 static bool g_cpu_have_pct = false;
 
-static struct {
-	bool     valid;
-	char     ifname[32];
+#define RPC_WAN_RATE_HIST_CAP	16U
+#define RPC_WAN_RATE_WIN_MS	6000ULL
+#define RPC_WAN_RATE_MIN_DT_MS	1000ULL
+#define RPC_WAN_RATE_MED_STEP_MS 1500ULL
+#define RPC_WAN_RATE_STALE_MS	30000ULL
+#define RPC_WAN_RATE_PRUNE_MS	20000ULL
+
+struct rpc_wan_sample {
+	uint64_t ts_ms;
 	uint64_t rx_bytes;
 	uint64_t tx_bytes;
-	uint64_t ts_ms;
+};
+
+struct rpc_wan_rate_state {
+	bool     valid;
+	char     ifname[32];
+	uint32_t count;
+	struct rpc_wan_sample hist[RPC_WAN_RATE_HIST_CAP];
+	uint64_t w_rx_bps[3];
+	uint64_t w_tx_bps[3];
+	uint32_t w_count;
+	uint64_t w_last_ms;
 	uint64_t rx_bps;
 	uint64_t tx_bps;
-} g_wan_prev;
+};
+
+static struct rpc_wan_rate_state g_wan_prev;
 
 static void rpc_copy_str(char *dst, size_t dst_sz, const char *src)
 {

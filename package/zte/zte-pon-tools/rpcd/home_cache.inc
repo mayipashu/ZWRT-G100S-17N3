@@ -59,7 +59,7 @@ static struct json_object *rpc_member(struct json_object *obj, const char *key)
 
 static struct json_object *rpc_load_stats(uint64_t now_ms)
 {
-	struct json_object *stats = rpc_local_json("/var/run/zte-home-stats.v1.json");
+	struct json_object *stats = rpc_local_json("/var/run/zte-home-stats.json");
 	struct json_object *stamp = rpc_member(stats, "sample_mono_ms");
 	struct json_object *schema = rpc_member(stats, "schema");
 
@@ -177,4 +177,23 @@ static void rpc_emit_update_summary(void)
 		json_object_put(state);
 	if (check)
 		json_object_put(check);
+}
+
+static bool rpc_read_stats_rtt(struct json_object *stats, double *out_rtt_ms)
+{
+	struct json_object *v = rpc_member(stats, "rtt_ms");
+	double rtt;
+
+	if (!v)
+		return false;
+	if (json_object_is_type(v, json_type_double))
+		rtt = json_object_get_double(v);
+	else if (json_object_is_type(v, json_type_int))
+		rtt = (double)json_object_get_int64(v);
+	else
+		return false;
+	if (!(rtt > 0.0 && rtt < 60000.0))
+		return false;
+	*out_rtt_ms = (double)((uint64_t)(rtt * 10.0 + 0.5)) / 10.0;
+	return true;
 }

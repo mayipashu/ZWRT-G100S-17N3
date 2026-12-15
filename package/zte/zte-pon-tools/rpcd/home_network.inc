@@ -133,6 +133,200 @@ static bool rpc_read_autorate_rtt(double *out_rtt_ms)
 	return true;
 }
 
+static uint64_t rpc_bytes_to_bps(uint64_t bytes, uint64_t dt_ms)
+{
+	if (dt_ms == 0ULL || bytes == 0ULL)
+		return 0ULL;
+	if (bytes <= UINT64_MAX / 8000ULL)
+		return (bytes * 8000ULL + dt_ms / 2ULL) / dt_ms;
+	return (bytes / dt_ms) * 8000ULL + ((bytes % dt_ms) * 8000ULL) / dt_ms;
+}
+
+static uint64_t rpc_interp_u64(uint64_t v0, uint64_t v1,
+			       uint64_t num, uint64_t den)
+{
+	uint64_t dv;
+
+	if (den == 0ULL || num == 0ULL || v1 <= v0)
+		return v0;
+	if (num >= den)
+		return v1;
+	dv = v1 - v0;
+	if (dv <= UINT64_MAX / num)
+		return v0 + (dv * num + den / 2ULL) / den;
+	return v0 + (dv / den) * num + ((dv % den) * num) / den;
+}
+
+static uint64_t rpc_median3_u64(uint64_t a, uint64_t b, uint64_t c)
+{
+	if (a > b) {
+		uint64_t t = a;
+		a = b;
+		b = t;
+	}
+	if (b > c) {
+		uint64_t t = b;
+		b = c;
+		c = t;
+	}
+	if (a > b) {
+		uint64_t t = a;
+		a = b;
+		b = t;
+	}
+	return b;
+}
+
+static void rpc_wan_rate_reset(struct rpc_wan_rate_state *st,
+			       const char *ifname,
+			       uint64_t rx_bytes, uint64_t tx_bytes,
+			       uint64_t now_ms,
+			       uint64_t seed_rx_bps, uint64_t seed_tx_bps)
+{
+	memset(st, 0, sizeof(*st));
+	rpc_copy_str(st->ifname, sizeof(st->ifname), ifname);
+	st->hist[0].ts_ms = now_ms;
+	st->hist[0].rx_bytes = rx_bytes;
+	st->hist[0].tx_bytes = tx_bytes;
+	st->count = 1U;
+	st->rx_bps = seed_rx_bps;
+	st->tx_bps = seed_tx_bps;
+	st->valid = true;
+}
+
+/*
+ * Sliding-window interpolated integrator with 3-sample median filtering.
+ * Using W = 6000 ms (exact LCM of 1s/2s/3s hardware writeback and poll cadences)
+ * plus >=1000 ms dedup eliminates staircase aliasing spikes and zero-troughs
+ * under both 1 Hz and 3 Hz NPU/DSA batch counters as well as multi-tab jitter.
+ */
+static void rpc_wan_rate_sample(struct rpc_wan_rate_state *st,
+				const char *ifname,
+				uint64_t rx_bytes, uint64_t tx_bytes,
+				uint64_t now_ms,
+				uint64_t seed_rx_bps, uint64_t seed_tx_bps,
+				uint64_t *out_rx_bps, uint64_t *out_tx_bps)
+{
+	const struct rpc_wan_sample *last;
+	uint64_t target, w_rx = 0ULL, w_tx = 0ULL;
+	bool full_win = false;
+
+	if (!st->valid || st->count == 0U || strcmp(st->ifname, ifname) != 0) {
+		rpc_wan_rate_reset(st, ifname, rx_bytes, tx_bytes, now_ms,
+				   seed_rx_bps, seed_tx_bps);
+		*out_rx_bps = st->rx_bps;
+		*out_tx_bps = st->tx_bps;
+		return;
+	}
+
+	last = &st->hist[st->count - 1U];
+	if (now_ms < last->ts_ms ||
+	    (now_ms - last->ts_ms) > RPC_WAN_RATE_STALE_MS ||
+	    rx_bytes < last->rx_bytes ||
+	    tx_bytes < last->tx_bytes) {
+		rpc_wan_rate_reset(st, ifname, rx_bytes, tx_bytes, now_ms, 0ULL, 0ULL);
+		*out_rx_bps = 0ULL;
+		*out_tx_bps = 0ULL;
+		return;
+	}
+
+	if ((now_ms - last->ts_ms) < RPC_WAN_RATE_MIN_DT_MS) {
+		*out_rx_bps = st->rx_bps;
+		*out_tx_bps = st->tx_bps;
+		return;
+	}
+
+	if (st->count >= RPC_WAN_RATE_HIST_CAP) {
+		memmove(&st->hist[0], &st->hist[1],
+			(RPC_WAN_RATE_HIST_CAP - 1U) * sizeof(st->hist[0]));
+		st->count = RPC_WAN_RATE_HIST_CAP - 1U;
+	}
+	st->hist[st->count].ts_ms = now_ms;
+	st->hist[st->count].rx_bytes = rx_bytes;
+	st->hist[st->count].tx_bytes = tx_bytes;
+	st->count++;
+
+	/* Prune entries older than 20s while retaining a left bracket <= now_ms - W */
+	while (st->count > 2U &&
+	       (now_ms - st->hist[1].ts_ms) >= RPC_WAN_RATE_WIN_MS &&
+	       (now_ms - st->hist[0].ts_ms) > RPC_WAN_RATE_PRUNE_MS) {
+		memmove(&st->hist[0], &st->hist[1],
+			(st->count - 1U) * sizeof(st->hist[0]));
+		st->count--;
+	}
+
+	target = (now_ms > RPC_WAN_RATE_WIN_MS) ? (now_ms - RPC_WAN_RATE_WIN_MS) : 0ULL;
+	if (st->hist[0].ts_ms >= target) {
+		uint64_t dt_ms = now_ms - st->hist[0].ts_ms;
+		uint64_t drx = rx_bytes - st->hist[0].rx_bytes;
+		uint64_t dtx = tx_bytes - st->hist[0].tx_bytes;
+
+		w_rx = rpc_bytes_to_bps(drx, dt_ms);
+		w_tx = rpc_bytes_to_bps(dtx, dt_ms);
+	} else {
+		full_win = true;
+		for (uint32_t j = st->count - 1U; j > 0U; j--) {
+			const struct rpc_wan_sample *s0 = &st->hist[j - 1U];
+			const struct rpc_wan_sample *s1 = &st->hist[j];
+
+			if (s0->ts_ms <= target) {
+				uint64_t span = s1->ts_ms - s0->ts_ms;
+				uint64_t off = target - s0->ts_ms;
+				uint64_t rx_a = rpc_interp_u64(s0->rx_bytes, s1->rx_bytes, off, span);
+				uint64_t tx_a = rpc_interp_u64(s0->tx_bytes, s1->tx_bytes, off, span);
+				uint64_t drx = (rx_bytes >= rx_a) ? (rx_bytes - rx_a) : 0ULL;
+				uint64_t dtx = (tx_bytes >= tx_a) ? (tx_bytes - tx_a) : 0ULL;
+
+				w_rx = rpc_bytes_to_bps(drx, RPC_WAN_RATE_WIN_MS);
+				w_tx = rpc_bytes_to_bps(dtx, RPC_WAN_RATE_WIN_MS);
+				break;
+			}
+		}
+	}
+
+	if (st->w_count == 0U || (now_ms - st->w_last_ms) >= RPC_WAN_RATE_MED_STEP_MS) {
+		if (st->w_count < 3U) {
+			st->w_rx_bps[st->w_count] = w_rx;
+			st->w_tx_bps[st->w_count] = w_tx;
+			st->w_count++;
+		} else {
+			st->w_rx_bps[0] = st->w_rx_bps[1];
+			st->w_rx_bps[1] = st->w_rx_bps[2];
+			st->w_rx_bps[2] = w_rx;
+			st->w_tx_bps[0] = st->w_tx_bps[1];
+			st->w_tx_bps[1] = st->w_tx_bps[2];
+			st->w_tx_bps[2] = w_tx;
+		}
+		st->w_last_ms = now_ms;
+	} else {
+		st->w_rx_bps[st->w_count - 1U] = w_rx;
+		st->w_tx_bps[st->w_count - 1U] = w_tx;
+	}
+
+	if (full_win && w_rx == 0ULL) {
+		st->rx_bps = 0ULL;
+	} else if (st->w_count == 1U) {
+		st->rx_bps = st->w_rx_bps[0];
+	} else if (st->w_count == 2U) {
+		st->rx_bps = st->w_rx_bps[0] / 2ULL + st->w_rx_bps[1] / 2ULL;
+	} else {
+		st->rx_bps = rpc_median3_u64(st->w_rx_bps[0], st->w_rx_bps[1], st->w_rx_bps[2]);
+	}
+
+	if (full_win && w_tx == 0ULL) {
+		st->tx_bps = 0ULL;
+	} else if (st->w_count == 1U) {
+		st->tx_bps = st->w_tx_bps[0];
+	} else if (st->w_count == 2U) {
+		st->tx_bps = st->w_tx_bps[0] / 2ULL + st->w_tx_bps[1] / 2ULL;
+	} else {
+		st->tx_bps = rpc_median3_u64(st->w_tx_bps[0], st->w_tx_bps[1], st->w_tx_bps[2]);
+	}
+
+	*out_rx_bps = st->rx_bps;
+	*out_tx_bps = st->tx_bps;
+}
+
 static void rpc_read_wan(const struct zte_pon_shm *snap, bool has_shm,
 			 uint64_t now_ms, struct rpc_wan_info *wan)
 {
@@ -174,16 +368,16 @@ static void rpc_read_wan(const struct zte_pon_shm *snap, bool has_shm,
 
 			if (strcmp(name, "pppoe-wan") == 0) {
 				up = rpc_netdev_is_up(name);
-				rank = 4;
+				rank = up ? 7 : 3;
 			} else if (strncmp(name, "pon.", 4) == 0 && name[4] != '\0') {
 				up = rpc_netdev_is_up(name);
-				rank = up ? 3 : 2;
+				rank = up ? 6 : 2;
 			} else if (strcmp(name, "pon") == 0) {
 				up = rpc_netdev_is_up(name);
-				rank = 1;
+				rank = up ? 5 : 1;
 			} else if (strcmp(name, "eth0") == 0) {
 				up = rpc_netdev_is_up(name);
-				rank = 0;
+				rank = up ? 4 : 0;
 			} else {
 				continue;
 			}
@@ -200,47 +394,23 @@ static void rpc_read_wan(const struct zte_pon_shm *snap, bool has_shm,
 			wan->up = up;
 			wan->rx_bytes = (uint64_t)rx_b;
 			wan->tx_bytes = (uint64_t)tx_b;
-			if (best_rank == 4)
+			if (best_rank == 7)
 				break;
 		}
 	}
 
 	if (wan->ifname[0] != '\0') {
-		if (g_wan_prev.valid && strcmp(g_wan_prev.ifname, wan->ifname) == 0) {
-			if (now_ms >= g_wan_prev.ts_ms && (now_ms - g_wan_prev.ts_ms) >= 200ULL) {
-				uint64_t dt_ms = now_ms - g_wan_prev.ts_ms;
-				uint64_t drx = (wan->rx_bytes >= g_wan_prev.rx_bytes) ?
-					       (wan->rx_bytes - g_wan_prev.rx_bytes) : 0ULL;
-				uint64_t dtx = (wan->tx_bytes >= g_wan_prev.tx_bytes) ?
-					       (wan->tx_bytes - g_wan_prev.tx_bytes) : 0ULL;
+		uint64_t seed_rx = 0ULL, seed_tx = 0ULL;
 
-				wan->rx_bps = (drx <= UINT64_MAX / 8000ULL) ?
-					      (drx * 8000ULL) / dt_ms : (drx / dt_ms) * 8000ULL;
-				wan->tx_bps = (dtx <= UINT64_MAX / 8000ULL) ?
-					      (dtx * 8000ULL) / dt_ms : (dtx / dt_ms) * 8000ULL;
-				g_wan_prev.rx_bytes = wan->rx_bytes;
-				g_wan_prev.tx_bytes = wan->tx_bytes;
-				g_wan_prev.ts_ms = now_ms;
-				g_wan_prev.rx_bps = wan->rx_bps;
-				g_wan_prev.tx_bps = wan->tx_bps;
-			} else {
-				wan->rx_bps = g_wan_prev.rx_bps;
-				wan->tx_bps = g_wan_prev.tx_bps;
-			}
-		} else {
-			if (has_shm && snap->ports[0].present &&
-			    strcmp(wan->ifname, snap->ports[0].name) == 0) {
-				wan->rx_bps = snap->ports[0].rx_bps;
-				wan->tx_bps = snap->ports[0].tx_bps;
-			}
-			rpc_copy_str(g_wan_prev.ifname, sizeof(g_wan_prev.ifname), wan->ifname);
-			g_wan_prev.rx_bytes = wan->rx_bytes;
-			g_wan_prev.tx_bytes = wan->tx_bytes;
-			g_wan_prev.ts_ms = now_ms;
-			g_wan_prev.rx_bps = wan->rx_bps;
-			g_wan_prev.tx_bps = wan->tx_bps;
-			g_wan_prev.valid = true;
+		if (has_shm && snap->ports[0].present &&
+		    strcmp(wan->ifname, snap->ports[0].name) == 0) {
+			seed_rx = snap->ports[0].rx_bps;
+			seed_tx = snap->ports[0].tx_bps;
 		}
+		rpc_wan_rate_sample(&g_wan_prev, wan->ifname,
+				    wan->rx_bytes, wan->tx_bytes, now_ms,
+				    seed_rx, seed_tx,
+				    &wan->rx_bps, &wan->tx_bps);
 	}
 
 	wan->has_rtt = rpc_read_autorate_rtt(&wan->rtt_ms);

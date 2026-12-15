@@ -263,12 +263,16 @@ static int rpc_zte_pon_home(struct ubus_context *ctx, struct ubus_object *obj,
 		rpc_add_null(&g_rbuf, "loid_auth_status");
 	blobmsg_close_table(&g_rbuf, tbl);
 
+	bool has_stats_rtt = false;
+	double stats_rtt_ms = 0.0;
+
 	/* 7. NPU hardware offload & ZX279201 2.5G companion */
 	{
 		const uint16_t links = snap.npu_zx201_flags;
 		const struct zte_pon_shm_port *lan1 = &snap.ports[ZTE_ZX201_LAN1_INDEX];
 		struct json_object *stats = has_shm ? rpc_load_stats(now_ms) : NULL;
 
+		has_stats_rtt = rpc_read_stats_rtt(stats, &stats_rtt_ms);
 		rpc_emit_apps(stats);
 		rpc_emit_update_summary();
 
@@ -307,11 +311,16 @@ static int rpc_zte_pon_home(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_close_table(&g_rbuf, tbl);
 	}
 
-	/* 9. Active WAN throughput & autorate RTT */
+	/* 9. Active WAN throughput & autorate / viewer-only RTT */
 	{
 		struct rpc_wan_info wan;
+		uint64_t wan_ms = rpc_mono_ms();
 
-		rpc_read_wan(&snap, has_shm, now_ms, &wan);
+		rpc_read_wan(&snap, has_shm, wan_ms ? wan_ms : now_ms, &wan);
+		if (!wan.has_rtt && has_stats_rtt) {
+			wan.has_rtt = true;
+			wan.rtt_ms = stats_rtt_ms;
+		}
 
 		tbl = blobmsg_open_table(&g_rbuf, "wan");
 		blobmsg_add_string(&g_rbuf, "ifname", wan.ifname);

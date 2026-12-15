@@ -11,12 +11,50 @@ use zte_sys::uapi_shm::{
     ZTE_ZX201_SPI_LINKS, ZTE_ZX201_XMAC3_UP, ZTE_ZX201_XMAC3_VALID,
 };
 
+const PORT_RATE_HIST_CAP: usize = 16;
+const PORT_RATE_WIN_MS: u64 = 6_000;
+const PORT_RATE_MIN_DT_MS: u64 = 1_000;
+const PORT_RATE_MED_STEP_MS: u64 = 1_500;
+const PORT_RATE_STALE_MS: u64 = 90_000;
+const PORT_RATE_PRUNE_MS: u64 = 45_000;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PortRateSample {
+    ts_ms: u64,
+    rx_bytes: u64,
+    tx_bytes: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PortPrev {
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub sample_ms: u64,
     pub valid: bool,
+    hist: [PortRateSample; PORT_RATE_HIST_CAP],
+    hist_len: usize,
+    w_rx_bps: [u64; 3],
+    w_tx_bps: [u64; 3],
+    w_count: usize,
+    w_last_ms: u64,
+    rx_bps: u64,
+    tx_bps: u64,
+}
+
+impl PortPrev {
+    fn reset_with(&mut self, rx_bytes: u64, tx_bytes: u64, now_ms: u64) {
+        *self = Self::default();
+        self.rx_bytes = rx_bytes;
+        self.tx_bytes = tx_bytes;
+        self.sample_ms = now_ms;
+        self.valid = true;
+        self.hist[0] = PortRateSample {
+            ts_ms: now_ms,
+            rx_bytes,
+            tx_bytes,
+        };
+        self.hist_len = 1;
+    }
 }
 
 /// Extracts `key=value` from whitespace-separated text (matches `shm_extract_kv_token`).
@@ -204,22 +242,153 @@ pub fn parse_swaps_text(text: &str) -> (u32, u32) {
     (ztot, zused)
 }
 
-/// Computes live port `rx_bps` and `tx_bps` and updates `PortPrev`.
-pub fn compute_port_rates(prev: &mut PortPrev, rx_bytes: u64, tx_bytes: u64, now_ms: u64) -> (u64, u64) {
-    let mut rx_bps = 0u64;
-    let mut tx_bps = 0u64;
-    if prev.valid && now_ms > prev.sample_ms {
-        let dt_ms = now_ms - prev.sample_ms;
-        let drx = rx_bytes.saturating_sub(prev.rx_bytes);
-        let dtx = tx_bytes.saturating_sub(prev.tx_bytes);
-        rx_bps = drx.saturating_mul(8000) / dt_ms;
-        tx_bps = dtx.saturating_mul(8000) / dt_ms;
+fn bytes_to_bps(bytes: u64, dt_ms: u64) -> u64 {
+    if dt_ms == 0 || bytes == 0 {
+        return 0;
     }
+    let bps = ((bytes as u128) * 8_000u128 + (dt_ms as u128) / 2u128) / (dt_ms as u128);
+    bps.min(u64::MAX as u128) as u64
+}
+
+fn interp_u64(v0: u64, v1: u64, num: u64, den: u64) -> u64 {
+    if den == 0 || num == 0 || v1 <= v0 {
+        return v0;
+    }
+    if num >= den {
+        return v1;
+    }
+    let dv = (v1 - v0) as u128;
+    let off = (dv * (num as u128) + (den as u128) / 2u128) / (den as u128);
+    v0.saturating_add(off.min(u64::MAX as u128) as u64)
+}
+
+fn median3_u64(mut a: u64, mut b: u64, mut c: u64) -> u64 {
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    if b > c {
+        std::mem::swap(&mut b, &mut c);
+    }
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    b
+}
+
+/// Computes live port `rx_bps` and `tx_bps` using a 6.0 s linearly-interpolated
+/// sliding window + 3-sample median filter to eliminate 1s/3s NPU/DSA staircase
+/// aliasing spikes and zero-dropouts.
+pub fn compute_port_rates(prev: &mut PortPrev, rx_bytes: u64, tx_bytes: u64, now_ms: u64) -> (u64, u64) {
+    if !prev.valid || prev.hist_len == 0 {
+        prev.reset_with(rx_bytes, tx_bytes, now_ms);
+        return (0, 0);
+    }
+
+    let last = prev.hist[prev.hist_len - 1];
+    if now_ms < last.ts_ms
+        || now_ms - last.ts_ms > PORT_RATE_STALE_MS
+        || rx_bytes < last.rx_bytes
+        || tx_bytes < last.tx_bytes
+    {
+        prev.reset_with(rx_bytes, tx_bytes, now_ms);
+        return (0, 0);
+    }
+
+    if now_ms - last.ts_ms < PORT_RATE_MIN_DT_MS {
+        return (prev.rx_bps, prev.tx_bps);
+    }
+
+    if prev.hist_len >= PORT_RATE_HIST_CAP {
+        prev.hist.copy_within(1..PORT_RATE_HIST_CAP, 0);
+        prev.hist_len = PORT_RATE_HIST_CAP - 1;
+    }
+    prev.hist[prev.hist_len] = PortRateSample {
+        ts_ms: now_ms,
+        rx_bytes,
+        tx_bytes,
+    };
+    prev.hist_len += 1;
     prev.rx_bytes = rx_bytes;
     prev.tx_bytes = tx_bytes;
     prev.sample_ms = now_ms;
     prev.valid = true;
-    (rx_bps, tx_bps)
+
+    while prev.hist_len > 2
+        && now_ms.saturating_sub(prev.hist[1].ts_ms) >= PORT_RATE_WIN_MS
+        && now_ms.saturating_sub(prev.hist[0].ts_ms) > PORT_RATE_PRUNE_MS
+    {
+        let len = prev.hist_len;
+        prev.hist.copy_within(1..len, 0);
+        prev.hist_len -= 1;
+    }
+
+    let target = now_ms.saturating_sub(PORT_RATE_WIN_MS);
+    let mut full_win = false;
+    let mut w_rx = 0u64;
+    let mut w_tx = 0u64;
+
+    if prev.hist[0].ts_ms >= target {
+        let dt_ms = now_ms - prev.hist[0].ts_ms;
+        w_rx = bytes_to_bps(rx_bytes.saturating_sub(prev.hist[0].rx_bytes), dt_ms);
+        w_tx = bytes_to_bps(tx_bytes.saturating_sub(prev.hist[0].tx_bytes), dt_ms);
+    } else {
+        full_win = true;
+        for j in (1..prev.hist_len).rev() {
+            let s0 = prev.hist[j - 1];
+            let s1 = prev.hist[j];
+            if s0.ts_ms <= target {
+                let span = s1.ts_ms - s0.ts_ms;
+                let off = target - s0.ts_ms;
+                let rx_a = interp_u64(s0.rx_bytes, s1.rx_bytes, off, span);
+                let tx_a = interp_u64(s0.tx_bytes, s1.tx_bytes, off, span);
+                w_rx = bytes_to_bps(rx_bytes.saturating_sub(rx_a), PORT_RATE_WIN_MS);
+                w_tx = bytes_to_bps(tx_bytes.saturating_sub(tx_a), PORT_RATE_WIN_MS);
+                break;
+            }
+        }
+    }
+
+    if prev.w_count == 0 || now_ms.saturating_sub(prev.w_last_ms) >= PORT_RATE_MED_STEP_MS {
+        if prev.w_count < 3 {
+            prev.w_rx_bps[prev.w_count] = w_rx;
+            prev.w_tx_bps[prev.w_count] = w_tx;
+            prev.w_count += 1;
+        } else {
+            prev.w_rx_bps[0] = prev.w_rx_bps[1];
+            prev.w_rx_bps[1] = prev.w_rx_bps[2];
+            prev.w_rx_bps[2] = w_rx;
+            prev.w_tx_bps[0] = prev.w_tx_bps[1];
+            prev.w_tx_bps[1] = prev.w_tx_bps[2];
+            prev.w_tx_bps[2] = w_tx;
+        }
+        prev.w_last_ms = now_ms;
+    } else {
+        let idx = prev.w_count - 1;
+        prev.w_rx_bps[idx] = w_rx;
+        prev.w_tx_bps[idx] = w_tx;
+    }
+
+    prev.rx_bps = if full_win && w_rx == 0 {
+        0
+    } else if prev.w_count == 1 {
+        prev.w_rx_bps[0]
+    } else if prev.w_count == 2 {
+        prev.w_rx_bps[0] / 2 + prev.w_rx_bps[1] / 2
+    } else {
+        median3_u64(prev.w_rx_bps[0], prev.w_rx_bps[1], prev.w_rx_bps[2])
+    };
+
+    prev.tx_bps = if full_win && w_tx == 0 {
+        0
+    } else if prev.w_count == 1 {
+        prev.w_tx_bps[0]
+    } else if prev.w_count == 2 {
+        prev.w_tx_bps[0] / 2 + prev.w_tx_bps[1] / 2
+    } else {
+        median3_u64(prev.w_tx_bps[0], prev.w_tx_bps[1], prev.w_tx_bps[2])
+    };
+
+    (prev.rx_bps, prev.tx_bps)
 }
 
 /// Parses a single strict `0` or `1` bit from ZX279201 key=value snapshot.
@@ -404,5 +573,93 @@ pub fn push_optical_ddm_sample(st: &mut zte_pon_shm, a2: &[u8; 10], bus: i32) {
     st.opt_ring_head = ((head + 1) % ZTE_PON_SHM_HIST_LEN) as u16;
     if (st.opt_ring_count as usize) < ZTE_PON_SHM_HIST_LEN {
         st.opt_ring_count += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn staircase_bytes(rate_bps: u64, t_ms: u64, hw_step_ms: u64) -> u64 {
+        let snapped = if hw_step_ms == 0 {
+            t_ms
+        } else {
+            (t_ms / hw_step_ms) * hw_step_ms
+        };
+        ((rate_bps as u128) * (snapped as u128) / 8_000u128) as u64
+    }
+
+    #[test]
+    fn port_rates_eliminate_3s_and_1s_staircase_sawtooth() {
+        let true_bps: u64 = 371_000_000;
+        for hw_step in [3_000u64, 1_000u64, 0u64] {
+            let mut prev = PortPrev::default();
+            let mut t = 10_000u64;
+            for step in 0..30 {
+                let rx = staircase_bytes(true_bps, t, hw_step);
+                let tx = staircase_bytes(35_000_000, t, hw_step);
+                let (rx_bps, tx_bps) = compute_port_rates(&mut prev, rx, tx, t);
+                if step >= 5 {
+                    assert!(
+                        rx_bps >= 360_000_000 && rx_bps <= 382_000_000,
+                        "hw_step={hw_step} step={step}: rx_bps={rx_bps}"
+                    );
+                    assert!(
+                        tx_bps >= 33_000_000 && tx_bps <= 37_000_000,
+                        "hw_step={hw_step} step={step}: tx_bps={tx_bps}"
+                    );
+                }
+                t += 2_000;
+            }
+        }
+    }
+
+    #[test]
+    fn port_rates_handle_jitter_burst_idle_reset_and_zero_decay() {
+        let true_bps: u64 = 371_000_000;
+        let mut prev = PortPrev::default();
+        // Transition from 30s idle cadence to 2s active cadence with jitter and bursts
+        let mut t = 10_000u64;
+        let _ = compute_port_rates(&mut prev, staircase_bytes(true_bps, t, 1_000), 0, t);
+        t += 30_000;
+        let (idle_rx, _) = compute_port_rates(&mut prev, staircase_bytes(true_bps, t, 1_000), 0, t);
+        assert!(
+            idle_rx >= 355_000_000 && idle_rx <= 385_000_000,
+            "30s idle rate should remain accurate, got {idle_rx}"
+        );
+
+        let jitter: [i64; 8] = [-180, 190, -150, 170, -120, 140, -190, 160];
+        for i in 0..24usize {
+            t = (t as i64 + 2_000 + jitter[i % jitter.len()]) as u64;
+            let rx = staircase_bytes(true_bps, t, 1_000);
+            let (rx_bps, _) = compute_port_rates(&mut prev, rx, 0, t);
+            // Rapid netlink burst (< 1000 ms) must not spike or zero out
+            let (burst_rx, _) = compute_port_rates(&mut prev, rx, 0, t + 250);
+            assert_eq!(burst_rx, rx_bps);
+            if i >= 5 {
+                assert!(
+                    rx_bps >= 315_000_000 && rx_bps <= 425_000_000,
+                    "jitter i={i}: rx_bps={rx_bps}"
+                );
+            }
+        }
+
+        // Traffic stops -> full 6s window of 0 drops immediately to 0
+        let stop_rx = prev.rx_bytes;
+        for _ in 0..4 {
+            t += 2_000;
+            let _ = compute_port_rates(&mut prev, stop_rx, 0, t);
+        }
+        assert_eq!(compute_port_rates(&mut prev, stop_rx, 0, t + 2_000).0, 0);
+
+        // Counter wrap / interface reset drops cleanly without huge spike
+        let (wrap_rx, _) = compute_port_rates(&mut prev, 1024, 0, t + 4_000);
+        assert_eq!(wrap_rx, 0);
+
+        // Invalidated PortPrev (absent interface) resets internal history
+        prev.valid = false;
+        let (reinit_rx, _) = compute_port_rates(&mut prev, 999_999_999, 0, t + 6_000);
+        assert_eq!(reinit_rx, 0);
+        assert_eq!(prev.hist_len, 1);
     }
 }

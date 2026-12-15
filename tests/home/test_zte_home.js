@@ -995,7 +995,79 @@ async function runLiveRenderSuite() {
 	assert.equal(root2.querySelector('#apps .apps-empty').textContent, '暂无活跃应用');
 	viewDef2._zwrtCleanup();
 
-	console.log('ALL ZWRT 2.0 HOMEPAGE CHECKS PASSED (static + packaging + contracts + live DOM + OTA lifecycle + Cmd+K + theme + XSS)');
+	// Assert trafficRing cadence dedup (< 1000ms bursts do not shift X-axis) & RTT edge values
+	const dom3 = createFakeDom();
+	const poll3 = [];
+	let curHome3 = makeHomePayload({
+		ts_ms: 10000,
+		wan: { ifname: 'pppoe-wan', up: true, rx_bytes: 1000000, tx_bytes: 200000, rx_bps: 371000000, tx_bps: 35000000, rtt_ms: 6.4 }
+	});
+	const viewDef3 = loadLuciView(jsSrc, {
+		view,
+		rpc: {
+			declare(spec) {
+				return function() {
+					if (spec.object === 'zte.pon' && spec.method === 'home') return Promise.resolve(curHome3);
+					return Promise.resolve({ ok: true });
+				};
+			}
+		},
+		poll: { add(fn, sec) { poll3.push({ fn, sec }); }, stop() {} },
+		L,
+		window: dom3.window,
+		document: dom3.document,
+		fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({ available: false, apps: [] }) }),
+		setTimeout: fakeSetTimeout,
+		clearTimeout: fakeClearTimeout
+	});
+	const init3 = await viewDef3.load();
+	const root3 = viewDef3.render(init3);
+	dom3.document.body.appendChild(root3);
+	await flushMicrotasks();
+	const speeds3 = root3.querySelectorAll('.speed');
+	const dlCurveSegments = () => {
+		const strokePath = root3.querySelectorAll('#plot path').find(p => p.getAttribute('stroke') === 'var(--chart)');
+		assert.ok(strokePath, 'download curve path must exist');
+		return (strokePath.getAttribute('d').match(/ C/g) || []).length;
+	};
+	assert.equal(speeds3[0].querySelector('strong').textContent, '371.0');
+	assert.equal(speeds3[1].querySelector('strong').textContent, '35.0');
+	assert.equal(speeds3[2].querySelector('strong').textContent, '6.4');
+	assert.equal(dlCurveSegments(), 0);
+
+	// Normal +2000 ms poll -> appends slot (1 Bezier segment)
+	curHome3 = makeHomePayload({
+		ts_ms: 12000,
+		wan: { ifname: 'pppoe-wan', up: true, rx_bytes: 93750000, tx_bytes: 8950000, rx_bps: 371000000, tx_bps: 35000000, rtt_ms: 6.8 }
+	});
+	await poll3[0].fn();
+	await flushMicrotasks();
+	assert.equal(dlCurveSegments(), 1);
+	assert.equal(speeds3[2].querySelector('strong').textContent, '6.8');
+
+	// Off-cadence +250 ms burst (e.g. OTA refresh / visibilitychange) -> updates head in place without shifting slots
+	curHome3 = makeHomePayload({
+		ts_ms: 12250,
+		wan: { ifname: 'pppoe-wan', up: true, rx_bytes: 93750000, tx_bytes: 8950000, rx_bps: 371000000, tx_bps: 35000000, rtt_ms: 0 }
+	});
+	await poll3[0].fn();
+	await flushMicrotasks();
+	assert.equal(dlCurveSegments(), 1, 'off-cadence <1000ms poll must not inject extra trafficRing slot');
+	assert.equal(speeds3[2].querySelector('strong').textContent, '--', 'non-positive rtt_ms must render --');
+
+	// Next +2000 ms poll -> advances cleanly to 2 Bezier segments
+	curHome3 = makeHomePayload({
+		ts_ms: 14000,
+		wan: { ifname: 'pppoe-wan', up: true, rx_bytes: 186500000, tx_bytes: 17700000, rx_bps: 371000000, tx_bps: 35000000, rtt_ms: 6.2 }
+	});
+	await poll3[0].fn();
+	await flushMicrotasks();
+	assert.equal(dlCurveSegments(), 2);
+	assert.equal(speeds3[0].querySelector('strong').textContent, '371.0');
+	assert.equal(speeds3[2].querySelector('strong').textContent, '6.2');
+	viewDef3._zwrtCleanup();
+
+	console.log('ALL ZWRT 2.0 HOMEPAGE CHECKS PASSED (static + packaging + contracts + live DOM + rate/RTT + OTA lifecycle + Cmd+K + theme + XSS)');
 }
 
 runLiveRenderSuite().catch(err => {

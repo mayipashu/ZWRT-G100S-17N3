@@ -920,6 +920,7 @@ return view.extend({
 			chartMax: 10,
 			chartSlice: [],
 			trafficRing: [],
+			lastTrafficTsMs: null,
 			cpu0Ring: [],
 			cpu1Ring: [],
 			home: null,
@@ -1737,17 +1738,39 @@ return view.extend({
 			/* Traffic Card */
 			var rxMbps = wan.rx_bps != null && isFinite(Number(wan.rx_bps)) ? Math.max(0, Number(wan.rx_bps) / 1e6) : 0;
 			var txMbps = wan.tx_bps != null && isFinite(Number(wan.tx_bps)) ? Math.max(0, Number(wan.tx_bps) / 1e6) : 0;
+			var sampleTsMs = (d.ts_ms != null && isFinite(Number(d.ts_ms))) ? Number(d.ts_ms) : null;
 			refs.dlRate.textContent = rxMbps.toFixed(1);
 			refs.ulRate.textContent = txMbps.toFixed(1);
 			refs.dlTotal.textContent = '累计 ' + fmtBytes(wan.rx_bytes);
 			refs.ulTotal.textContent = '累计 ' + fmtBytes(wan.tx_bytes);
-			refs.rttVal.textContent = (wan.rtt_ms != null && isFinite(Number(wan.rtt_ms)))
+			refs.rttVal.textContent = (wan.rtt_ms != null && isFinite(Number(wan.rtt_ms)) && Number(wan.rtt_ms) > 0)
 				? Number(wan.rtt_ms).toFixed(1)
 				: '--';
 
-			state.trafficRing.push({ dl: rxMbps, ul: txMbps, ts: Date.now() });
-			if (state.trafficRing.length > 61)
-				state.trafficRing.shift();
+			if (state.trafficRing.length === 0) {
+				state.trafficRing.push({ dl: rxMbps, ul: txMbps, ts: sampleTsMs != null ? sampleTsMs : Date.now() });
+				if (sampleTsMs != null)
+					state.lastTrafficTsMs = sampleTsMs;
+			} else if (sampleTsMs != null && state.lastTrafficTsMs != null) {
+				var dtTraffic = sampleTsMs - state.lastTrafficTsMs;
+				if (dtTraffic >= 1000) {
+					state.trafficRing.push({ dl: rxMbps, ul: txMbps, ts: sampleTsMs });
+					if (state.trafficRing.length > 61)
+						state.trafficRing.shift();
+					state.lastTrafficTsMs = sampleTsMs;
+				} else if (dtTraffic < 0) {
+					state.trafficRing[state.trafficRing.length - 1] = { dl: rxMbps, ul: txMbps, ts: sampleTsMs };
+					state.lastTrafficTsMs = sampleTsMs;
+				} else {
+					state.trafficRing[state.trafficRing.length - 1] = { dl: rxMbps, ul: txMbps, ts: sampleTsMs };
+				}
+			} else {
+				state.trafficRing.push({ dl: rxMbps, ul: txMbps, ts: sampleTsMs != null ? sampleTsMs : Date.now() });
+				if (state.trafficRing.length > 61)
+					state.trafficRing.shift();
+				if (sampleTsMs != null)
+					state.lastTrafficTsMs = sampleTsMs;
+			}
 			renderTrafficChart();
 
 			/* Hardware Card: CPU 0 / CPU 1 / Memory / Thermal */
@@ -2565,7 +2588,7 @@ return view.extend({
 					[ '注册状态', pon.state ? String(pon.state) : '--' ],
 					[ '接收光功率', pon.rx_dbm != null ? (fmtSigned(pon.rx_dbm, 2) + ' dBm') : '--' ],
 					[ '硬件加速连接占比', npu.hw_flow_pct != null ? (Number(npu.hw_flow_pct).toFixed(1) + '%') : '--' ],
-					[ '链路延迟', wan.rtt_ms != null ? (Number(wan.rtt_ms).toFixed(1) + ' ms') : '--' ]
+					[ '链路延迟', (wan.rtt_ms != null && isFinite(Number(wan.rtt_ms)) && Number(wan.rtt_ms) > 0) ? (Number(wan.rtt_ms).toFixed(1) + ' ms') : '--' ]
 				]);
 				appendSection(refs.detailBody, '本地局域网出口', [
 					[ '在线终端总数', (clients.total != null ? clients.total : 0) + ' 台' ],

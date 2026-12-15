@@ -72,18 +72,24 @@ static char g_home_scratch[16384 + 2];
 #define rpc_add_null(b,k) printf("%s=null ", k)
 """ + common[common.index('static ssize_t rpc_read_file_raw'):common.index('static bool rpc_read_line')]
         source += cache[cache.index('static struct json_object *rpc_local_json'):
-                        cache.index('static void rpc_emit_apps')].replace('/var/run/zte-home-stats.v1.json', 'sample')
+                        cache.index('static void rpc_emit_apps')].replace('/var/run/zte-home-stats.json', 'sample')
         source += cache[cache.index('static bool rpc_count'):cache.index('static void rpc_copy_value')]
+        source += cache[cache.index('static bool rpc_read_stats_rtt'):]
         source += """
 int main(void) {
     struct json_object *stats = rpc_load_stats(20000);
+    double rtt = 0.0;
     rpc_emit_conntrack(stats);
+    if (rpc_read_stats_rtt(stats, &rtt))
+        printf("stats_rtt=%.1f ", rtt);
+    else
+        printf("stats_rtt=null ");
     if (stats) json_object_put(stats);
     return 0;
 }
 """
         body = ('{"schema":1,"sample_mono_ms":5000,"conntrack":'
-                '{"total":32768,"hw":8192,"sw":8192,"normal":16384,"complete":true}}')
+                '{"total":32768,"hw":8192,"sw":8192,"normal":16384,"complete":true},"rtt_ms":6.44}')
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / 'cache'
             subprocess.run(['cc', '-std=gnu11', '-x', 'c', '-', '-o', exe, *flags],
@@ -93,15 +99,141 @@ int main(void) {
                 return dict(kv.split('=') for kv in subprocess.check_output([exe], cwd=tmp, text=True).split())
             self.assertEqual(read(body.ljust(16384))['hw_flow_pct'], '25.00')
             self.assertEqual(read(body)['conntrack_sw'], '8192')
+            self.assertEqual(read(body)['stats_rtt'], '6.4')
+            self.assertEqual(read(body.replace('6.44', '7'))['stats_rtt'], '7.0')
+            for bad_rtt in ('null', '0', '-1.5', '60000', '"6.4"', 'true'):
+                self.assertEqual(read(body.replace('6.44', bad_rtt))['stats_rtt'], 'null')
             for bad in (body.ljust(16385), body + 'x', body + '\0', body[:-2],
                         body.replace('5000', '4999'), body.replace('5000', '20001'),
                         body.replace('true', 'false'), body.replace('8192', '-1'),
                         body.replace('32768', '32769'), body.replace('8192', '"8192"')):
                 with self.subTest(length=len(bad)):
-                    self.assertTrue(all(v == 'null' for v in read(bad).values()))
+                    res = read(bad)
+                    self.assertTrue(all(v == 'null' for k, v in res.items() if k != 'stats_rtt'))
+            self.assertEqual(read(body.replace('5000', '4999'))['stats_rtt'], 'null')
             empty = body.replace('32768', '0').replace('8192', '0').replace('16384', '0')
             self.assertEqual(read(empty)['hw_flow_pct'], 'null')
             self.assertEqual(read(empty)['conntrack_total'], '0')
+
+    def test_wan_rate_sliding_window(self):
+        common = (C / 'rpcd/home_common.inc').read_text()
+        net = (C / 'rpcd/home_network.inc').read_text()
+        source = (
+            "#include <assert.h>\n"
+            "#include <stdbool.h>\n"
+            "#include <stdint.h>\n"
+            "#include <stdio.h>\n"
+            "#include <string.h>\n"
+            + common[common.index('#define RPC_WAN_RATE_HIST_CAP'):common.index('static bool rpc_contains_ci')]
+            + net[net.index('static uint64_t rpc_bytes_to_bps'):net.index('static void rpc_read_wan')]
+            + r"""
+static uint64_t staircase_bytes(uint64_t bps, uint64_t t_ms, uint64_t step_ms)
+{
+    uint64_t snapped = step_ms ? ((t_ms / step_ms) * step_ms) : t_ms;
+    return (uint64_t)(((__uint128_t)bps * (__uint128_t)snapped) / 8000U);
+}
+
+int main(void)
+{
+    const uint64_t true_rx = 371000000ULL;
+    const uint64_t true_tx = 35000000ULL;
+    const uint64_t steps[3] = { 3000ULL, 1000ULL, 0ULL };
+    const int64_t jitter[8] = { -180, 190, -150, 170, -120, 140, -190, 160 };
+    (void)g_wan_prev;
+
+    /* 1. Steady 371 Mbps under 3s staircase, 1s (post-774) staircase, and continuous counter */
+    for (int s = 0; s < 3; s++) {
+        struct rpc_wan_rate_state st;
+        uint64_t t = 10000ULL;
+        memset(&st, 0, sizeof(st));
+        for (int i = 0; i < 30; i++) {
+            uint64_t rx = staircase_bytes(true_rx, t, steps[s]);
+            uint64_t tx = staircase_bytes(true_tx, t, steps[s]);
+            uint64_t rx_bps = 0, tx_bps = 0;
+            rpc_wan_rate_sample(&st, "pppoe-wan", rx, tx, t, 0, 0, &rx_bps, &tx_bps);
+            if (i >= 5) {
+                assert(rx_bps >= 365000000ULL && rx_bps <= 377000000ULL);
+                assert(tx_bps >= 33500000ULL && tx_bps <= 36500000ULL);
+            }
+            t += 2000ULL;
+        }
+    }
+
+    /* 2. Jitter + multi-tab rapid burst (<1000ms) under 3s and 1s staircases */
+    for (int s = 0; s < 2; s++) {
+        struct rpc_wan_rate_state st;
+        uint64_t t = 20000ULL;
+        memset(&st, 0, sizeof(st));
+        for (int i = 0; i < 30; i++) {
+            uint64_t rx = staircase_bytes(true_rx, t, steps[s]);
+            uint64_t rx_bps = 0, tx_bps = 0;
+            uint64_t burst_rx = 0, burst_tx = 0;
+            rpc_wan_rate_sample(&st, "pppoe-wan", rx, 0, t, 0, 0, &rx_bps, &tx_bps);
+            rpc_wan_rate_sample(&st, "pppoe-wan", rx, 0, t + 300ULL, 0, 0, &burst_rx, &burst_tx);
+            assert(burst_rx == rx_bps);
+            if (i >= 6) {
+                assert(rx_bps >= 315000000ULL && rx_bps <= 425000000ULL);
+            }
+            t = (uint64_t)((int64_t)t + 2000 + jitter[i % 8]);
+        }
+    }
+
+    /* 3. Interface switch, counter reset, stale >30s gap, and 6s zero decay */
+    {
+        struct rpc_wan_rate_state st;
+        uint64_t t = 50000ULL, rx = 0, rx_bps = 0, tx_bps = 0;
+        memset(&st, 0, sizeof(st));
+        for (int i = 0; i < 8; i++) {
+            rx = staircase_bytes(true_rx, t, 1000ULL);
+            rpc_wan_rate_sample(&st, "pon", rx, 0, t, 0, 0, &rx_bps, &tx_bps);
+            t += 2000ULL;
+        }
+        assert(rx_bps >= 360000000ULL && rx_bps <= 382000000ULL);
+
+        /* Switch interface to pppoe-wan -> cleanly seeds without huge delta */
+        rpc_wan_rate_sample(&st, "pppoe-wan", 1000ULL, 0, t, 123456ULL, 0, &rx_bps, &tx_bps);
+        assert(rx_bps == 123456ULL);
+
+        /* Build up traffic then stop -> decays to 0 after full 6s idle window */
+        for (int i = 1; i <= 5; i++) {
+            t += 2000ULL;
+            rx = 1000ULL + (uint64_t)i * 92750000ULL;
+            rpc_wan_rate_sample(&st, "pppoe-wan", rx, 0, t, 0, 0, &rx_bps, &tx_bps);
+        }
+        assert(rx_bps > 300000000ULL);
+        for (int i = 0; i < 4; i++) {
+            t += 2000ULL;
+            rpc_wan_rate_sample(&st, "pppoe-wan", rx, 0, t, 0, 0, &rx_bps, &tx_bps);
+        }
+        assert(rx_bps == 0ULL);
+
+        /* Counter rollback (PPPoE redial) -> resets to 0 */
+        t += 2000ULL;
+        rpc_wan_rate_sample(&st, "pppoe-wan", 500ULL, 0, t, 0, 0, &rx_bps, &tx_bps);
+        assert(rx_bps == 0ULL);
+
+        /* Stale >30s gap -> resets to 0 */
+        t += 35000ULL;
+        rpc_wan_rate_sample(&st, "pppoe-wan", 999999999ULL, 0, t, 0, 0, &rx_bps, &tx_bps);
+        assert(rx_bps == 0ULL);
+    }
+    return 0;
+}
+"""
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'wan_rate'
+            subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-o', exe],
+                           input=source, text=True, check=True)
+            subprocess.run([exe], check=True)
+
+    def test_kernel_stat_group_1hz_patch(self):
+        patch = (ROOT / 'target/linux/zte/patches-7.3/774-net-zx279133-stat-group-1hz.patch').read_text()
+        self.assertIn('drivers/net/ethernet/zte/zx279133-shared-stats.h', patch)
+        self.assertIn('-\tu64 epoch = div_u64(get_jiffies_64(), 3 * HZ);', patch)
+        self.assertIn('+\tu64 epoch = div_u64(get_jiffies_64(), max_t(u32, 1U, HZ / 2));', patch)
+        self.assertIn('drivers/net/ethernet/zte/zx279133-offload-debug.h', patch)
+        self.assertIn('group_sample_ms=1000', patch)
 
     def test_viewer_only_worker(self):
         path = R / 'zte-pon-core/src/pon_shm'
@@ -115,6 +247,9 @@ int main(void) {
         self.assertIn('reader.viewer_ms()', slow)
         self.assertIn('!active() || file.write_all', slow)
         self.assertIn('fs::rename(&tmp, &target)', slow)
+        self.assertLess(slow.index('if !active()'), slow.index('probe_home_rtt_us(&active)'))
+        self.assertIn('autorate_state_fresh_at', slow)
+        self.assertNotRegex(slow, r'Command::|\.output\(')
         app = (R / 'zte-sqm-ctl/src/home_snapshot.rs').read_text()
         self.assertIn('if !active() || io.ctl_call', app)
         self.assertIn('LOCK_SH | LOCK_NB', app)
