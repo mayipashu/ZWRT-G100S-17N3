@@ -17,7 +17,7 @@ use crate::common::{
     resolve_path, run_cmd_status_code, run_cmd_stdout, set_mode, sha256_bytes, sha256_hex,
     write_file_mode,
 };
-use crate::uci_compat::{uci_quote, UciDoc, UciOrderedSection, UciValue};
+use crate::uci_compat::{uci_quote, UciDoc, UciEntry, UciOrderedSection, UciValue};
 use crate::wifi7::parsers::{
     allocate_addresses_from_seed, check_hostapd_original_ap, extract_macs_into,
     format_sha256_manifest, has_control_bytes, is_allowed_ap_option, is_supported_encryption,
@@ -124,9 +124,12 @@ impl Wifi7Context {
 
     pub fn prepare(&mut self) {
         self.plan = PreflightPlan::default();
+        self.state = MloState {
+            pending: self.state.pending,
+            ..MloState::default()
+        };
         if fs::symlink_metadata(resolve_path(BACKUP_DIR).join(MIGRATION_UNDO)).is_ok() {
             self.state.pending = true;
-            self.state.supported = false;
             self.state.reason = "无线迁移尚未完成，需恢复配置并核对热点运行参数".to_string();
             return;
         }
@@ -161,6 +164,13 @@ impl Wifi7Context {
         }
     }
 
+    fn is_mlo_ap(sec: &UciOrderedSection) -> bool {
+        sec.stype == "wifi-iface"
+            && sec.get_option("ifname") == Some(IFNAME)
+            && sec.get_option("mode") == Some("ap")
+            && sec.get_option("mlo") == Some("1")
+    }
+
     fn preflight(&mut self) {
         // Case 1: Managed (or conflicting) zte_wifi7_mlo section already exists.
         if let Some(sec) = self.plan.snapshot_doc.section_by_name(SECTION).cloned() {
@@ -172,11 +182,7 @@ impl Wifi7Context {
                     return;
                 }
             }
-            if sec.stype != "wifi-iface"
-                || sec.get_option("ifname") != Some(IFNAME)
-                || sec.get_option("mode") != Some("ap")
-                || sec.get_option("mlo") != Some("1")
-            {
+            if !Self::is_mlo_ap(&sec) {
                 self.state.reason = "专用配置名称已被占用，未修改现有接口".to_string();
                 return;
             }
@@ -186,13 +192,28 @@ impl Wifi7Context {
             self.refresh_runtime();
             if self.state.legacy {
                 self.state.reason = "检测到旧版独立热点，只能关闭并移除旧配置".to_string();
-            } else if !self.valid_backup(&sec) {
-                self.state.reason =
-                    "恢复快照缺失、损坏或托管配置已更改，已停止自动切换".to_string();
+            } else if !Self::intact_snapshot() {
+                self.state.reason = "恢复快照缺失或损坏，已停止自动切换".to_string();
                 return;
             } else if !self.state.active {
+                let auto_5g = self
+                    .plan
+                    .snapshot_doc
+                    .sections_by_type("wifi-device")
+                    .any(|dev| {
+                        dev.get_option("type") == Some("mac80211")
+                            && dev.get_option("band") == Some("5g")
+                            && dev.get_option("channel") == Some("auto")
+                    });
+                self.state.reason = if auto_5g {
+                    "5G 信道设为 auto 会导致 MLO 5G 链路无法就绪，请改用固定信道（如 149）或关闭 MLO"
+                } else {
+                    "双频 MLO 尚未就绪，请检查两条链路或关闭以恢复原热点"
+                }
+                .to_string();
+            } else if !Self::owner_matches(&sec) {
                 self.state.reason =
-                    "双频 MLO 尚未就绪，请检查两条链路或关闭以恢复原热点".to_string();
+                    "托管热点已被手动修改；关闭将恢复开启 MLO 前的原双频配置".to_string();
             }
             self.state.supported = true;
             return;
@@ -487,15 +508,17 @@ impl Wifi7Context {
         ]))
     }
 
-    fn valid_backup(&self, sec: &UciOrderedSection) -> bool {
-        if !Self::intact_snapshot() {
-            return false;
-        }
+    fn owner_matches(sec: &UciOrderedSection) -> bool {
         let backup = resolve_path(BACKUP_DIR);
         let Ok(stored_owner) = fs::read_to_string(backup.join("owner")) else {
             return false;
         };
         Self::owner_digest(sec) == stored_owner.trim()
+    }
+
+    // Only automatic migration requires the AP itself to be unedited.
+    fn valid_backup(&self, sec: &UciOrderedSection) -> bool {
+        Self::intact_snapshot() && Self::owner_matches(sec)
     }
 
     /// Upgrade only an existing, verified in-place AP under the normal Wi-Fi lock.
@@ -825,9 +848,22 @@ impl Wifi7Context {
             // Build candidate document removing the 2 AP sections and appending zte_wifi7_mlo.
             let mut remaining = UciDoc::default();
             for (idx, sec) in self.plan.snapshot_doc.sections.iter().enumerate() {
-                if idx != low_idx && idx != src_idx {
-                    remaining.sections.push(sec.clone());
+                if idx == low_idx || idx == src_idx {
+                    continue;
                 }
+                let mut sec = sec.clone();
+                // ACS can leave the 5 GHz MLD link down. Pin only the candidate radio.
+                if sec.stype == "wifi-device"
+                    && sec.id() == self.plan.high_dev
+                    && (sec.get_entry("channel").is_none() || sec.get_option("channel") == Some("auto"))
+                {
+                    sec.entries.retain(|entry| entry.key != "channel");
+                    sec.entries.push(UciEntry {
+                        key: "channel".into(),
+                        value: UciValue::Option("149".into()),
+                    });
+                }
+                remaining.sections.push(sec);
             }
             let mut cand = remaining.export_all();
             let quoted_ssid = uci_quote(&orig_ssid);
@@ -893,11 +929,14 @@ impl Wifi7Context {
             return true;
         }
 
-        // Non-legacy disable: verify backup integrity and ownership before restoring.
-        let Some(cur_sec) = self.plan.snapshot_doc.section_by_name(SECTION).cloned() else {
+        // Explicit disable requires the managed identity, not unchanged AP settings.
+        let Some(cur_sec) = self.plan.snapshot_doc.section_by_name(SECTION) else {
             return false;
         };
-        if !self.valid_backup(&cur_sec) {
+        if cur_sec.get_option("zte_owner") != Some(OWNER)
+            || !Self::is_mlo_ap(cur_sec)
+            || !Self::intact_snapshot()
+        {
             return false;
         }
         let backup = resolve_path(BACKUP_DIR);
@@ -1857,6 +1896,131 @@ mod tests {
     }
 
     #[test]
+    fn edited_mlo_allows_explicit_disable_but_not_migration() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnvGuard::new("wifi7-manual-");
+        let mut ctx = managed_ap(&env, &[]);
+        let cfg = resolve_path(CFG_PATH);
+        let edited = fs::read_to_string(&cfg).unwrap()
+            .replace("ParityHome", "Edited")
+            .replace("channel '149'", "channel '36'")
+            + "\nconfig wifi-iface 'uplink'\n\toption mode 'sta'\n";
+        fs::write(&cfg, edited).unwrap();
+        mock_live_ap(&env);
+        ctx.prepare();
+        assert!(ctx.state.active && ctx.state.supported);
+        assert_eq!(ctx.state.reason, "托管热点已被手动修改；关闭将恢复开启 MLO 前的原双频配置");
+        let before = migration_files();
+        assert!(ctx.migrate_lowlat().is_err());
+        assert_eq!(migration_files(), before);
+
+        // After reload both original BSSes must be live before the snapshot is removed.
+        env.write("iw", r#"#!/bin/sh
+[ "$*" = dev ] || exit 1
+echo 'Interface ap0
+ type AP
+ channel 1 (2412 MHz)
+Interface ap1
+ type AP
+ channel 36 (5180 MHz)'
+"#, true);
+        env.write("hostapd_cli", r#"#!/bin/sh
+case "$2" in ap0) freq=2412 ;; ap1) freq=5180 ;; *) exit 1 ;; esac
+echo "state=ENABLED
+freq=$freq
+bss[0]=$2
+bssid[0]=02:00:00:00:00:4d
+ssid[0]=ParityHome"
+"#, true);
+        ctx.run_apply(0, 1);
+        assert!(ctx.failure.is_empty(), "{}", ctx.failure);
+        assert!(!resolve_path(BACKUP_DIR).exists());
+        let restored = UciDoc::load_file(&cfg).unwrap();
+        assert!(restored.section_by_name(SECTION).is_none());
+        for name in ["default_radio0", "default_radio1"] {
+            let ap = restored.section_by_name(name).unwrap();
+            assert_eq!(ap.get_option("ssid"), Some("ParityHome"));
+            assert_eq!(ap.get_option("key"), Some("12345678"));
+        }
+        assert_eq!(restored.section_by_name("radio1").unwrap().get_option("channel"), Some("36"));
+        assert_eq!(restored.section_by_name("uplink").unwrap().get_option("mode"), Some("sta"));
+        assert!(restored.section_by_name("guest").is_some());
+    }
+
+    #[test]
+    fn disable_requires_intact_snapshot_and_managed_identity() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnvGuard::new("wifi7-restore-");
+        let mut ctx = managed_ap(&env, &[]);
+        let backup = resolve_path(BACKUP_DIR);
+        let cfg = fs::read_to_string(resolve_path(CFG_PATH)).unwrap();
+        for name in ["original", "manifest", "owner"] {
+            let file = backup.join(name);
+            let saved = env.root.join(name);
+            fs::rename(&file, &saved).unwrap();
+            match name {
+                "original" => fs::write(&file, "corrupted").unwrap(),
+                "owner" => std::os::unix::fs::symlink(&saved, &file).unwrap(),
+                _ => {} // missing manifest
+            }
+            assert!(!ctx.make_candidate(0));
+            ctx.prepare();
+            assert!(!ctx.state.supported);
+            assert_eq!(ctx.state.reason, "恢复快照缺失或损坏，已停止自动切换");
+            fs::rename(&saved, &file).unwrap();
+        }
+        assert!(Wifi7Context::intact_snapshot());
+        for (from, to) in [(OWNER, "other"), (IFNAME, "wlan9"), ("mlo '1'", "mlo '0'")] {
+            env.write("etc/config/wireless", &cfg.replace(from, to), false);
+            ctx.prepare();
+            assert!(!ctx.state.supported && !ctx.make_candidate(0));
+        }
+    }
+
+    #[test]
+    fn enable_pins_only_automatic_5g_channel_and_disable_restores_original() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (channel, expected) in [("auto", "149"), ("", "149"), ("36", "36")] {
+            let env = TestEnvGuard::new("wifi7-channel-");
+            env.install_mock_bins();
+            let mut cfg = make_wireless_cfg("", "").replace("band '2g'", "band '2g'\n\toption channel 'auto'");
+            if !channel.is_empty() {
+                cfg = cfg.replace("band '5g'", &format!("band '5g'\n\toption channel '{channel}'"));
+            }
+            env.write("etc/config/wireless", &cfg, false);
+            let mut ctx = Wifi7Context::new();
+            ctx.prepare();
+            assert!(ctx.state.supported, "{}", ctx.state.reason);
+            ctx.original_bytes = ctx.plan.snapshot_bytes.clone();
+            assert!(ctx.make_candidate(1));
+            assert_eq!(fs::read_to_string(resolve_path(BACKUP_DIR).join("original")).unwrap(), cfg);
+            fs::write(resolve_path(CFG_PATH), &ctx.candidate_bytes).unwrap();
+            ctx.prepare();
+            let doc = &ctx.plan.snapshot_doc;
+            assert_eq!(doc.section_by_name("radio0").unwrap().get_option("channel"), Some("auto"));
+            assert_eq!(doc.section_by_name("radio1").unwrap().get_option("channel"), Some(expected));
+            assert!(!ctx.state.reason.contains("auto"));
+            assert!(ctx.make_candidate(0));
+            assert_eq!(ctx.candidate_bytes, cfg.as_bytes());
+        }
+    }
+
+    #[test]
+    fn inactive_mlo_with_auto_5g_explains_how_to_recover() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnvGuard::new("wifi7-auto-");
+        let mut ctx = managed_ap(&env, &[]);
+        let cfg = fs::read_to_string(resolve_path(CFG_PATH)).unwrap()
+            .replace("channel '149'", "channel 'auto'")
+            .replace("ParityHome", "Edited");
+        env.write("etc/config/wireless", &cfg, false);
+        ctx.prepare();
+        assert!(ctx.state.managed && !ctx.state.active && ctx.state.supported);
+        assert_eq!(ctx.state.reason, "5G 信道设为 auto 会导致 MLO 5G 链路无法就绪，请改用固定信道（如 149）或关闭 MLO");
+        assert!(ctx.make_candidate(0));
+    }
+
+    #[test]
     fn migration_honours_uci_flock_and_preflight_inode() {
         let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let env = TestEnvGuard::new("wifi7-uci-lock-");
@@ -2245,7 +2409,7 @@ exit 1
         assert_eq!(mlo.get_option("uapsd"), Some("1"));
         let _ = fs::remove_dir_all(&backup);
 
-        // Case D: Ownership digest must be exact — unrecorded dtim_period/uapsd additions are rejected,
+        // Case D: Automatic migration requires an exact digest, unlike explicit disable,
         // while a verified migration that updates owner + manifest remains valid and cleanly restores APs.
         let legacy_mlo_str = format!(
             "config wifi-device 'radio0'\n\
@@ -2332,7 +2496,7 @@ exit 1
             "disabling migrated MLO must preserve independent radio lowlat tuning"
         );
 
-        // Any subsequent unrecorded modification (dtim_period or ssid) fails verification
+        // Subsequent user edits must still invalidate the automatic migration digest.
         let tampered_dtim = UciDoc::parse_strict(&format!(
             "{legacy_mlo_str}\toption dtim_period '3'\n\toption uapsd '0'\n"
         ))

@@ -89,7 +89,16 @@ const text = () => JSON.stringify(page.buildWifi7());
 	assert.match(text(), /尚未确认有终端同时接入/);
 	assert.match(text(), /"text":"原热点名称 <fixture>"/);
 	assert.equal(clock, 4000);
-	polls = [{ pending: false, configured: false, managed: false, active: false, links: 0 }];
+	for (const [active, reason] of [
+		[true, '托管热点已被手动修改；关闭将恢复开启 MLO 前的原双频配置'],
+		[false, '5G 信道设为 auto 会导致 MLO 5G 链路无法就绪，请改用固定信道（如 149）或关闭 MLO']
+	]) {
+		Object.assign(states.mlo, { active, links: active ? 2 : 1, reason });
+		await page.refreshWifi7();
+		assert.ok(text().includes(reason));
+		assert.equal(page.canSwitchWifi7('mlo'), true);
+	}
+	polls = [{ pending: false, configured: false, managed: false, active: false, links: 0, reason: '' }];
 	await page.changeWifi7('mlo');
 	assert.deepEqual(writes.splice(0), ['/usr/sbin/zte-wifi7 set-mlo 0']);
 	assert.match(prompts.at(-1), /恢复合并前.*两份热点配置/);

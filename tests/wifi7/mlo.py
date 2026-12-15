@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real UCI parser and production shell with isolated wireless files and mocked iw/wifi."""
+"""Real UCI parser and reference shell with isolated wireless files and mocked iw/wifi."""
 from pathlib import Path
 import argparse
 import hashlib
@@ -309,7 +309,9 @@ config wifi-iface 'zte_wifi7_mlo'
     assert not call("set-mlo", "0")["ok"]
     (backup / "aps").write_text(contents)
     current = cfg.read_text()
-    cfg.write_text(current + " option isolate '1'\n")
+    # A changed interface identity is not a harmless edit to the managed AP.
+    cfg.write_text(current.replace("zte-mld0", "wlan9"))
+    assert not wait()["supported"]
     assert not call("set-mlo", "0")["ok"]
     assert (backup / "original").read_text() == named
     cfg.write_text(current + "\nconfig wifi-iface 'extra'\n option disabled '1'\n")
