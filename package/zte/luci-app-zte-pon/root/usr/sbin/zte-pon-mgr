@@ -3018,7 +3018,7 @@ cmd_bind_bridge() {
 		fi
 	fi
 
-	logger -t zte-pon "Created D-13 bridge(s) (${created_bridges}) mode=$mode ports=(${sel_ports}) mcast=${mcast_vid:-none}"
+	logger -t zte-pon "已创建硬件桥接：$created_bridges，端口：$sel_ports"
 	printf '{"ok":true,"mode":"%s","bridges":' "$(json_escape "$mode")"
 	json_str_array "$created_bridges"
 	printf ',"ports":'
@@ -3084,7 +3084,7 @@ cmd_unbind_bridge() {
 	ubus call network reload >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1 || true
 	ip link del "$br_name" 2>/dev/null || true
 
-	logger -t zte-pon "Unbound D-13 bridge ${br_name}, restored ports=(${RESTORED_PORTS:-none})"
+	logger -t zte-pon "已解绑硬件桥接：$br_name，已恢复端口：$RESTORED_PORTS"
 	printf '{"ok":true,"bridge":"%s","vid":%d,"restored_ports":' "$(json_escape "$br_name")" "$target_vid"
 	json_str_array "$RESTORED_PORTS"
 	printf '}\n'

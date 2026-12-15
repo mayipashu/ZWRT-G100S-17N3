@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Offline verification for:
-// 1) Native QuickStart quickstart-card-v1 manifest + ESM Vue 3 read-only card + Lua card backend + uci-defaults layout hook
+// 1) Old card routes and auto-layout hooks stay absent; home consumes native snapshots.
 // 2) Dedicated 状态 -> 应用流量 view (view/status/apps.js): real 99-app official icons, canonical alias merging,
 //    generic-bucket exclusion, ZERO Q0..Q7 queue clutter (strict single-entry), dual Donut/Bar charts & per-device drawer.
 'use strict';
@@ -29,43 +29,19 @@ assert.ok(Buffer.byteLength(preloadStub, 'utf8') <= 128, 'preload stub must stay
 assert.equal(/exec|fetch|poll|document|window|mount/.test(preloadStub), false, 'preload stub must perform zero side effects');
 assert.equal(fs.existsSync(oldOverviewPath), false, 'old view/status/include/35_sqm_clients.js must stay removed');
 assert.equal(fs.existsSync(oldBadManifestPath), false, 'dotted plugin.zte-apps.json must not exist (invalid_filename)');
-assert.match(path.basename(manifestPath), /^[a-z][a-z0-9-]*\.json$/, 'manifest filename stem must have no dots');
-assert.equal(fs.existsSync(iconSpritePath), true, 'real sprite.webp must exist in zte-app-icons/');
-assert.equal(fs.existsSync(luaCtrlPath), true, 'Lua card controller must exist');
-assert.equal(fs.existsSync(layoutHookPath), true, 'uci-defaults layout hook must exist');
-
-const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-const luaSrc = fs.readFileSync(luaCtrlPath, 'utf8');
+for (const removed of [manifestPath, luaCtrlPath, layoutHookPath]) {
+	assert.equal(fs.existsSync(removed), false, 'obsolete card entry point: ' + removed);
+}
+const cardDir = path.join(pkgRoot, 'htdocs/luci-static/zte-apps');
+assert.ok(!fs.existsSync(cardDir) || !fs.readdirSync(cardDir).some(p => /^card\..*\.js$/.test(p)));
+assert.ok(fs.existsSync(iconSpritePath));
 const detailSrc = fs.readFileSync(detailJsPath, 'utf8');
 const acl = JSON.parse(fs.readFileSync(aclPath, 'utf8'));
 const menu = JSON.parse(fs.readFileSync(menuPath, 'utf8'));
 const realIconPack = JSON.parse(fs.readFileSync(iconJsonPath, 'utf8'));
 
-// 2. Exact QuickStart app.js pi() manifest validator
-const reqKeys = ['schemaVersion', 'id', 'title', 'glyph', 'abi', 'version', 'entry', 'apiBase', 'forms', 'stacked'];
-assert.deepEqual(Object.keys(manifest).sort(), reqKeys.slice().sort(), 'manifest must have exact 10 keys');
-assert.equal(manifest.schemaVersion, 1);
-assert.equal(manifest.abi, 'quickstart-card-v1');
-assert.match(manifest.id, /^plugin\.[a-z][a-z0-9-]{0,47}$/);
-assert.match(manifest.version, /^[A-Za-z0-9.+-]{1,64}$/);
-assert.match(manifest.glyph, /^[a-z-]{1,32}$/);
-assert.match(manifest.entry, /^\/luci-static\/[a-z][a-z0-9-]*\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.[a-f0-9]{8,64}\.js$/);
-assert.match(manifest.apiBase, /^\/cgi-bin\/luci\/admin\/services\/[a-z][a-z0-9-]*\/card$/);
-for (const [fk, fv] of Object.entries(manifest.forms)) {
-	assert.ok(['standard', 'summary'].includes(fk));
-	assert.deepEqual(Object.keys(fv).sort(), ['minHeight', 'minWidth']);
-	assert.ok(Number.isInteger(fv.minWidth) && fv.minWidth >= 240 && fv.minWidth <= 1200);
-	assert.ok(Number.isInteger(fv.minHeight) && fv.minHeight >= 100 && fv.minHeight <= 1600);
-}
-assert.ok(Array.isArray(manifest.stacked) && manifest.stacked.every(s => s === 'summary' && manifest.forms[s]));
-assert.ok(Buffer.byteLength(JSON.stringify(manifest), 'utf8') <= 8192);
-
-const cardFilePath = path.join(pkgRoot, 'htdocs', manifest.entry.replace(/^\//, ''));
-assert.equal(fs.existsSync(cardFilePath), true, `manifest.entry must exist on disk: ${cardFilePath}`);
-const cardSrc = fs.readFileSync(cardFilePath, 'utf8');
-
 // 3. Static security, single-entry (ZERO Q0..Q7 queues on status/apps), icon pack, menu & ACL invariants
-for (const [label, src] of [['native card ESM', cardSrc], ['view/status/apps.js', detailSrc]]) {
+for (const [label, src] of [['view/status/apps.js', detailSrc]]) {
 	assert.equal(/\.innerHTML\s*=/.test(src), false, `${label}: must never use innerHTML`);
 	assert.equal(/\.outerHTML\s*=/.test(src), false, `${label}: must never use outerHTML`);
 	assert.equal(/insertAdjacentHTML/.test(src), false, `${label}: must never use insertAdjacentHTML`);
@@ -75,18 +51,6 @@ for (const [label, src] of [['native card ESM', cardSrc], ['view/status/apps.js'
 assert.equal(/prefers-color-scheme:\s*dark/.test(detailSrc), false, 'status/apps must not blindly override Argon light');
 assert.equal(/makeQueueTag|zsa-q|流控与 VIP 策略|POLICY_META/.test(detailSrc), false, 'status/apps must NOT show SQM queues/policy (strict single-entry)');
 assert.equal(/'队列'/.test(detailSrc), false, 'status/apps must NOT have a 队列 column');
-assert.equal(/href\s*:|admin\/status\/apps|<a\b|h\(\s*['"]a['"]|h\(\s*['"]button['"]/.test(cardSrc), false, 'homepage card must be 100% pure read-only display (no links/buttons)');
-assert.match(luaSrc, /8192|7400/, 'Lua card backend must enforce <8192 byte cap');
-assert.match(luaSrc, /在线高清视频.*YouTube/);
-assert.match(luaSrc, /飞书协作.*飞书/);
-assert.match(luaSrc, /app_id\s*>\s*0/, 'Lua card backend must drop app_id <= 0 category fallback buckets');
-assert.match(luaSrc, /社交通讯服务/);
-assert.match(luaSrc, /zte-app-icons\/apps\.json/);
-const layoutSrc = fs.readFileSync(layoutHookPath, 'utf8');
-assert.match(layoutSrc, /cards\.d\/zte-apps\.json/);
-assert.match(layoutSrc, /doc\.value\.rows/);
-assert.match(layoutSrc, /chmod 0600/);
-
 assert.ok(realIconPack.count >= 90 && realIconPack.by_name['微信'] && realIconPack.by_name['英雄联盟手游']);
 assert.ok(menu['admin/ont/npu'] && menu['admin/status/apps']);
 assert.equal(menu['admin/status/apps'].title, '应用流量');
@@ -97,132 +61,6 @@ assert.deepEqual(acl['luci-zte-home-apps'].read.file['/usr/sbin/sqm-npu-ctl mac-
 assert.equal(acl['luci-zte-home-apps'].write, undefined);
 assert.ok(Object.keys(acl['luci-app-zte-sqm'].read.file).every(k => k.endsWith(' status')));
 
-// 4. Test Native QuickStart ESM Card Component (card.<hash>.js) via minimal Vue 3 runtime harness
-async function testNativeCard() {
-	let mountedFn = null;
-	let unmountedFn = null;
-	const styles = [];
-	const intervals = [];
-	let cleared = 0;
-
-	const vueRuntime = {
-		defineComponent: obj => obj,
-		h: (tag, props, children) => ({ tag, props: props || {}, children: Array.isArray(children) ? children : (children != null ? [children] : []) }),
-		ref: v => ({ value: v }),
-		onMounted: fn => { mountedFn = fn; },
-		onUnmounted: fn => { unmountedFn = fn; }
-	};
-
-	const walkV = node => {
-		if (!node || typeof node !== 'object') return [];
-		const out = [node];
-		for (const c of (node.children || [])) out.push(...walkV(c));
-		return out;
-	};
-	const textV = node => {
-		if (typeof node === 'string' || typeof node === 'number') return String(node);
-		if (!node || typeof node !== 'object') return '';
-		return (node.children || []).map(textV).filter(Boolean).join(' ');
-	};
-
-	// Transform ESM import/export into evaluable factory strictly for offline unit testing
-	const bodySrc = cardSrc
-		.replace(/import\s*\{[^}]+\}\s*from\s*['"][^'"]+['"];?/, '')
-		.replace(/export\s+const\s+apiVersion\s*=\s*1;?/, 'const apiVersion = 1;')
-		.replace(/export\s+default\s+/, 'const __default = ') + '\nreturn { apiVersion, default: __default };';
-
-	let now = 200000;
-	let reqReply = null;
-	const docListeners = {};
-
-	const mod = Function(
-		'defineComponent', 'h', 'ref', 'onMounted', 'onUnmounted',
-		'document', 'Date', 'setInterval', 'clearInterval',
-		bodySrc
-	)(
-		vueRuntime.defineComponent, vueRuntime.h, vueRuntime.ref, vueRuntime.onMounted, vueRuntime.onUnmounted,
-		{
-			hidden: false,
-			head: { appendChild: el => styles.push(el) },
-			getElementById: id => styles.find(s => s.id === id) || null,
-			createElement: tag => ({ tag, id: '', textContent: '' }),
-			addEventListener: (ev, fn) => { docListeners[ev] = fn; },
-			removeEventListener: (ev, fn) => { if (docListeners[ev] === fn) delete docListeners[ev]; }
-		},
-		{ now: () => now },
-		(fn, ms) => { const id = { fn, ms }; intervals.push(id); return id; },
-		() => { cleared++; }
-	);
-
-	assert.equal(mod.apiVersion, 1, 'card must export apiVersion = 1');
-	assert.equal(typeof mod.default.setup, 'function');
-
-	const ctx = {
-		form: 'standard',
-		apiBase: manifest.apiBase,
-		async request(p) {
-			assert.equal(p, '/summary');
-			return reqReply;
-		}
-	};
-	const renderFn = mod.default.setup({ context: ctx });
-
-	reqReply = {
-		available: true,
-		total_apps: 3,
-		clients: 3,
-		icon_ver: realIconPack.ver,
-		cols: realIconPack.cols,
-		rows: realIconPack.rows,
-		apps: [
-			{ id: 5001, cat_id: 1, name: '英雄联盟手游', pos: realIconPack.by_name['英雄联盟手游'], bytes: 800000, hits: 50, devs: ['iPad'], dev_count: 1 },
-			{ id: 5101, cat_id: 5, name: '微信', pos: realIconPack.by_name['微信'], bytes: 500000, hits: 70, devs: ['iPad', 'Xiaomi-17-Pro-Max'], dev_count: 2 },
-			{ id: 5203, cat_id: 4, name: '哔哩哔哩', pos: realIconPack.by_name['哔哩哔哩'], bytes: 300000, hits: 20, devs: ['iPhone'], dev_count: 1 }
-		]
-	};
-
-	mountedFn();
-	await new Promise(r => setImmediate(r));
-	assert.equal(styles.length, 1);
-	assert.equal(intervals.length, 1);
-	assert.equal(intervals[0].ms, 5000);
-
-	const v0 = renderFn();
-	const nodes0 = walkV(v0);
-	assert.equal(v0.props['data-zte-apps-readonly'], '1');
-	assert.equal(nodes0.some(n => n.tag === 'a' || n.tag === 'button'), false, 'zero links or buttons in read-only card');
-	assert.equal(nodes0.some(n => typeof n.props.onClick === 'function'), false, 'zero click handlers in read-only card');
-	const sprites0 = nodes0.filter(n => n.props['data-sprite-icon']);
-	assert.equal(sprites0.length, 3, 'all 3 apps render real sprite icons');
-	assert.match(sprites0[0].props.style.backgroundImage, new RegExp(`sprite\\.webp\\?v=${realIconPack.ver}`));
-	assert.equal(sprites0[0].props.style.backgroundSize, '360px 360px');
-	assert.match(textV(v0), /英雄联盟手游/);
-	assert.match(textV(v0), /iPad \+1/);
-
-	// Summary form uses 30px icons cleanly
-	ctx.form = 'summary';
-	const vSum = renderFn();
-	const sumSprites = walkV(vSum).filter(n => n.props['data-sprite-icon']);
-	assert.equal(sumSprites[0].props.style.backgroundSize, '300px 300px');
-	ctx.form = 'standard';
-
-	// Poll #1 (+5s): active app gets green live corner dot & moves to top
-	now += 5000;
-	reqReply = JSON.parse(JSON.stringify(reqReply));
-	reqReply.apps[2].bytes += 200000; // 哔哩哔哩 active now!
-	await intervals[0].fn();
-	const v1 = renderFn();
-	const appOrder = walkV(v1).filter(n => n.props['data-card-app']).map(n => n.props['data-card-app']);
-	assert.equal(appOrder[0], '哔哩哔哩', 'actively transferring app rises to first slot');
-	assert.ok(walkV(v1).some(n => String(n.props.class || '').includes('qza-live-pin')));
-
-	// Unmount cleans up interval & visibility listener
-	unmountedFn();
-	assert.equal(cleared, 1);
-	assert.equal(docListeners.visibilitychange, undefined);
-}
-
-// 5. Test Full Detail Page (view/status/apps.js) — Canonicalization, Generic-Bucket Exclusion & ZERO Queue Clutter
 async function testDetailPage() {
 	function E(tag, attr, content) {
 		if (Array.isArray(tag)) return E('#fragment', {}, tag);
@@ -349,9 +187,8 @@ async function testDetailPage() {
 }
 
 (async () => {
-	await testNativeCard();
 	await testDetailPage();
-	console.log('PASS: Native quickstart-card-v1 Read-Only Card + Clean Zero-Queue Status/Apps View + Canonical/Generic Filter + 99-App Icons');
+	console.log('PASS: No obsolete card routes + Clean Zero-Queue Status/Apps View + Canonical/Generic Filter + 99-App Icons');
 })().catch(err => {
 	console.error(err);
 	process.exitCode = 1;

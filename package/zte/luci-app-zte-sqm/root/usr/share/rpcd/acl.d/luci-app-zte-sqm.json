@@ -93,7 +93,7 @@
 	},
 
 	"luci-zte-home-apps": {
-		"description": "Grant read-only access to per-device live app and traffic charts on iStoreOS Home (QuickStart)",
+		"description": "只读访问应用流量详情和各终端的使用记录",
 		"read": {
 			"cgi-io": [
 				"exec"

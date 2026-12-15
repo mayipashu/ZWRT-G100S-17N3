@@ -3,14 +3,14 @@
 # Low-latency CPU0/CPU1 core isolation, PON/WOE IRQ affinity, and MT7993 AQL tuning
 # for ZTE ZXEN G100S-17N3 / G100P-17N3.
 #
-# - Pins control-plane daemons (and all their threads, e.g. Go quickstart) to CPU0
+# - Pins control-plane daemons (and all their threads) to CPU0
 #   at nice +5 so CPU1 stays dedicated to MT7993 PCIe Wi-Fi 7 IRQ / TASKLET / NET_RX.
 # - Pins zx279133-pon IRQ to CPU0 and keeps mt7996e / zx-woe-rx on CPU1.
 # - Tightens MT7993 AQL queue limits & threshold (compatible with EHT160 256-MPDU
 #   aggregation and WOE PS wake-drain) while remaining instantly reversible via `stop`.
 START=99
 
-LOWLAT_COMMS="uhttpd,rpcd,quickstart,dnsmasq,usteerd,sqm-npu-autorate,sqm-npu-autorat,zte-pond,zte-pon-mgr"
+LOWLAT_COMMS="uhttpd,rpcd,dnsmasq,usteerd,sqm-npu-autorate,sqm-npu-autorat,zte-pond,zte-pon-mgr"
 
 is_ram_rescue() {
 	[ -e /proc/device-tree/chosen/linux,initrd-start ] && return 0
@@ -126,7 +126,7 @@ start() {
 	is_ram_rescue && return 0
 	lowlat_apply_all
 
-	# One-shot delayed pass catches late-starting daemons (quickstart, usteerd,
+	# One-shot delayed pass catches late-starting daemons (usteerd,
 	# sqm-npu-autorate) and Wi-Fi phy0 debugfs creation without leaving a daemon.
 	(
 		mkdir /tmp/g100s-lowlat.lock 2>/dev/null || exit 0

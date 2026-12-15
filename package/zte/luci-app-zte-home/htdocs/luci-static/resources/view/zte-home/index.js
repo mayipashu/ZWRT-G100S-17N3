@@ -15,12 +15,6 @@ var callPonHome = rpc.declare({
 	expect: { '': {} }
 });
 
-var callOtaStatus = rpc.declare({
-	object: 'luci.zte-ota',
-	method: 'status',
-	expect: { '': {} }
-});
-
 var callOtaCheck = rpc.declare({
 	object: 'luci.zte-ota',
 	method: 'check',
@@ -819,7 +813,7 @@ var ROUTE_META = {
 var DETAIL_FINDER_KEYS = [
 	{ key: 'chain',    title: '全光链路详情', icon: 'network',  words: '光路 网络拓扑 链路' },
 	{ key: 'hardware', title: '硬件状态',     icon: 'cpu',      words: 'CPU 处理器 性能 调频 负载' },
-	{ key: 'memory',   title: '内存状态',     icon: 'cpu',      words: '内存 ZRAM 缓存 物理内存' },
+	{ key: 'memory',   title: '内存状态',     icon: 'cpu',      words: '内存 压缩 缓存 物理内存' },
 	{ key: 'temp',     title: '设备温度',     icon: 'activity', words: '温控 散热 传感器 温度' },
 	{ key: 'ports',    title: '物理接口',     icon: 'jack',     words: 'LAN USB PON 网口 速率' }
 ];
@@ -879,14 +873,28 @@ function applyTheme(dark, persist) {
 	}
 }
 
-/* ── Main LuCI 25.12 View ───────────────────────────────────────────── */
+function readIconPack() {
+	if (typeof fetch !== 'function')
+		return Promise.resolve(null);
+	return fetch(staticResource('zte-app-icons/apps.json'), { credentials: 'same-origin' })
+		.then(function(r) { return r.ok ? r.json() : null; })
+		.catch(function() { return null; });
+}
+
+function confirmedUpgrade(plan, snapshot) {
+	return !!(plan && snapshot && snapshot.available === true && snapshot.phase === 'confirmed' &&
+		plan.transaction_id && snapshot.transaction_id === plan.transaction_id &&
+		plan.boot_id_before && snapshot.boot_id && snapshot.boot_id !== plan.boot_id_before &&
+		plan.target_version && snapshot.current_version === plan.target_version &&
+		plan.target_build_id && snapshot.build_id === plan.target_build_id);
+}
 
 return view.extend({
 	load: function() {
 		ensureCss();
 		return Promise.all([
 			resolveDefault(callPonHome(), null),
-			resolveDefault(callOtaStatus(), null)
+			readIconPack()
 		]);
 	},
 
@@ -895,7 +903,7 @@ return view.extend({
 		ensureCss();
 
 		var initHome = Array.isArray(initial) ? initial[0] : null;
-		var initOta = Array.isArray(initial) ? initial[1] : null;
+		var icons = (Array.isArray(initial) && initial[1]) || {};
 
 		if (typeof document !== 'undefined') {
 			if (document.body)
@@ -929,8 +937,6 @@ return view.extend({
 			otaError: '',
 			otaSource: 'auto',
 			otaKeepConfig: true,
-			otaTimer: null,
-			otaBgCheckTimer: null,
 			otaFlashTimer: null,
 			otaFlashing: false,
 			finderSelected: 0,
@@ -1116,7 +1122,7 @@ return view.extend({
 				el('button', { type: 'button', 'class': 'node', 'data-detail': 'accel' }, [
 					el('span', { 'class': 'tile' }, [ makeIcon('cpu') ]),
 					el('span', { 'class': 'k', text: 'PPU / ZCAM' }),
-					el('span', { 'class': 'v' }, [ '命中率 ', refs.topoNpuHit ]),
+					el('span', { 'class': 'v' }, [ '硬件连接占比 ', refs.topoNpuHit ]),
 					el('span', { 'class': 'way', 'aria-hidden': 'true' }, [ refs.topoNpuWay ])
 				]),
 				el('button', { type: 'button', 'class': 'node gateway', 'data-detail': 'gateway' }, [
@@ -1669,6 +1675,9 @@ return view.extend({
 			state.homeOk = true;
 			state.homeErr = '';
 			state.lastPollTs = Date.now();
+			applyAppsData(d.apps);
+			if (!state.otaFlashing)
+				applyOtaStatus(d.update_summary || { available: false });
 
 			var dev = d.device || {};
 			var cpu = d.cpu || {};
@@ -1709,8 +1718,8 @@ return view.extend({
 			else
 				refs.topoPonWay.textContent = '未注册';
 
-			refs.topoNpuHit.textContent = (npu.hit_pct != null && isFinite(Number(npu.hit_pct)))
-				? Number(npu.hit_pct).toFixed(1) + '%'
+			refs.topoNpuHit.textContent = (npu.hw_flow_pct != null && isFinite(Number(npu.hw_flow_pct)))
+				? Number(npu.hw_flow_pct).toFixed(1) + '%'
 				: '--';
 			refs.topoNpuWay.textContent = npu.hw_offload_enabled === true
 				? '硬件直通'
@@ -1787,7 +1796,7 @@ return view.extend({
 			renderPorts(d);
 		}
 
-		/* ── Active Apps Polling (/cgi-bin/luci/admin/services/zte-apps/card) ─ */
+		/* ── Active applications from the same bounded home snapshot ─ */
 
 		function applyAppsData(data) {
 			if (!data || typeof data !== 'object' || !data.available || !Array.isArray(data.apps) || !data.apps.length) {
@@ -1805,15 +1814,16 @@ return view.extend({
 			var now = Date.now();
 			var dt = state.appsPrevTs > 0 ? (now - state.appsPrevTs) / 1000 : 0;
 			var validDt = dt >= 0.5 && dt <= 60;
-			var nextMap = {};
+			var nextMap = Object.create(null);
 
-			var cols = Math.max(1, Number(data.cols) || 10);
-			var rows = Math.max(1, Number(data.rows) || 10);
-			var iconVer = data.icon_ver ? String(data.icon_ver) : '';
+			var cols = Math.max(1, Number(icons.cols) || 10);
+			var rows = Math.max(1, Number(icons.rows) || 10);
+			var iconVer = icons.ver ? String(icons.ver) : '';
 			var spriteUrl = staticResource('zte-app-icons/sprite.webp') + (iconVer ? ('?v=' + encodeURIComponent(iconVer)) : '');
 
 			var enriched = data.apps.map(function(ap) {
 				var name = String(ap.name || '应用');
+				var pos = (icons.by_name && icons.by_name[name]) || (icons.by_id && icons.by_id[ap.id]);
 				var bytes = Math.max(0, Number(ap.bytes) || 0);
 				var hits = Math.max(0, Number(ap.hits) || 0);
 				var prev = state.appsPrevMap ? state.appsPrevMap[name] : null;
@@ -1832,7 +1842,7 @@ return view.extend({
 					id: Number(ap.id) || 0,
 					cat_id: Number(ap.cat_id) || 0,
 					name: name,
-					pos: (Array.isArray(ap.pos) && ap.pos.length >= 2) ? [ Number(ap.pos[0]), Number(ap.pos[1]) ] : null,
+					pos: (Array.isArray(pos) && pos.length >= 2) ? [ Number(pos[0]), Number(pos[1]) ] : null,
 					bytes: bytes,
 					hits: hits,
 					active_sec: Number(ap.active_sec) || 0,
@@ -1899,68 +1909,17 @@ return view.extend({
 			}
 		}
 
-		function pollAppsOnce() {
-			if (state.disposed || state.otaFlashing)
-				return Promise.resolve();
-			if (typeof document !== 'undefined' && document.hidden)
-				return Promise.resolve();
-			if (typeof fetch !== 'function') {
-				applyAppsData(null);
-				return Promise.resolve();
-			}
-			return fetch(luciUrl('admin/services/zte-apps/card'), {
-				credentials: 'same-origin',
-				cache: 'no-store'
-			}).then(function(res) {
-				if (!res || !res.ok)
-					return null;
-				return res.json();
-			}).then(function(json) {
-				if (!state.disposed)
-					applyAppsData(json);
-			}).catch(function() {
-				if (!state.disposed && !state.appsList.length)
-					applyAppsData(null);
+		// Actions are explicit writes. A single native read supplies all progress and app data.
+		function refreshUpgrade() {
+			return callPonHome().then(function(res) {
+				if (!state.disposed && res)
+					applyHomeData(res);
 			});
-		}
-
-		/* ── OTA Integration (luci.zte-ota) ─────────────────────────── */
-
-		function stopOtaPoller() {
-			if (state.otaTimer) {
-				clearTimeout(state.otaTimer);
-				state.otaTimer = null;
-			}
-		}
-
-		function scheduleOtaPoller(delayMs) {
-			stopOtaPoller();
-			if (state.disposed || state.otaFlashing)
-				return;
-			state.otaTimer = setTimeout(function() {
-				if (state.disposed || state.otaFlashing)
-					return;
-				if (typeof document !== 'undefined' && document.hidden) {
-					scheduleOtaPoller(1000);
-					return;
-				}
-				callOtaStatus().then(function(res) {
-					if (state.disposed)
-						return;
-					applyOtaStatus(res);
-					var ph = (res && res.phase) || (res && res.state && res.state.phase) || 'idle';
-					if (ph === 'downloading' || ph === 'verifying')
-						scheduleOtaPoller(500);
-				}).catch(function() {
-					if (!state.disposed)
-						scheduleOtaPoller(1500);
-				});
-			}, delayMs);
 		}
 
 		function updateOtaPill() {
 			var o = state.ota;
-			if (!o || o.ok === false) {
+			if (!o || o.ok === false || o.available === false) {
 				refs.otaPill.classList.add('hide');
 				return;
 			}
@@ -2004,36 +1963,52 @@ return view.extend({
 				renderOtaDialog();
 		}
 
-		function startRebootProbe() {
+		function startRebootProbe(plan) {
+			var attempts = 0;
 			if (state.otaFlashTimer)
 				clearTimeout(state.otaFlashTimer);
-			state.otaFlashTimer = setTimeout(function probeLoop() {
+			function waitForBoot() {
 				if (state.disposed)
 					return;
-				if (typeof fetch !== 'function')
+				if (++attempts > 80) {
+					state.otaFlashing = false;
+					state.otaError = '尚未确认升级结果，请重新登录查看固件版本和配置恢复状态。';
+					renderOtaDialog();
 					return;
-				fetch(window.location.href, { cache: 'no-store', credentials: 'same-origin' })
-					.then(function(r) {
-						if (r && r.ok) {
-							window.location.reload();
-							return;
-						}
-						state.otaFlashTimer = setTimeout(probeLoop, 3000);
-					})
-					.catch(function() {
-						state.otaFlashTimer = setTimeout(probeLoop, 3000);
-					});
-			}, 15000);
+				}
+				state.otaFlashTimer = setTimeout(probe, 3000);
+			}
+			function probe() {
+				if (state.disposed)
+					return;
+				callPonHome().then(function(data) {
+					if (state.disposed)
+						return;
+					var result = data && data.update_summary;
+					if (confirmedUpgrade(plan, result)) {
+						window.location.reload();
+						return;
+					}
+					if (result && result.transaction_id === plan.transaction_id && result.phase === 'error') {
+						state.otaFlashing = false;
+						state.otaError = '升级未获确认，请检查设备版本和配置恢复状态。';
+						applyOtaStatus(result);
+						return;
+					}
+					waitForBoot();
+				}).catch(waitForBoot);
+			}
+			state.otaFlashTimer = setTimeout(probe, 15000);
 		}
 
 		function renderOtaDialog() {
 			clearNode(refs.otaBody);
 			var o = state.ota || {};
 			var dev = o.device || {};
-			var chk = o.check || null;
+			var chk = o.check && o.check.checked_at ? o.check : null;
 			var st = o.state || {};
 			var phase = state.otaFlashing ? 'flashing' : (o.phase || st.phase || 'idle');
-			var curVer = o.current_version || dev.current_version || '2.0.0';
+			var curVer = o.current_version || dev.current_version || '--';
 			var latestVer = o.latest_version || (chk && chk.latest_version) || '';
 			var hasUpdate = o.update_available === true || (chk && chk.update_available === true);
 			var readyToFlash = phase === 'ready' && (o.ready_to_flash === true || st.ready_to_flash === true);
@@ -2139,12 +2114,29 @@ return view.extend({
 				return el('button', {
 					type: 'button',
 					'class': state.otaSource === src.id ? 'is-active' : '',
-					disabled: inFlight || state.otaBusy,
+					disabled: inFlight || readyToFlash || state.otaBusy,
 					text: src.label,
 					onClick: function() {
-						state.otaSource = src.id;
+						if (src.id === state.otaSource)
+							return;
+						state.otaBusy = true;
+						state.otaError = '';
 						renderOtaDialog();
-						resolveDefault(callOtaSetMirror(src.id), null);
+						callOtaSetMirror(src.id).then(function(res) {
+							if (!res || !res.ok)
+								throw new Error('无法保存下载线路');
+							state.otaSource = src.id;
+							return callOtaCheck(true, true, null);
+						}).then(function(res) {
+							if (!res || !res.ok)
+								throw new Error('无法检查更新');
+							state.otaBusy = false;
+							return refreshUpgrade();
+						}).catch(function() {
+							state.otaBusy = false;
+							state.otaError = '无法切换线路或检查更新，请稍后重试。';
+							renderOtaDialog();
+						});
 					}
 				});
 			}));
@@ -2163,9 +2155,7 @@ return view.extend({
 							state.otaBusy = false;
 							if (res && res.ok === false)
 								state.otaError = res.error || '重新校验失败';
-							return callOtaStatus();
-						}).then(function(stRes) {
-							applyOtaStatus(stRes);
+							return refreshUpgrade();
 						}).catch(function(err) {
 							state.otaBusy = false;
 							state.otaError = (err && err.message) ? String(err.message) : '重新校验失败';
@@ -2282,9 +2272,7 @@ return view.extend({
 							state.otaBusy = false;
 							if (res && res.ok === false)
 								state.otaError = res.error || '检查更新失败';
-							return callOtaStatus();
-						}).then(function(stRes) {
-							applyOtaStatus(stRes);
+							return refreshUpgrade();
 						}).catch(function(err) {
 							state.otaBusy = false;
 							state.otaError = (err && err.message) ? String(err.message) : '检查更新失败';
@@ -2301,15 +2289,13 @@ return view.extend({
 					disabled: state.otaBusy || phase === 'flashing',
 					text: '取消',
 					onClick: function() {
-						stopOtaPoller();
+
 						state.otaBusy = true;
 						state.otaError = '';
 						renderOtaDialog();
 						callOtaCancel().then(function() {
 							state.otaBusy = false;
-							return callOtaStatus();
-						}).then(function(stRes) {
-							applyOtaStatus(stRes);
+							return refreshUpgrade();
 						}).catch(function(err) {
 							state.otaBusy = false;
 							state.otaError = (err && err.message) ? String(err.message) : '取消失败';
@@ -2331,7 +2317,7 @@ return view.extend({
 								!window.confirm('已取消勾选保留配置，升级后设备将恢复出厂默认设置。确定继续？'))
 								return;
 						}
-						stopOtaPoller();
+
 						state.otaBusy = true;
 						state.otaError = '';
 						renderOtaDialog();
@@ -2343,10 +2329,9 @@ return view.extend({
 								return;
 							}
 							state.otaFlashing = true;
-							if (typeof poll !== 'undefined' && typeof poll.stop === 'function')
-								poll.stop();
+
 							renderOtaDialog();
-							startRebootProbe();
+							startRebootProbe(res);
 						}).catch(function(err) {
 							state.otaBusy = false;
 							state.otaError = (err && err.message) ? String(err.message) : '启动刷写失败';
@@ -2354,7 +2339,7 @@ return view.extend({
 						});
 					}
 				}));
-			} else if (hasUpdate && (phase === 'idle' || phase === 'error')) {
+			} else if (hasUpdate && (phase === 'idle' || phase === 'confirmed' || phase === 'error')) {
 				actions.appendChild(el('button', {
 					type: 'button',
 					'class': 'ota-btn ota-btn-primary',
@@ -2371,8 +2356,8 @@ return view.extend({
 								renderOtaDialog();
 								return;
 							}
-							scheduleOtaPoller(500);
-							return callOtaStatus().then(applyOtaStatus);
+
+							return refreshUpgrade();
 						}).catch(function(err) {
 							state.otaBusy = false;
 							state.otaError = (err && err.message) ? String(err.message) : '无法开始下载';
@@ -2391,14 +2376,7 @@ return view.extend({
 			closeDialog(refs.detailDialog);
 			renderOtaDialog();
 			openDialog(refs.otaDialog);
-			callOtaStatus().then(function(res) {
-				if (!state.disposed) {
-					applyOtaStatus(res);
-					var ph = (res && res.phase) || (res && res.state && res.state.phase) || 'idle';
-					if (ph === 'downloading' || ph === 'verifying')
-						scheduleOtaPoller(500);
-				}
-			}).catch(function() {});
+			refreshUpgrade().catch(function() {});
 		}
 
 		/* ── Detail Modal Builders (100% Live Data, Safe DOM only) ───── */
@@ -2499,7 +2477,7 @@ return view.extend({
 			} else if (key === 'os') {
 				title = '系统与固件';
 				ico = 'settings';
-				var otaVer = (state.ota && state.ota.current_version) || '2.0.0';
+				var otaVer = (state.ota && state.ota.current_version) || '--';
 				var otaLatest = (state.ota && state.ota.latest_version) || '';
 				var otaHasUp = state.ota && state.ota.update_available === true;
 				var ovFree = dev.overlay_free_kb != null ? (Number(dev.overlay_free_kb) / 1024).toFixed(1) + ' MiB' : '--';
@@ -2540,8 +2518,10 @@ return view.extend({
 				title = 'PPU / ZCAM 硬件加速';
 				ico = 'bolt';
 				appendSection(refs.detailBody, '硬件转发引擎', [
-					[ '硬件直通命中率', npu.hit_pct != null ? (Number(npu.hit_pct).toFixed(1) + '%') : '--' ],
-					[ '硬件加速连接数', (npu.conntrack_hw != null ? npu.conntrack_hw : '--') + ' / ' + (npu.conntrack_total != null ? npu.conntrack_total : '--') ],
+					[ '硬件加速连接占比', npu.hw_flow_pct != null ? (Number(npu.hw_flow_pct).toFixed(1) + '%') : '--' ],
+					[ '硬件加速连接', npu.conntrack_hw != null ? npu.conntrack_hw : '--' ],
+					[ '软件加速连接', npu.conntrack_sw != null ? npu.conntrack_sw : '--' ],
+					[ '全部连接', npu.conntrack_total != null ? npu.conntrack_total : '--' ],
 					[ 'ZCAM 活跃表项', npu.zcam_used != null ? String(npu.zcam_used) : '--' ],
 					[ '硬件流表加速', npu.hw_offload_enabled === true ? '已开启' : '未开启' ],
 					[ 'NAT 转发模式', Number(npu.fullcone) === 2 ? 'FullCone v2' : (Number(npu.fullcone) >= 1 ? 'FullCone NAT' : '标准 NAT') ],
@@ -2584,7 +2564,7 @@ return view.extend({
 					[ '接入制式', fmtPonModeLabel(pon.mode) ],
 					[ '注册状态', pon.state ? String(pon.state) : '--' ],
 					[ '接收光功率', pon.rx_dbm != null ? (fmtSigned(pon.rx_dbm, 2) + ' dBm') : '--' ],
-					[ '硬件直通命中率', npu.hit_pct != null ? (Number(npu.hit_pct).toFixed(1) + '%') : '--' ],
+					[ '硬件加速连接占比', npu.hw_flow_pct != null ? (Number(npu.hw_flow_pct).toFixed(1) + '%') : '--' ],
 					[ '链路延迟', wan.rtt_ms != null ? (Number(wan.rtt_ms).toFixed(1) + ' ms') : '--' ]
 				]);
 				appendSection(refs.detailBody, '本地局域网出口', [
@@ -2639,7 +2619,10 @@ return view.extend({
 					[ '空闲内存', mib(mem.free_kb) ],
 					[ '缓冲区 / 缓存', mib(mem.buffers_kb) + ' / ' + mib(mem.cached_kb) ],
 					[ '内核 Slab', mib(mem.slab_kb) ],
-					[ 'ZRAM 压缩内存', mib(mem.zram_used_kb) + ' / ' + mib(mem.zram_total_kb) ]
+					[ '交换空间已用 / 总量', mib(mem.zram_used_kb) + ' / ' + mib(mem.zram_total_kb) ],
+					[ '压缩前数据', mem.zram_original_bytes == null ? '--' : fmtBytes(mem.zram_original_bytes) ],
+					[ '压缩实际占用', mem.zram_physical_bytes == null ? '--' : fmtBytes(mem.zram_physical_bytes) ],
+					[ '节省物理内存', mem.zram_saved_bytes == null ? '--' : fmtBytes(mem.zram_saved_bytes) ]
 				]);
 				appendJumpButton(refs.detailBody, 'cpu', '查看处理器状态', function() { openDetailModal('hardware'); });
 			} else if (key === 'temp') {
@@ -3024,7 +3007,7 @@ return view.extend({
 			if (typeof document !== 'undefined' && document.hidden)
 				return Promise.resolve();
 			return callPonHome().then(function(res) {
-				if (!state.disposed)
+				if (!state.disposed && !state.otaFlashing)
 					applyHomeData(res);
 			}).catch(function(err) {
 				if (!state.disposed)
@@ -3035,17 +3018,12 @@ return view.extend({
 		function onVisibilityChange() {
 			if (typeof document !== 'undefined' && !document.hidden && !state.disposed && !state.otaFlashing) {
 				pollHomeOnce();
-				pollAppsOnce();
 			}
 		}
 
 		function cleanup() {
 			state.disposed = true;
-			stopOtaPoller();
-			if (state.otaBgCheckTimer) {
-				clearTimeout(state.otaBgCheckTimer);
-				state.otaBgCheckTimer = null;
-			}
+
 			if (state.otaFlashTimer) {
 				clearTimeout(state.otaFlashTimer);
 				state.otaFlashTimer = null;
@@ -3089,26 +3067,8 @@ return view.extend({
 		else
 			pollHomeOnce();
 
-		if (initOta) {
-			applyOtaStatus(initOta);
-			var initPhase = initOta.phase || (initOta.state && initOta.state.phase) || 'idle';
-			if (initPhase === 'downloading' || initPhase === 'verifying') {
-				scheduleOtaPoller(500);
-			} else if (!initOta.check && (!initOta.config || initOta.config.enabled !== false)) {
-				resolveDefault(callOtaCheck(false, true, null), null);
-				state.otaBgCheckTimer = setTimeout(function() {
-					if (!state.disposed && !state.otaFlashing)
-						resolveDefault(callOtaStatus(), null).then(applyOtaStatus);
-				}, 3500);
-			}
-		}
-
-		pollAppsOnce();
-
-		if (typeof poll !== 'undefined' && typeof poll.add === 'function') {
+		if (typeof poll !== 'undefined' && typeof poll.add === 'function')
 			poll.add(pollHomeOnce, 2);
-			poll.add(pollAppsOnce, 5);
-		}
 
 		self._zwrtCleanup = cleanup;
 		return root;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! `cpupin`: Multi-thread CPU affinity + nice priority pinning applet for `zte-core`.
 //!
-//! Isolates control-plane daemons (`uhttpd`, `rpcd`, `quickstart`, `dnsmasq`,
+//! Isolates control-plane daemons (`uhttpd`, `rpcd`, `dnsmasq`,
 //! `usteerd`, `sqm-npu-autorate`, `zte-pond`) onto CPU0 at nice +5 so CPU1 stays
 //! dedicated to MT7993 PCIe Wi-Fi 7 IRQ / TASKLET / NET_RX processing.
 //!
@@ -574,8 +574,8 @@ mod tests {
         mk_proc(
             proc,
             201,
-            "quickstart",
-            b"/usr/sbin/quickstart\0",
+            "odhcpd",
+            b"/usr/sbin/odhcpd\0",
             &[201, 202, 203, 204],
         );
         // Linux truncates /proc/<pid>/comm to 15 chars ("sqm-npu-autorat")
@@ -609,7 +609,7 @@ mod tests {
                 "--nice",
                 "5",
                 "--comm",
-                "uhttpd,quickstart,sqm-npu-autorate,zte-pond",
+                "uhttpd,odhcpd,sqm-npu-autorate,zte-pond",
                 "--dry-run",
                 "--verbose",
             ]),
@@ -628,7 +628,7 @@ mod tests {
         assert_eq!(matches.len(), 9, "got matches: {matches:?}");
         assert!(matches.contains(&"match pid=101 tid=101 name=uhttpd cpu=0 nice=5"));
         for tid in [201, 202, 203, 204] {
-            let expected = format!("match pid=201 tid={tid} name=quickstart cpu=0 nice=5");
+            let expected = format!("match pid=201 tid={tid} name=odhcpd cpu=0 nice=5");
             assert!(matches.contains(&expected.as_str()));
         }
         for tid in [301, 302] {

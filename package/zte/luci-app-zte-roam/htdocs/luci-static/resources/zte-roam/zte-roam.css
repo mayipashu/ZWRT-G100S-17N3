@@ -41,7 +41,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-	:root:not(.light) body:not([theme="light"]):not([data-quickstart-theme="light"]) .zont-page.zont-roam-page {
+	:root:not(.light) body:not([theme="light"]) .zont-page.zont-roam-page {
 		color-scheme: dark;
 		--zp-canvas: #0d121c;
 		--zp-card: #161f2e;
@@ -83,7 +83,6 @@
 html.dark .zont-page.zont-roam-page,
 body[theme="dark"] .zont-page.zont-roam-page,
 body[data-theme="dark"] .zont-page.zont-roam-page,
-body[data-quickstart-theme="dark"] .zont-page.zont-roam-page,
 [data-darkmode="true"] .zont-page.zont-roam-page {
 	color-scheme: dark;
 	--zp-canvas: #0d121c;

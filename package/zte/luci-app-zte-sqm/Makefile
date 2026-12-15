@@ -1,10 +1,10 @@
 include $(TOPDIR)/rules.mk
 
-LUCI_TITLE:=ZTE ZX279133/ZX279132 NPU Smart DPU SQM v5
-LUCI_DESCRIPTION:=1000-slot PPU D-07/D-11 DPI engine, 2028-bucket PLCR-4K, zero-NAND MAC behavior pie/24h charts, Chinese OAF override, and scheduled MAC guard
+LUCI_TITLE:=智能流量管理
+LUCI_DESCRIPTION:=按设备查看应用流量、使用时长和定时上网策略
 LUCI_DEPENDS:=@TARGET_zte_zx279133 +luci-base +sqm-npu-policy +zte-core
 PKG_VERSION:=2.1.0
-PKG_RELEASE:=10
+PKG_RELEASE:=11
 
 define Build/Prepare/luci-app-zte-sqm
 	rm -f $(PKG_BUILD_DIR)/root/usr/sbin/zte-npu-status \

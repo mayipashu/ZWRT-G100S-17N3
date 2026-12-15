@@ -153,7 +153,7 @@ function renderVlansTable(netdevs) {
 function renderL2brTable(l2br) {
 	var slots = (l2br && Array.isArray(l2br.slots)) ? l2br.slots : [];
 	if (!slots.length)
-		return E('div', { 'class': 'zont-empty' }, 'D-13 二层硬件桥接当前未激活（路由器拨号模式下无需二层桥接槽位）。');
+		return E('div', { 'class': 'zont-empty' }, '当前未启用硬件桥接。设备自行拨号时无需启用。');
 	return E('div', { 'class': 'zont-table-wrap' }, [
 		E('table', { 'class': 'zont-table' }, [
 			E('thead', {}, [
@@ -979,7 +979,7 @@ return view.extend({
 			])
 		]);
 
-		/* Default-Collapsed Tabbed Protocol, GEM Flows, VLAN Subifs & D-13 L2BR Drawer */
+		/* Default-Collapsed Tabbed Protocol, GEM Flows, VLAN Subifs & bridge drawer */
 		r.drawerSummaryMeta = E('span', { 'class': 'zont-mono zont-muted', 'style': 'font-size:12px; font-weight:500;' }, '-');
 		var mkKv = function(k) {
 			var vEl = E('span', { 'class': 'zont-kv-v zont-mono' }, '-');
@@ -991,7 +991,7 @@ return view.extend({
 		    kv4 = mkKv('PLOAM 物理层消息统计'),
 		    kv5 = mkKv('活跃 T-CONT / GEM / MIB 实体'),
 		    kv6 = mkKv('光口 VLAN 子接口状态'),
-		    kv7 = mkKv('D-13 NPU 二层硬件桥接 (L2BR)'),
+		    kv7 = mkKv('二层硬件桥接'),
 		    kv8 = mkKv('控制面守护进程'),
 		    fec = mkKv('前向纠错 (FEC) · 驱动状态');
 		r.kvFec = fec.val;
@@ -1010,7 +1010,7 @@ return view.extend({
 			{ key: 'summary', label: '协议栈摘要', panel: r.panelSummary },
 			{ key: 'flows', label: '业务流 / GEM 映射列表', panel: r.panelFlows },
 			{ key: 'vlans', label: 'VLAN 子接口列表', panel: r.panelVlans },
-			{ key: 'l2br', label: 'D-13 硬件桥接列表', panel: r.panelL2br }
+			{ key: 'l2br', label: '硬件桥接列表', panel: r.panelL2br }
 		];
 		var tabBtnEls = [];
 		var drawerTabBar = E('div', { 'class': 'zont-inner-tabs' }, drawerTabs.map(function(t) {
@@ -1034,7 +1034,7 @@ return view.extend({
 			E('summary', {}, [
 				E('span', { 'style': 'display:inline-flex; align-items:center; gap:7px;' }, [
 					api.svgIcon('activity', 16),
-					E('span', {}, '底层协议栈、业务流 / GEM 列表与 D-13 硬件桥接详情（点击展开）')
+					E('span', {}, '协议状态、业务流与硬件桥接详情（点击展开）')
 				]),
 				r.drawerSummaryMeta
 			]),

@@ -647,10 +647,10 @@ pub fn cmd_bind_bridge(
     ctx.logger(
         None,
         &format!(
-            "Created D-13 bridge(s) ({}) mode={mode} ports=({}) mcast={}",
+            "已创建光口桥接（{}），模式：{mode}，端口：{}，组播：{}",
             created_bridges.join(" "),
             sel_ports.join(" "),
-            if mcast_vid.is_empty() { "none" } else { &mcast_vid }
+            if mcast_vid.is_empty() { "无" } else { &mcast_vid }
         ),
     );
 
@@ -723,9 +723,9 @@ pub fn cmd_unbind_bridge(
     ctx.logger(
         None,
         &format!(
-            "Unbound D-13 bridge {br_name}, restored ports=({})",
+            "已解除光口桥接 {br_name}，已恢复端口：{}",
             if restored_ports.is_empty() {
-                "none".to_string()
+                "无".to_string()
             } else {
                 restored_ports.join(" ")
             }

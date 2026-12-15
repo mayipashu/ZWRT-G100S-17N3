@@ -304,7 +304,7 @@ pub fn format_l2br_json(l2: &zte_pon_l2br_status, supported: bool) -> String {
 pub fn format_l2br_human(l2: &zte_pon_l2br_status, header: bool) -> String {
     let mut out = String::with_capacity(512);
     if header {
-        out.push_str("=== ZTE ZX279133 D-13 v2 Optical L2 Bridge Offload ===\n");
+        out.push_str("=== 光口桥接加速 ===\n");
     }
     let _ = writeln!(
         out,

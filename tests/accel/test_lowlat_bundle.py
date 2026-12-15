@@ -64,7 +64,7 @@ class LowlatBundleTest(unittest.TestCase):
             proc = tmp_path / "proc"
             proc.mkdir()
             _mk_proc(proc, 101, "uhttpd", b"/usr/sbin/uhttpd\0-f\0", [101])
-            _mk_proc(proc, 201, "quickstart", b"/usr/sbin/quickstart\0", [201, 202, 203, 204])
+            _mk_proc(proc, 201, "odhcpd", b"/usr/sbin/odhcpd\0", [201, 202, 203, 204])
             # Linux truncates /proc/<pid>/comm to 15 chars ("sqm-npu-autorat")
             _mk_proc(
                 proc,
@@ -88,7 +88,7 @@ class LowlatBundleTest(unittest.TestCase):
                     "--nice",
                     "5",
                     "--comm",
-                    "uhttpd,quickstart,sqm-npu-autorate,zte-pond",
+                    "uhttpd,odhcpd,sqm-npu-autorate,zte-pond",
                     "--dry-run",
                     "--verbose",
                 ],
@@ -101,7 +101,7 @@ class LowlatBundleTest(unittest.TestCase):
             self.assertEqual(len(matches), 9, f"Expected 9 matched tids, got: {matches}")
             self.assertIn("match pid=101 tid=101 name=uhttpd cpu=0 nice=5", matches)
             for tid in (201, 202, 203, 204):
-                self.assertIn(f"match pid=201 tid={tid} name=quickstart cpu=0 nice=5", matches)
+                self.assertIn(f"match pid=201 tid={tid} name=odhcpd cpu=0 nice=5", matches)
             for tid in (301, 302):
                 self.assertIn(f"match pid=301 tid={tid} name=sqm-npu-autorate cpu=0 nice=5", matches)
             for tid in (401, 402):

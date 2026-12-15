@@ -2,7 +2,7 @@
 // Comprehensive offline verification for ZWRT 2.0 Flagship Homepage:
 // 1. Static packaging, LuCI menu/ACL, defconfig symmetry, C<->JS & OTA contract parity, security/hygiene audit
 // 2. Full mocked DOM live-render test covering zte.pon.home, luci.zte-ota full upgrade lifecycle,
-//    zte-apps/card active apps + sprite, Cmd+K command finder, theme toggle, null handling, and XSS safety.
+//    shared snapshot active apps + sprite, Cmd+K command finder, theme toggle, null handling, and XSS safety.
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -38,7 +38,9 @@ const aclJson = JSON.parse(fs.readFileSync(aclPath, 'utf8'));
 const ponAclJson = JSON.parse(fs.readFileSync(ponAclPath, 'utf8'));
 const cssSrc = fs.readFileSync(cssPath, 'utf8');
 const jsSrc = fs.readFileSync(jsPath, 'utf8');
-const rpcdCSrc = fs.readFileSync(rpcdCPath, 'utf8');
+const rpcdCSrc = fs.readdirSync(path.dirname(rpcdCPath))
+	.filter(f => /\.(c|h|inc)$/.test(f))
+	.map(f => fs.readFileSync(path.join(path.dirname(rpcdCPath), f), 'utf8')).join('\n');
 const otaRpcdSrc = fs.readFileSync(otaRpcdPath, 'utf8');
 const g100sCfg = fs.readFileSync(g100sCfgPath, 'utf8');
 const g100pCfg = fs.readFileSync(g100pCfgPath, 'utf8');
@@ -64,11 +66,9 @@ assert.deepEqual(menuJson['admin/zwrt-home'].depends, { acl: ['luci-app-zte-home
 // rpcd acl.d invariants
 const homeAcl = aclJson['luci-app-zte-home'];
 assert.ok(homeAcl, 'acl.d must define luci-app-zte-home');
-assert.deepEqual(homeAcl.read.ubus['zte.pon'].slice().sort(), ['home', 'snapshot', 'tick']);
-assert.deepEqual(homeAcl.read.ubus['luci.zte-ota'].slice().sort(), ['check', 'config_get', 'status']);
-assert.deepEqual(homeAcl.write.ubus['luci.zte-ota'].slice().sort(), ['apply', 'cancel', 'config_set', 'download', 'verify']);
-assert.deepEqual(homeAcl.read.uci, ['zte_ota']);
-assert.deepEqual(homeAcl.write.uci, ['zte_ota']);
+assert.deepEqual(homeAcl.read, { ubus: { 'zte.pon': ['home'] } });
+assert.equal(homeAcl.write, undefined, 'home readers must not inherit firmware write access');
+assert.doesNotMatch(jsSrc, /zte-apps\/card|callOtaStatus|\.exec(_direct)?\(|pollAppsOnce|poll\.stop\(/);
 assert.ok(ponAclJson['luci-app-zte-pon'].read.ubus['zte.pon'].includes('home'), 'luci-app-zte-pon ACL must also include zte.pon.home');
 
 // Both defconfigs must disable quickstart bloat and enable luci-app-zte-home while preserving iStore & ksmbd
@@ -90,7 +90,7 @@ for (const field of [
 	'"memory"', '"total_kb"', '"avail_kb"', '"used_kb"', '"free_kb"', '"buffers_kb"', '"cached_kb"', '"slab_kb"', '"used_pct"', '"zram_total_kb"', '"zram_used_kb"',
 	'"thermal"', '"soc_c"', '"wifi5_c"', '"wifi24_c"', '"optical_c"',
 	'"pon"', '"present"', '"mode"', '"state"', '"state_num"', '"rx_dbm"', '"tx_dbm"', '"bias_ma"', '"olt_vendor"', '"vendor"', '"onu_id"', '"eqd"', '"service_ready"', '"loid_auth_status"',
-	'"npu"', '"offload_enabled"', '"hw_offload_enabled"', '"fullcone"', '"conntrack_hw"', '"conntrack_total"', '"zcam_used"', '"hit_pct"', '"zx279201_ready"', '"zx279201_speed_mbps"',
+	'"npu"', '"offload_enabled"', '"hw_offload_enabled"', '"fullcone"', '"conntrack_hw"', '"conntrack_total"', '"zcam_used"', '"hw_flow_pct"', '"conntrack_sw"', '"apps"', '"update_summary"', '"zram_physical_bytes"', '"zx279201_ready"', '"zx279201_speed_mbps"',
 	'"wifi"', '"woe_enabled"', '"stas"', '"ap5_up"', '"ap24_up"',
 	'"wan"', '"ifname"', '"up"', '"rx_bytes"', '"tx_bytes"', '"rx_bps"', '"tx_bps"', '"rtt_ms"',
 	'"ports"', '"usb"', '"mounted"', '"mountpoint"',
@@ -507,7 +507,9 @@ function makeHomePayload(overrides) {
 			conntrack_hw: 332,
 			conntrack_total: 334,
 			zcam_used: 418,
-			hit_pct: 99.4,
+			hit_pct: 12.3,
+			hw_flow_pct: 99.4,
+			conntrack_sw: 1,
 			zx279201_ready: true,
 			zx279201_speed_mbps: 2500
 		},
@@ -666,7 +668,8 @@ async function runLiveRenderSuite() {
 					}
 				}
 				rpcCalls.push({ object: spec.object, method: spec.method, params });
-				if (spec.object === 'zte.pon' && spec.method === 'home') return Promise.resolve(curHome);
+				if (spec.object === 'zte.pon' && spec.method === 'home')
+					return Promise.resolve(Object.assign({}, curHome, { apps: curApps, update_summary: curOta }));
 				if (spec.object === 'luci.zte-ota') {
 					if (spec.method === 'status') return Promise.resolve(curOta);
 					if (spec.method === 'check') return Promise.resolve({ ok: true, cached: false, update_available: true, current_version: '2.0.0', latest_version: '2.0.1', check: curOta.check });
@@ -684,7 +687,8 @@ async function runLiveRenderSuite() {
 					}
 					if (spec.method === 'apply') {
 						curOta = makeOtaStatus('flashing', { keep_config: params.keep_config !== false });
-						return Promise.resolve({ ok: true, phase: 'flashing', keep_config: params.keep_config !== false });
+						return Promise.resolve({ ok: true, phase: 'flashing', keep_config: params.keep_config !== false,
+							transaction_id: 'tx-a', boot_id_before: 'old', target_version: '2.0.1', target_build_id: 'abc' });
 					}
 					if (spec.method === 'cancel') {
 						curOta = makeOtaStatus('idle');
@@ -723,7 +727,8 @@ async function runLiveRenderSuite() {
 	const fetchCalls = [];
 	const fakeFetch = url => {
 		fetchCalls.push(url);
-		return Promise.resolve({ ok: true, json: () => Promise.resolve(curApps) });
+		return Promise.resolve({ ok: true, json: () => Promise.resolve(JSON.parse(fs.readFileSync(
+			path.join(repoRoot, 'package/zte/luci-app-zte-sqm/htdocs/luci-static/resources/zte-app-icons/apps.json'), 'utf8'))) });
 	};
 
 	const viewDef = loadLuciView(jsSrc, {
@@ -743,8 +748,8 @@ async function runLiveRenderSuite() {
 	// Assert stylesheet injected & body isolation class active
 	assert.ok(document.getElementById('zwrt-home-stylesheet-v200'), 'home.css link tag must be injected');
 	assert.equal(document.body.classList.contains('zwrt-home-active'), true);
-	assert.equal(pollTasks.length, 2, 'must register 2s home poller + 5s apps poller');
-	assert.deepEqual(pollTasks.map(t => t.sec), [2, 5]);
+	assert.equal(pollTasks.length, 1, 'only the native home poller is allowed');
+	assert.deepEqual(pollTasks.map(t => t.sec), [2]);
 
 	// Assert Header & Sidebar live hydration
 	assert.equal(root.querySelector('.status').textContent, '运行正常');
@@ -812,7 +817,8 @@ async function runLiveRenderSuite() {
 	assert.equal(portBtns[6].querySelector('small').textContent, '已挂载');
 
 	// Assert Active Apps card (real sprite.webp + XSS-safe textContent)
-	assert.ok(fetchCalls.some(u => u.includes('/cgi-bin/luci/admin/services/zte-apps/card')));
+	assert.deepEqual(fetchCalls, ['/luci-static/resources/zte-app-icons/apps.json']);
+	assert.ok(rpcCalls.every(c => c.object === 'zte.pon' && c.method === 'home'));
 	const appBtns = root.querySelectorAll('#apps .app');
 	assert.equal(appBtns.length, 5);
 	assert.ok(appBtns[0].querySelector('.app-ico-sprite').style.backgroundImage.includes('/luci-static/resources/zte-app-icons/sprite.webp'));
@@ -869,7 +875,7 @@ async function runLiveRenderSuite() {
 	assert.ok(cfgSetCall, 'clicking mirror segment must invoke luci.zte-ota.config_set');
 	assert.deepEqual(cfgSetCall.params, { mirror_mode: 'proxy' }, 'config_set must only pass mirror_mode without null keys');
 
-	// Click 下载并校验 -> downloading state + progress bar + 500ms poller scheduled
+	// Click 下载并校验 -> native progress snapshot
 	const dlBtn = otaDlg.querySelector('.ota-btn-primary');
 	assert.equal(dlBtn.textContent, '下载并校验');
 	dlBtn.click();
@@ -878,13 +884,12 @@ async function runLiveRenderSuite() {
 	assert.ok(otaDlg.textContent.includes('6.00 MB/s'), 'downloading modal must format byte speed');
 	assert.equal(otaPill.textContent, '固件下载 45%');
 
-	// Advance 500ms OTA poller to ready state
+	// Progress polling never spawns the shell RPC adapter.
 	curOta = makeOtaStatus('ready', { keep_config: true });
-	const pendingOtaTimer = timers.filter(t => !t.cleared && t.ms === 500).pop();
-	assert.ok(pendingOtaTimer, 'downloading phase must schedule 500ms status poller');
-	pendingOtaTimer.fn();
+	await pollTasks[0].fn();
 	await flushMicrotasks();
-
+	assert.ok(!rpcCalls.some(c => c.object === 'luci.zte-ota' && c.method === 'status'));
+	assert.ok(!timers.some(t => t.ms === 500));
 	const steps = otaDlg.querySelectorAll('.ota-step');
 	assert.equal(steps.length, 3);
 	assert.ok(steps.every(s => s.classList.contains('is-pass')), 'all 3 verification steps must show is-pass when ready');
@@ -899,14 +904,27 @@ async function runLiveRenderSuite() {
 	assert.ok(verifyCall, 'toggling keep_config in ready phase must re-run verify');
 	assert.deepEqual(verifyCall.params, { keep_config: false });
 
-	// Click 立即升级 -> calls apply(false), stops poll, enters flashing state
+	// Click 立即升级 -> calls apply(false), suspends ordinary poll, enters flashing state
 	otaDlg.querySelector('.ota-btn-primary').click();
 	await flushMicrotasks();
 	const applyCall = rpcCalls.find(c => c.object === 'luci.zte-ota' && c.method === 'apply');
 	assert.ok(applyCall);
 	assert.deepEqual(applyCall.params, { keep_config: false });
-	assert.equal(pollStopped, true, 'flashing must stop LuCI telemetry polling');
+	assert.equal(pollStopped, false, 'must not stop unrelated LuCI pollers');
 	assert.ok(otaDlg.textContent.includes('请勿断电'));
+	// An HTTP response, stale boot, wrong transaction, wrong build or version must not finish the upgrade.
+	const confirmed = { available: true, phase: 'confirmed', transaction_id: 'tx-a',
+		boot_id: 'new', current_version: '2.0.1', build_id: 'abc' };
+	for (const overrides of [{ phase: 'flashing' }, { boot_id: 'old' }, { transaction_id: 'tx-b' },
+			{ build_id: 'def' }, { current_version: '2.0.0' }, { available: false }, {}]) {
+		curOta = Object.assign({}, confirmed, overrides);
+		const probe = timers.filter(t => !t.cleared && [3000, 15000].includes(t.ms)).pop();
+		assert.ok(probe, 'must keep waiting for authenticated boot receipt');
+		probe.cleared = true;
+		probe.fn();
+		await flushMicrotasks();
+		assert.equal(!!window._reloaded, Object.keys(overrides).length === 0);
+	}
 	otaDlg.close();
 
 	// Assert Cmd+K Command Finder opens, filters, and navigates cleanly
@@ -940,7 +958,7 @@ async function runLiveRenderSuite() {
 	assert.equal(document.body.classList.contains('zwrt-home-active'), false, 'cleanup must remove zwrt-home-active');
 	assert.equal(document.documentElement.classList.contains('zwrt-home-active'), false);
 
-	// Fresh render with empty apps & no OTA check yet -> triggers background check
+	// Fresh render with empty apps & no OTA check yet -> no shell, no unsolicited check
 	const dom2 = createFakeDom();
 	let bgCheckCalled = false;
 	const viewDef2 = loadLuciView(jsSrc, {
@@ -972,7 +990,7 @@ async function runLiveRenderSuite() {
 	const root2 = viewDef2.render(init2);
 	dom2.document.body.appendChild(root2);
 	await flushMicrotasks();
-	assert.equal(bgCheckCalled, true, 'missing initial OTA check cache must trigger non-blocking background check');
+	assert.equal(bgCheckCalled, false, 'opening home may not start a background check');
 	assert.equal(root2.querySelector('#otaPill').classList.contains('hide'), true, 'OTA pill must stay hidden when no update available');
 	assert.equal(root2.querySelector('#apps .apps-empty').textContent, '暂无活跃应用');
 	viewDef2._zwrtCleanup();

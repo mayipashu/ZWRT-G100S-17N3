@@ -34,7 +34,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-	:root:not([data-darkmode="false"]):not([data-argon-mode="light"]) body:not([theme="light"]):not([data-quickstart-theme="light"]) .ziptv-wrap {
+	:root:not([data-darkmode="false"]):not([data-argon-mode="light"]) body:not([theme="light"]) .ziptv-wrap {
 		--ziptv-surface: #1e2430;
 		--ziptv-surface-alt: #252d3b;
 		--ziptv-surface-hover: #283548;
@@ -70,7 +70,6 @@
 :root[data-darkmode="true"] .ziptv-wrap,
 :root[data-argon-mode="dark"] .ziptv-wrap,
 body[theme="dark"] .ziptv-wrap,
-body[data-quickstart-theme="dark"] .ziptv-wrap,
 body.dark .ziptv-wrap,
 .dark-mode .ziptv-wrap {
 	--ziptv-surface: #1e2430;

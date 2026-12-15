@@ -171,7 +171,7 @@ var SCOPED_CSS = [
 	'.zsa-page input.zsa-search{height:auto !important;min-height:0 !important;margin:0 !important;box-shadow:none !important;width:auto !important;}',
 	'.zsa-page table.zsa-table,.zsa-page table.zsa-mini-table{width:100% !important;box-shadow:none !important;border-spacing:0 !important;}',
 	'.zsa-page{--zsa-bg:#ffffff;--zsa-soft:#f5f6fa;--zsa-hover:#eceff7;--zsa-line:#e4e8f0;--zsa-line-strong:#cbd5e1;--zsa-ink:#1c253b;--zsa-ink2:#334155;--zsa-muted:#626e83;--zsa-accent:#5968d6;--zsa-shadow:0 8px 28px rgba(35,50,81,0.04);--zsa-ok:#15803d;--zsa-ok-bg:#ecfdf5;--zsa-ok-bd:#a7f3d0;--zsa-info:#0369a1;--zsa-info-bg:#f0f9ff;--zsa-info-bd:#bae6fd;--zsa-warn:#b45309;--zsa-warn-bg:#fffbeb;--zsa-warn-bd:#fde68a;--zsa-err:#b91c1c;--zsa-err-bg:#fef2f2;--zsa-err-bd:#fecaca;--zsa-violet:#6d28d9;--zsa-violet-bg:#f5f3ff;--zsa-violet-bd:#ddd6fe;--zsa-pink:#be185d;--zsa-pink-bg:#fdf2f8;--zsa-pink-bd:#fbcfe8;background:var(--zsa-bg);border:1px solid var(--zsa-line);border-radius:15px;padding:20px 22px;box-shadow:var(--zsa-shadow);color:var(--zsa-ink);font-size:13px;line-height:1.45;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","PingFang SC","Helvetica Neue",sans-serif;}',
-	'.zsa-page[data-zsa-dark="1"],body[data-quickstart-theme="dark"] .zsa-page,body[theme="dark"]:not([data-quickstart-theme="light"]) .zsa-page,body[data-theme="dark"]:not([data-quickstart-theme="light"]) .zsa-page,[data-darkmode="true"]:not([data-quickstart-theme="light"]) .zsa-page,html.dark body:not([data-quickstart-theme="light"]) .zsa-page{--zsa-bg:#222630;--zsa-soft:#2b303c;--zsa-hover:#343b4a;--zsa-line:rgba(255,255,255,0.1);--zsa-line-strong:rgba(255,255,255,0.22);--zsa-ink:#edf0f7;--zsa-ink2:#cbd5e1;--zsa-muted:#9fb0c8;--zsa-accent:#91b0ff;--zsa-shadow:0 8px 28px rgba(0,0,0,0.24);--zsa-ok:#4ade80;--zsa-ok-bg:rgba(34,197,94,0.16);--zsa-ok-bd:rgba(34,197,94,0.34);--zsa-info:#38bdf8;--zsa-info-bg:rgba(56,189,248,0.16);--zsa-info-bd:rgba(56,189,248,0.34);--zsa-warn:#fbbf24;--zsa-warn-bg:rgba(245,158,11,0.16);--zsa-warn-bd:rgba(245,158,11,0.34);--zsa-err:#f87171;--zsa-err-bg:rgba(239,68,68,0.16);--zsa-err-bd:rgba(239,68,68,0.36);--zsa-violet:#a78bfa;--zsa-violet-bg:rgba(139,92,246,0.18);--zsa-violet-bd:rgba(139,92,246,0.36);--zsa-pink:#f472b6;--zsa-pink-bg:rgba(236,72,153,0.16);--zsa-pink-bd:rgba(236,72,153,0.36);}',
+	'.zsa-page[data-zsa-dark="1"],body[theme="dark"] .zsa-page,body[data-theme="dark"] .zsa-page,[data-darkmode="true"] .zsa-page,html.dark body .zsa-page{--zsa-bg:#222630;--zsa-soft:#2b303c;--zsa-hover:#343b4a;--zsa-line:rgba(255,255,255,0.1);--zsa-line-strong:rgba(255,255,255,0.22);--zsa-ink:#edf0f7;--zsa-ink2:#cbd5e1;--zsa-muted:#9fb0c8;--zsa-accent:#91b0ff;--zsa-shadow:0 8px 28px rgba(0,0,0,0.24);--zsa-ok:#4ade80;--zsa-ok-bg:rgba(34,197,94,0.16);--zsa-ok-bd:rgba(34,197,94,0.34);--zsa-info:#38bdf8;--zsa-info-bg:rgba(56,189,248,0.16);--zsa-info-bd:rgba(56,189,248,0.34);--zsa-warn:#fbbf24;--zsa-warn-bg:rgba(245,158,11,0.16);--zsa-warn-bd:rgba(245,158,11,0.34);--zsa-err:#f87171;--zsa-err-bg:rgba(239,68,68,0.16);--zsa-err-bd:rgba(239,68,68,0.36);--zsa-violet:#a78bfa;--zsa-violet-bg:rgba(139,92,246,0.18);--zsa-violet-bd:rgba(139,92,246,0.36);--zsa-pink:#f472b6;--zsa-pink-bg:rgba(236,72,153,0.16);--zsa-pink-bd:rgba(236,72,153,0.36);}',
 	'.zsa-header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px;}',
 	'.zsa-title-wrap{display:flex;align-items:center;gap:10px;min-width:0;}',
 	'.zsa-title-icon{width:32px;height:32px;border-radius:10px;display:inline-flex;align-items:center;justify-content:center;background:var(--zsa-violet-bg);color:var(--zsa-violet);border:1px solid var(--zsa-violet-bd);flex:none;}',
@@ -699,9 +699,6 @@ function detectDarkTheme() {
 	if (typeof document === 'undefined' || !document.body) return false;
 	var body = document.body;
 	var html = document.documentElement;
-	var qsTheme = body.getAttribute ? String(body.getAttribute('data-quickstart-theme') || '').toLowerCase() : '';
-	if (qsTheme === 'dark') return true;
-	if (qsTheme === 'light') return false;
 	var bTheme = body.getAttribute ? String(body.getAttribute('theme') || '').toLowerCase() : '';
 	var dTheme = body.getAttribute ? String(body.getAttribute('data-theme') || '').toLowerCase() : '';
 	var hDark = html && html.classList && html.classList.contains ? html.classList.contains('dark') : false;
@@ -1713,7 +1710,7 @@ return view.extend({
 			try {
 				new MutationObserver(function() { self.syncTheme(); }).observe(document.body, {
 					attributes: true,
-					attributeFilter: ['theme', 'data-quickstart-theme', 'data-theme', 'class']
+					attributeFilter: ['theme', 'data-theme', 'class']
 				});
 			} catch (e) { /* ignore */ }
 		}
