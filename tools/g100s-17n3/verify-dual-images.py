@@ -25,6 +25,13 @@ OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
 VERSION = "2.0.1"
 SEQUENCE = 201
+FEED_COMPAT_PACKAGES = frozenset({
+    "libxtables12", "libip4tc2", "libip6tc2",
+    "libiptext0", "libiptext6-0", "libiptext-nft0",
+    "xtables-nft", "iptables-nft", "ip6tables-nft",
+    "iptables-mod-extra", "iptables-mod-conntrack-extra",
+    "iptables-mod-ipopt", "iptables-mod-filter",
+})
 COMPANION = "kmod-zte-zx279201"
 COMPANION_MODULES = ("spi-zx279133-ssp", "zx279201")
 AUTOLOAD = "etc/modules.d/29-zte-zx279201"
@@ -113,8 +120,8 @@ def check_signed_channel(path, directory, key, build):
     signing["verify_bytes"](data, sig.read_bytes(), key)
     manifest = json.loads(data, object_pairs_hook=signing["unique"])
     gen = runpy.run_path(str(Path(__file__).with_name("gen-ota-manifest.py")))
-    gen["validate_manifest"](manifest)
-    require(manifest["schema"] == gen["SCHEMA_V2"], "Unsigned-generation OTA schema")
+    gen["validate_manifest"](manifest, signed=True)
+    require(manifest["schema"] == gen["SCHEMA_VERSION"], "Unexpected OTA manifest schema")
     stable = manifest["channels"]["stable"]
     require(stable and stable["expires_at"] > int(time.time()) and
             (stable["version"], stable["release_sequence"], stable["build_id"]) ==
@@ -379,6 +386,8 @@ def manifest(path):
     require("kmod-tun" not in packages, "kmod-tun conflicts with kmod-npu-tun")
     for forbidden in ("quickstart", "luci-app-quickstart", "samba4-server", "unishare"):
         require(forbidden not in packages, f"Forbidden legacy package in manifest: {forbidden}")
+    for feed_only in sorted(FEED_COMPAT_PACKAGES):
+        require(feed_only not in packages, f"Feed-only compat package in ROM manifest: {feed_only}")
     # Kernel and in-tree Linux kmods share LINUX_RELEASE (r12 for v2.0.1);
     # out-of-tree kmod-mac80211 (PKG_RELEASE:=10) and kmod-mt7996e (PKG_RELEASE:=16)
     # carry their own package release counters.
@@ -425,13 +434,13 @@ def check_ui_helpers(listing, read):
     require(b"ld-musl-aarch64.so.1" in core_bin, "zte-core must be dynamically linked against musl")
     for marker in (b"ZTE_RS_ENGINE", b"alarm_loss", b"--if-active",
                    b"/var/run/sqm-npu-time-synced", b"oam_churning_cnt", b"cpupin",
-                   b"zte-wifi7-v2", b"original_aps_ready", b"offload_summary", b"zcam_used", b"zte-home-stats.v1.json"):
+                   b"zte-wifi7-v2", b"original_aps_ready", b"offload_summary", b"zcam_used", b"zte-home-stats.json"):
         require(marker in core_bin, f"Missing Rust/v1.4.4 feature in zte-core: {marker!r}")
     require(b"-MLO" not in core_bin, "Legacy -MLO suffix marker found in zte-core")
     for name in HELPERS:
         require(read(name).startswith(b"#!"), f"Bad interpreter: {name}")
     expected = [b"mt7996e", b"zte_woe_en=1", b"zte_mld5_direct=1",
-                b"zte_mld5_all=1", b"zte_mld5_mlo=1", b"zte_mld2=1"]
+                b"zte_mld5_all=1", b"zte_mld5_mlo=1", b"zte_mld2=1", b"zte_mru=1"]
     require(read("etc/modules.d/mt7996e").split() == expected,
             "Missing WOE module parameter or unexpected options")
     require(b"factory_eht160" in read("etc/uci-defaults/96-g100s-wifi-mesh"),
@@ -463,6 +472,9 @@ def check_ui_helpers(listing, read):
     defaults_95 = read("etc/uci-defaults/95-g100s-17n3-defaults")
     require(b"kmods/v2.0.1/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
             "Missing v2.0.1 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
+    distfeeds = read("etc/apk/repositories.d/distfeeds.list")
+    require(b"/base/packages.adb" in distfeeds and b"/targets/zte/zx279133/" not in distfeeds,
+            "ROM distfeeds.list contains 404 targets/zte/zx279133 entry or lacks base feed")
     require(read("etc/zwrt_version").strip() == VERSION.encode(),
             "Missing or unexpected etc/zwrt_version (expected 2.0.1)")
     home_menu = read("usr/share/luci/menu.d/luci-app-zte-home.json")
@@ -715,10 +727,16 @@ def check_feed(directory, apk, key, packages):
     files = {"public-key.pem", "packages.adb"}
     for row in entries["packages"]:
         name, ver = row["name"], row["version"]
-        require(name not in versions and (name == "kernel" or name.startswith("kmod-"))
+        is_kmod = name == "kernel" or name.startswith("kmod-")
+        is_compat = name in FEED_COMPAT_PACKAGES
+        require(name not in versions and (is_kmod or is_compat)
                 and "/" not in name+ver and name != "kmod-tun", "Invalid kmod index entry")
-        if name != "kernel":
+        if name.startswith("kmod-"):
             require("kernel=" + packages["kernel"] in row["depends"], f"ABI mismatch: {name}")
+        elif is_compat:
+            require(row.get("arch") == "aarch64_cortex-a53" and
+                    not any(d.startswith("kernel=") for d in row.get("depends", ())),
+                    f"Unexpected compat package metadata: {name}")
         versions[name] = ver
         filename = f"{name}-{ver}.apk"
         require((directory / filename).stat().st_size == row["file-size"], f"Bad size: {filename}")
@@ -734,6 +752,8 @@ def check_feed(directory, apk, key, packages):
         (Path(tmp) / "public-key.pem").write_bytes(key)
         subprocess.run([apk, "verify", "--keys-dir", tmp, *signed], check=True,
                        stdout=subprocess.DEVNULL)
+    require(FEED_COMPAT_PACKAGES <= versions.keys(),
+            f"Missing feed compat packages: {sorted(FEED_COMPAT_PACKAGES - versions.keys())}")
     print(f"Verified {len(signed)} individual APK signatures")
 
 
@@ -743,7 +763,7 @@ def main():
     parser.add_argument("--check-source-key", action="store_true", help="Validate the offline public key before building")
     parser.add_argument("--require-ota-pubkey", action="store_true", help="Require the pinned release key in BOTH ROMs")
     parser.add_argument("--require-ota-signatures", action="store_true", help="Require signed sysupgrade images and pinned keys")
-    parser.add_argument("--ota-manifest", type=Path, help="Verify final stable v2 manifest, .sig and both signed artifacts")
+    parser.add_argument("--ota-manifest", type=Path, help="Verify final signed stable manifest, .sig and both signed artifacts")
     parser.add_argument("--expected-build-id", help="Require the exact source commit in both ROMs")
     parser.add_argument("--kmods", type=Path, help="Signed kmod feed with SHA256SUMS.txt")
     parser.add_argument("--apk", default="apk", help="Host apk v3 executable")

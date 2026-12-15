@@ -53,6 +53,12 @@ if grep -Eq '^CONFIG_(BUILDBOT|ALL_KMODS|TARGET_PER_DEVICE_ROOTFS|PACKAGE_kmod-t
    grep -Eq '^CONFIG_(PACKAGE_quickstart|PACKAGE_luci-app-quickstart|PACKAGE_samba4-server|PACKAGE_unishare)=y$' .config; then
     die "Incompatible build configuration"
 fi
+for pkg in libxtables libip4tc libip6tc libiptext libiptext6 libiptext-nft \
+           xtables-nft iptables-nft ip6tables-nft \
+           iptables-mod-extra iptables-mod-conntrack-extra \
+           iptables-mod-ipopt iptables-mod-filter; do
+    grep -Fxq "CONFIG_PACKAGE_$pkg=m" .config || die "Expected CONFIG_PACKAGE_$pkg=m"
+done
 
 # Create a fresh output tree. Never reuse a prior build or sign an existing index.
 mkdir -- "$out"
@@ -126,6 +132,9 @@ for name, compat in zip(sys.argv[4:], ("2.0", "1.0")):
     defaults = read("etc/uci-defaults/95-g100s-17n3-defaults")
     if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.0.1/packages.adb" not in defaults:
         sys.exit(f"Missing v2.0.1 feed in {board}")
+    distfeeds = read("etc/apk/repositories.d/distfeeds.list")
+    if "/targets/zte/zx279133/" in distfeeds or "/base/packages.adb" not in distfeeds:
+        sys.exit(f"Invalid ROM distfeeds.list in {board}")
 PY
 G100_VARIANT=464m "$tools/build-rescue-itb.sh" "$release/$s-transit-464m-initramfs.itb"
 G100_VARIANT=256m "$tools/build-rescue-itb.sh" "$release/$p-transit-initramfs.itb"
@@ -152,19 +161,30 @@ install -m 0644 public-key.pem "$feed/"
 "$apk" verify --keys-dir "$work/keys" "$STAGING_DIR/packages/zte/packages.adb"
 cp "$packages"/kernel-*.apk "$packages"/kmod-*.apk "$feed/"
 compgen -G "$feed/kmod-tun-*.apk" >/dev/null && die "Unexpected kmod-tun"
+compat_pkgs=(
+    libxtables12 libip4tc2 libip6tc2 libiptext0 libiptext6-0 libiptext-nft0
+    xtables-nft iptables-nft ip6tables-nft
+    iptables-mod-extra iptables-mod-conntrack-extra
+    iptables-mod-ipopt iptables-mod-filter
+)
+for pkg in "${compat_pkgs[@]}"; do
+    matches=("$packages/${pkg}"-[0-9]*.apk)
+    [[ ${#matches[@]} == 1 && -f ${matches[0]} ]] || die "Missing or duplicate compat package: $pkg"
+    cp "${matches[0]}" "$feed/"
+done
 (
     cd "$feed"
     # The build system signs its index only. Sign our freshly staged
     # package copies and verify them before indexing their final sizes.
     # apk-tools 3.0.5 may sign only the first archive in a multi-file call.
-    for file in kernel-*.apk kmod-*.apk; do
+    for file in *.apk; do
         "$apk" adbsign --allow-untrusted --keys-dir "$work/keys" \
             --sign-key "$secret" "$file"
     done
-    "$apk" verify --keys-dir "$work/keys" kernel-*.apk kmod-*.apk > "$work/verified" ||
-        { grep -v ': OK$' "$work/verified" >&2 || :; die "Untrusted kernel package"; }
+    "$apk" verify --keys-dir "$work/keys" *.apk > "$work/verified" ||
+        { grep -v ': OK$' "$work/verified" >&2 || :; die "Untrusted feed package"; }
     "$apk" mkndx --root "$top" --keys-dir "$work/keys" \
-        --sign-key "$secret" --output packages.adb kernel-*.apk kmod-*.apk
+        --sign-key "$secret" --output packages.adb *.apk
     "$apk" verify --keys-dir "$work/keys" packages.adb
     "$apk" adbdump --format json packages.adb > "$work/packages.json"
     python3 "$top/scripts/make-index-json.py" -f apk -a aarch64_cortex-a53 - \
@@ -188,8 +208,10 @@ if expected != {f.name for f in feed.glob("*.apk")}:
 PY
 "$apk" --root "$work/simroot" --keys-dir "$work/keys" --arch aarch64_cortex-a53 \
     --repositories-file /dev/null --repository "file://$feed/packages.adb" \
-    search -e kmod-zte-npu kmod-mt7996e kmod-npu-tun kmod-zte-zx279201 > "$work/search"
-for pkg in kmod-zte-npu kmod-mt7996e kmod-npu-tun kmod-zte-zx279201; do
+    search -e kmod-zte-npu kmod-mt7996e kmod-npu-tun kmod-zte-zx279201 \
+    iptables-nft ip6tables-nft libxtables12 > "$work/search"
+for pkg in kmod-zte-npu kmod-mt7996e kmod-npu-tun kmod-zte-zx279201 \
+           iptables-nft ip6tables-nft libxtables12; do
     grep -Eq "^$pkg-[0-9]" "$work/search" || die "APK search failed: $pkg"
 done
 

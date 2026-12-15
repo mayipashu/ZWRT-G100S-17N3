@@ -2,6 +2,7 @@
 """Run with python3 -B -m unittest discover -s tests/release -v."""
 import hashlib
 import gzip
+import json
 import lzma
 import shutil
 from pathlib import Path
@@ -204,7 +205,7 @@ class ReleaseTests(unittest.TestCase):
         files[VERIFY["CORE"]] = (
             elf_hdr + b"ld-musl-aarch64.so.1 ZTE_RS_ENGINE alarm_loss --if-active "
             b"/var/run/sqm-npu-time-synced oam_churning_cnt cpupin "
-            b"zte-wifi7-v2 original_aps_ready offload_summary zcam_used zte-home-stats.v1.json"
+            b"zte-wifi7-v2 original_aps_ready offload_summary zcam_used zte-home-stats.json"
         )
         files["etc/init.d/cpufreq"] += b"scaling_max_freq scaling_min_freq 1200000"
         files["etc/init.d/g100s-lowlat"] += b"cpupin aql_txq_limit zx279133-pon"
@@ -212,10 +213,13 @@ class ReleaseTests(unittest.TestCase):
         files["etc/config/sqm-npu"] = b"option autorate_reflectors '223.5.5.5 119.29.29.29 114.114.114.114'\n"
         files["etc/hotplug.d/net/99-zte-wifi-fw4"] = b"case \"$INTERFACE\" in phy*-ap*|zte-mld[0-9]*) ;; esac\nzx279133-pon g100s-lowlat\n"
         files["etc/uci-defaults/95-g100s-17n3-defaults"] = b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.0.1/packages.adb\n/etc/init.d/g100s-lowlat enable\n"
+        files["etc/apk/repositories.d/distfeeds.list"] = (
+            b"https://downloads.openwrt.org/releases/25.12.6/packages/aarch64_cortex-a53/base/packages.adb\n"
+        )
         files["etc/zwrt_version"] = b"2.0.1\n"
         files["usr/share/luci/menu.d/luci-app-zte-home.json"] = b'{"admin/zwrt-home":{"action":{"type":"view","path":"zte-home/index"}}}\n'
         files["www/luci-static/resources/view/network/zte-sqm.js"] = b"range(1,500) range(1,1000)"
-        files["etc/modules.d/mt7996e"] = b"mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1\n"
+        files["etc/modules.d/mt7996e"] = b"mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1 zte_mru=1\n"
         files["etc/uci-defaults/96-g100s-wifi-mesh"] = b"factory_eht160"
         files["etc/uci-defaults/97-g100-zx201-conduit"] = b"network.zx201_conduit"
         files["usr/sbin/wpad"] = b"mld_link_id mld_sta"
@@ -250,6 +254,12 @@ class ReleaseTests(unittest.TestCase):
             check(listing, {**files, "etc/modules.d/mt7996e": b"mt7996e zte_woe_en=1\n"}.__getitem__)
         with self.subTest(case="wrong_zwrt_version"), self.assertRaises(ValueError):
             check(listing, {**files, "etc/zwrt_version": b"1.5.0\n"}.__getitem__)
+        with self.subTest(case="stale_target_distfeeds"), self.assertRaisesRegex(ValueError, "distfeeds.list"):
+            bad_distfeeds = (
+                files["etc/apk/repositories.d/distfeeds.list"]
+                + b"https://downloads.openwrt.org/releases/25.12.6/targets/zte/zx279133/packages/packages.adb\n"
+            )
+            check(listing, {**files, "etc/apk/repositories.d/distfeeds.list": bad_distfeeds}.__getitem__)
         with self.subTest(case="missing_ota_symlink"), self.assertRaises(ValueError):
             check(listing.replace("usr/sbin/zte-ota -> zte-core", "usr/sbin/zte-ota -> wrong"),
                   files.__getitem__)
@@ -387,6 +397,12 @@ class ReleaseTests(unittest.TestCase):
                 path.write_text("".join(f"{n} - {v}\n" for n, v in bloated.items()))
                 with self.assertRaisesRegex(ValueError, f"Forbidden legacy package in manifest: {forbidden}"):
                     VERIFY["manifest"](path)
+        for feed_only in ("iptables-nft", "ip6tables-nft", "libxtables12", "iptables-mod-extra"):
+            with self.subTest(feed_only=feed_only):
+                bloated = dict(packages, **{feed_only: "1.8.10-r4"})
+                path.write_text("".join(f"{n} - {v}\n" for n, v in bloated.items()))
+                with self.assertRaisesRegex(ValueError, f"Feed-only compat package in ROM manifest: {feed_only}"):
+                    VERIFY["manifest"](path)
         path.write_text("".join(f"{n} - {v}\n" for n, v in packages.items() if n != "kmod-zte-zx279201"))
         with self.assertRaisesRegex(ValueError, "Missing package kmod-zte-zx279201"):
             VERIFY["manifest"](path)
@@ -422,6 +438,59 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
             self.assertEqual(run.call_args.args[0][-1], str(package))
             self.assertNotIn("--allow-untrusted", run.call_args.args[0])
+
+    def test_feed_compat_allowlist_and_strictness(self):
+        def make_feed(rows):
+            d = Path(tempfile.mkdtemp(dir=self.directory))
+            key = b"testkey"
+            (d / "public-key.pem").write_bytes(key)
+            (d / "packages.adb").write_bytes(b"index")
+            for r in rows:
+                data = f"apk-{r['name']}".encode()
+                r["file-size"] = len(data)
+                (d / f"{r['name']}-{r['version']}.apk").write_bytes(data)
+            (d / "SHA256SUMS.txt").write_text("".join(
+                f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
+                for p in sorted(d.iterdir())))
+            return d, key, json.dumps({"packages": rows}).encode()
+
+        kver = "7.3.8~" + "a" * 32 + "-r12"
+        base_rows = [
+            {"name": "kernel", "version": kver, "arch": "aarch64_cortex-a53", "depends": []},
+            {"name": "kmod-ipt-core", "version": "7.3.8-r12", "arch": "aarch64_cortex-a53",
+             "depends": [f"kernel={kver}"]},
+            *(
+                {"name": pkg, "version": "1.8.10-r4", "arch": "aarch64_cortex-a53", "depends": ["libc"]}
+                for pkg in sorted(VERIFY["FEED_COMPAT_PACKAGES"])
+            ),
+        ]
+        d, key, payload = make_feed([dict(r) for r in base_rows])
+        with patch("subprocess.check_output", return_value=payload), patch("subprocess.run"):
+            VERIFY["check_feed"](d, "apk", key, {"kernel": kver, "kmod-ipt-core": "7.3.8-r12"})
+
+        with self.subTest(case="reject_unlisted_userspace_apk"):
+            bad = [dict(r) for r in base_rows] + [
+                {"name": "dropbear", "version": "2025.89-r3", "arch": "aarch64_cortex-a53", "depends": ["libc"]}
+            ]
+            d2, key2, payload2 = make_feed(bad)
+            with patch("subprocess.check_output", return_value=payload2), patch("subprocess.run"):
+                with self.assertRaisesRegex(ValueError, "Invalid kmod index entry"):
+                    VERIFY["check_feed"](d2, "apk", key2, {"kernel": kver})
+
+        with self.subTest(case="reject_wrong_compat_arch"):
+            bad = [dict(r) for r in base_rows]
+            bad[2]["arch"] = "noarch"
+            d3, key3, payload3 = make_feed(bad)
+            with patch("subprocess.check_output", return_value=payload3), patch("subprocess.run"):
+                with self.assertRaisesRegex(ValueError, "Unexpected compat package metadata"):
+                    VERIFY["check_feed"](d3, "apk", key3, {"kernel": kver})
+
+        with self.subTest(case="reject_missing_compat_pkg"):
+            short = [dict(r) for r in base_rows if r["name"] != "iptables-nft"]
+            d4, key4, payload4 = make_feed(short)
+            with patch("subprocess.check_output", return_value=payload4), patch("subprocess.run"):
+                with self.assertRaisesRegex(ValueError, "Missing feed compat packages"):
+                    VERIFY["check_feed"](d4, "apk", key4, {"kernel": kver})
 
     def test_rootfs_permissions(self):
         rows = [f"drwxr-xr-x 0/0 0 2026-01-01 00:00 squashfs-root/{d}"

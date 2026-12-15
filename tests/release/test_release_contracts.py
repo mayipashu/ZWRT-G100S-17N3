@@ -121,4 +121,14 @@ class Contract(unittest.TestCase):
             text = config.read_text()
             for pkg in ('btrfs-progs', 'kmod-fs-btrfs', 'luci-app-store'):
                 self.assertIn(f'CONFIG_PACKAGE_{pkg}=y', text)
+            for compat in ('libxtables', 'libip4tc', 'libip6tc', 'libiptext', 'libiptext6',
+                           'libiptext-nft', 'xtables-nft', 'iptables-nft', 'ip6tables-nft',
+                           'iptables-mod-extra', 'iptables-mod-conntrack-extra',
+                           'iptables-mod-ipopt', 'iptables-mod-filter'):
+                self.assertIn(f'CONFIG_PACKAGE_{compat}=m', text)
+                self.assertNotIn(f'CONFIG_PACKAGE_{compat}=y', text)
             self.assertIn('CONFIG_VERSION_CODE="ZWRT-2.0.1"', text)
+        base_files_mk = (ROOT / 'target/linux/zte/zx279133/base-files.mk').read_text()
+        self.assertIn('Package/base-files/postinst', base_files_mk)
+        self.assertIn('/targets\\/zte\\/zx279133\\//d', base_files_mk)
+        self.assertIn('etc/apk/repositories.d/distfeeds.list', base_files_mk)
