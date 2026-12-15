@@ -13,7 +13,8 @@
 			"ubus": {
 				"zte.pon": [
 					"tick",
-					"snapshot"
+					"snapshot",
+					"home"
 				],
 				"file": [
 					"exec",

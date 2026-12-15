@@ -43,7 +43,9 @@ def extract_added_function(patch_text: str, sig_prefix: str) -> str:
 
 class FullconeOffloadAndHotplugTests(unittest.TestCase):
     def test_release_bumps_and_patch_scope(self):
-        self.assertIn("LINUX_RELEASE:=10", ZTE_MK.read_text())
+        m_krel = re.search(r"^LINUX_RELEASE:=(\d+)$", ZTE_MK.read_text(), re.M)
+        self.assertIsNotNone(m_krel)
+        self.assertGreaterEqual(int(m_krel.group(1)), 11)
         zte_core_mk = ZTE_CORE_MK.read_text()
         m_rel = re.search(r"^PKG_RELEASE:=(\d+)$", zte_core_mk, re.M)
         self.assertIsNotNone(m_rel)

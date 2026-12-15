@@ -38,10 +38,13 @@ grep -qx 'CONFIG_BLK_DEV_INITRD=y' "$ldir/.config"
 grep -qx 'CONFIG_INITRAMFS_SOURCE=""' "$ldir/.config"
 for option in SIGNED_PACKAGES USE_APK SIGNATURE_CHECK TARGET_MULTI_PROFILE \
               PACKAGE_kmod-zte-zx279201 PACKAGE_kmod-npu-tun PACKAGE_kmod-mt7996e \
-              PACKAGE_zte-miniolt PACKAGE_luci-app-zte-roam; do
+              PACKAGE_zte-miniolt PACKAGE_luci-app-zte-roam \
+              PACKAGE_luci-app-zte-home PACKAGE_ksmbd-server PACKAGE_kmod-fs-ksmbd \
+              PACKAGE_luci-app-ksmbd; do
     grep -Fxq "CONFIG_$option=y" .config || die "Missing CONFIG_$option"
 done
-if grep -Eq '^CONFIG_(BUILDBOT|ALL_KMODS|TARGET_PER_DEVICE_ROOTFS|PACKAGE_kmod-tun)=[ym]$' .config; then
+if grep -Eq '^CONFIG_(BUILDBOT|ALL_KMODS|TARGET_PER_DEVICE_ROOTFS|PACKAGE_kmod-tun)=[ym]$' .config ||
+   grep -Eq '^CONFIG_(PACKAGE_quickstart|PACKAGE_luci-app-quickstart|PACKAGE_samba4-server|PACKAGE_unishare)=y$' .config; then
     die "Incompatible build configuration"
 fi
 
@@ -94,9 +97,18 @@ for name, compat in zip(sys.argv[4:], ("2.0", "1.0")):
     core_bin = read_bytes("usr/sbin/zte-core")
     if not core_bin.startswith(b"\x7fELF\x02\x01") or b"ZTE_RS_ENGINE" not in core_bin:
         sys.exit(f"Missing or non-Rust zte-core ELF in {board}")
-    for helper in ("zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl"):
+    for helper in ("zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota"):
         if f" squashfs-root/usr/sbin/{helper} -> zte-core" not in listing:
             sys.exit(f"Missing zte-core symlink for {helper} in {board}")
+    if not any(row.split()[:2] == ["-rwxr-xr-x", "0/0"] and
+               row.endswith(" squashfs-root/usr/libexec/rpcd/luci.zte-ota")
+               for row in listing.splitlines()):
+        sys.exit(f"Missing or non-executable usr/libexec/rpcd/luci.zte-ota in {board}")
+    if read("etc/zwrt_version").strip() != "2.0.0":
+        sys.exit(f"Missing or invalid etc/zwrt_version in {board}")
+    home_menu = json.loads(read("usr/share/luci/menu.d/luci-app-zte-home.json"))
+    if "admin/zwrt-home" not in home_menu:
+        sys.exit(f"Missing luci-app-zte-home menu entry in {board}")
     db = read("lib/apk/db/installed")
     lines = []
     for entry in db.strip().split("\n\n"):
@@ -106,8 +118,8 @@ for name, compat in zip(sys.argv[4:], ("2.0", "1.0")):
         sys.exit(f"No build manifest matches {board}")
     (dest / (name + ".manifest")).write_text("\n".join(sorted(lines)) + "\n")
     defaults = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.5.0/packages.adb" not in defaults:
-        sys.exit(f"Missing v1.5.0 feed in {board}")
+    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.0.0/packages.adb" not in defaults:
+        sys.exit(f"Missing v2.0.0 feed in {board}")
 PY
 G100_VARIANT=464m "$tools/build-rescue-itb.sh" "$release/$s-transit-464m-initramfs.itb"
 G100_VARIANT=256m "$tools/build-rescue-itb.sh" "$release/$p-transit-initramfs.itb"

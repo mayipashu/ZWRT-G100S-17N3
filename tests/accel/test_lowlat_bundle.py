@@ -3,6 +3,7 @@
 """Offline verification for v1.4.4 gaming low-latency isolation & AQL bundle."""
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -204,12 +205,14 @@ class LowlatBundleTest(unittest.TestCase):
         defaults = DEFAULTS_95.read_text(encoding="utf-8")
         self.assertIn("/etc/init.d/g100s-lowlat enable", defaults)
         self.assertIn("/etc/init.d/g100s-lowlat start", defaults)
-        # Keep safe schedutil 688..1200 MHz general default untouched
-        self.assertIn("cpufreq.@cpufreq[0].governor='schedutil'", defaults)
+        # Keep safe performance @ 1200 MHz fixed-rail default cap intact
+        self.assertIn("cpufreq.@cpufreq[0].governor='performance'", defaults)
         self.assertIn("cpufreq.@cpufreq[0].maxfreq='1200000'", defaults)
 
         mk = ZTE_CORE_MK.read_text(encoding="utf-8")
-        self.assertIn("PKG_RELEASE:=16", mk)
+        m_rel = re.search(r"^PKG_RELEASE:=(\d+)$", mk, re.M)
+        self.assertIsNotNone(m_rel)
+        self.assertGreaterEqual(int(m_rel.group(1)), 21)
         main_c = (ZTE_CORE_SRC / "zte_core_main.c").read_text(encoding="utf-8")
         self.assertIn('{ "cpupin",', main_c)
 

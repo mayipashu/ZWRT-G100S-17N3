@@ -23,8 +23,8 @@ COMPANION = "kmod-zte-zx279201"
 COMPANION_MODULES = ("spi-zx279133-ssp", "zx279201")
 AUTOLOAD = "etc/modules.d/29-zte-zx279201"
 BOOT = "etc/modules-boot.d/29-zte-zx279201"
-HELPERS = ("usr/libexec/rpcd/luci.zte-pon", "etc/init.d/zte-pond",
-           "etc/init.d/cpufreq", "etc/init.d/g100s-lowlat")
+HELPERS = ("usr/libexec/rpcd/luci.zte-pon", "usr/libexec/rpcd/luci.zte-ota",
+           "etc/init.d/zte-pond", "etc/init.d/cpufreq", "etc/init.d/g100s-lowlat")
 CORE = "usr/sbin/zte-core"
 CORE_LINKS = (
     "usr/sbin/sqm-npu-ctl", "usr/sbin/sqm-npu-autorate", "usr/sbin/npu-qos",
@@ -33,6 +33,7 @@ CORE_LINKS = (
     "usr/sbin/zte-npu-status", "usr/sbin/zte-mru", "usr/sbin/zte-wifi7",
     "usr/sbin/zte-pon-mgr", "usr/sbin/zte-iptv-ctl",
     "usr/sbin/zte-iptv-omcproxy", "usr/sbin/zte-iptv-msd",
+    "usr/sbin/zte-ota",
 )
 CORE_REL_LINKS = (
     "usr/libexec/zx279133-wan-ports",
@@ -47,12 +48,16 @@ WORLD_DIRS = (
     "www/luci-static/resources/view/zte-pon",
 )
 WORLD_FILES = (
+    "etc/zwrt_version",
     "etc/hotplug.d/firmware/11-mt76-caldata", "lib/upgrade/platform.sh",
     "usr/sbin/zwrt-boot-main", "usr/sbin/zwrt-boot-rescue",
     "usr/sbin/zwrt-boot-stock", "usr/sbin/zwrt-env-init-cfg",
+    "usr/share/luci/menu.d/luci-app-zte-home.json",
     "usr/share/luci/menu.d/luci-app-zte-pon.json",
     "usr/share/luci/menu.d/luci-app-zte-sqm.json",
     "usr/share/luci/menu.d/luci-app-zte-roam.json",
+    "usr/share/rpcd/acl.d/luci-app-zte-home.json",
+    "usr/share/rpcd/acl.d/luci-zte-ota.json",
     "usr/share/rpcd/acl.d/luci-app-zte-pon.json",
     "usr/share/rpcd/acl.d/luci-app-zte-sqm.json",
     "usr/share/rpcd/acl.d/luci-app-zte-roam.json",
@@ -284,20 +289,30 @@ def manifest(path):
     for name in ("kernel", COMPANION, "kmod-mt7996e", "kmod-zte-npu", "kmod-zte-npu-pon",
                  "kmod-mac80211", "kmod-nf-flow", "kmod-nft-offload", "wpad-openssl",
                  "usteer", "zte-core", "zte-miniolt",
-                 "kmod-npu-tun", "luci-app-zte-pon", "luci-app-zte-sqm", "luci-app-zte-roam",
-                 "luci-app-zte-iptv", "zte-iptv-omcproxy", "sqm-npu-policy", "zte-pon-tools"):
+                 "kmod-npu-tun", "luci-app-zte-home", "luci-app-zte-pon",
+                 "luci-app-zte-sqm", "luci-app-zte-roam", "luci-app-zte-iptv",
+                 "zte-iptv-omcproxy", "sqm-npu-policy", "zte-pon-tools",
+                 "ksmbd-server", "kmod-fs-ksmbd", "luci-app-ksmbd"):
         require(name in packages, f"Missing package {name}")
     require(re.fullmatch(r"[0-9.]+~[0-9a-f]{32}-r[0-9]+", packages["kernel"]),
             "Bad kernel ABI version in manifest")
     require("kmod-tun" not in packages, "kmod-tun conflicts with kmod-npu-tun")
-    for name, minimum in (("kernel", 10), ("kmod-zte-npu", 10), ("kmod-zte-zx279201", 10),
-                          ("kmod-nf-flow", 10), ("kmod-nft-offload", 10),
+    for forbidden in ("quickstart", "luci-app-quickstart", "samba4-server", "unishare"):
+        require(forbidden not in packages, f"Forbidden legacy package in manifest: {forbidden}")
+    # Kernel and in-tree Linux kmods share LINUX_RELEASE (r11 for v2.0.0);
+    # out-of-tree kmod-mac80211 (PKG_RELEASE:=10) and kmod-mt7996e (PKG_RELEASE:=16)
+    # carry their own package release counters.
+    for name, minimum in (("kernel", 11), ("kmod-zte-npu", 11), ("kmod-zte-npu-pon", 11),
+                          ("kmod-zte-zx279201", 11), ("kmod-nf-flow", 11),
+                          ("kmod-nft-offload", 11), ("kmod-npu-tun", 11),
+                          ("kmod-fs-ksmbd", 11),
                           ("kmod-mt7996e", 16), ("kmod-mac80211", 10), ("wpad-openssl", 9),
-                          ("usteer", 4), ("zte-core", 16), ("zte-miniolt", 3),
-                          ("zte-pon-tools", 11), ("luci-app-zte-pon", 6),
-                          ("luci-app-zte-sqm", 10), ("luci-app-zte-roam", 3),
-                          ("luci-app-zte-iptv", 11), ("zte-iptv-omcproxy", 3),
-                          ("sqm-npu-policy", 27), ("zte-iptv-msd", 4)):
+                          ("usteer", 4), ("zte-core", 21), ("zte-miniolt", 3),
+                          ("zte-pon-tools", 11), ("luci-app-zte-home", 1),
+                          ("luci-app-zte-pon", 6), ("luci-app-zte-sqm", 10),
+                          ("luci-app-zte-roam", 3), ("luci-app-zte-iptv", 11),
+                          ("zte-iptv-omcproxy", 3), ("sqm-npu-policy", 27),
+                          ("zte-iptv-msd", 4)):
         suffix = re.search(r"(?:^|-r)(\d+)$", packages[name])
         require(suffix and int(suffix[1]) >= minimum, f"Stale package {name}: {packages[name]}")
     return packages
@@ -363,8 +378,13 @@ def check_ui_helpers(listing, read):
             b"g100s-lowlat" in fw4_hotplug,
             "Missing zte-mld MLO, PON IRQ, or lowlat reload hook in 99-zte-wifi-fw4")
     defaults_95 = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    require(b"kmods/v1.5.0/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
-            "Missing v1.5.0 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
+    require(b"kmods/v2.0.0/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
+            "Missing v2.0.0 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
+    require(read("etc/zwrt_version").strip() == b"2.0.0",
+            "Missing or unexpected etc/zwrt_version (expected 2.0.0)")
+    home_menu = read("usr/share/luci/menu.d/luci-app-zte-home.json")
+    require(b'"admin/zwrt-home"' in home_menu and b'"zte-home/index"' in home_menu,
+            "Missing or invalid luci-app-zte-home menu descriptor")
     sqm_js = read("www/luci-static/resources/view/network/zte-sqm.js")
     require(b"range(1,500)" in sqm_js and b"range(1,1000)" in sqm_js,
             "Missing autorate inc/dec range guards in zte-sqm.js")

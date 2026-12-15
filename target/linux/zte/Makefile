@@ -10,8 +10,9 @@ KERNEL_PATCHVER:=7.3
 # mt7996e imports the paired per-link WOE API and PS handoff epoch helpers
 # from npu.ko; zx279201.ko enforces the FPP GPON 0x030400 laser-safety
 # interlock; v1.4.4 adds BCM-NAT fullcone IPv4 UDP flowtable offload
-# coexistence (984) on top of v1.4.3 (767/768/USB hardening).
-LINUX_RELEASE:=10
+# coexistence (984) on top of v1.4.3 (767/768/USB hardening); v2.0.0 bumps
+# to r11 with 259/769/770 kernel fixes cleanly separated from v1.5.0 (-r10).
+LINUX_RELEASE:=11
 
 DEVICE_TYPE:=basic
 
