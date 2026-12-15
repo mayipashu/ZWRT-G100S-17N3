@@ -1,10 +1,10 @@
-# ZWRT v2.0.1 · 中兴 G100S-17N3 / G100P-17N3
+# ZWRT v2.1.0 · 中兴 G100S-17N3 / G100P-17N3
 
-[![Release v2.0.1](https://img.shields.io/badge/release-v2.0.1-2563eb)](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v2.0.1) [![Base iStoreOS 25.12.6](https://img.shields.io/badge/iStoreOS-25.12.6-0f766e)](https://github.com/istoreos/istoreos) [![Kernel Linux 7.3.8](https://img.shields.io/badge/Linux-7.3.8-334155)](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.0.1/packages.adb)
+[![Release v2.1.0](https://img.shields.io/badge/release-v2.1.0-2563eb)](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v2.1.0) [![Base iStoreOS 25.12.6](https://img.shields.io/badge/iStoreOS-25.12.6-0f766e)](https://github.com/istoreos/istoreos) [![Kernel Linux 7.3.8](https://img.shields.io/badge/Linux-7.3.8-334155)](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.1.0/packages.adb)
 
-基于 iStoreOS 25.12.6 和 Linux 7.3.8 的社区固件，面向采用 ZX279133 平台和 MT7993 无线芯片的两款中兴光猫。内置全新全光极速首页、离线验签一键在线 OTA 升级、精简纯配置光猫管理页、按需启动的多制式纯开源 Mini-OLT 引擎、内核级 `ksmbd` 共享，以及光纤接入、Wi-Fi 7、硬件加速、智能漫游和硬件流控。
+基于 iStoreOS 25.12.6 和 Linux 7.3.8 的社区固件，面向采用 ZX279133 平台和 MT7993 无线芯片的两款中兴光猫。内置全新全光极速首页、离线验签一键在线 OTA 升级、精简纯配置光猫管理页、按需启动的多制式纯开源 Mini-OLT 引擎与浅色网页管理页、内核级 `ksmbd` 共享，以及光纤接入、Wi-Fi 7、硬件加速、智能漫游和硬件流控。
 
-**[下载 v2.0.1](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v2.0.1)** · [文件校验清单][sums] · [v2.0.1 内核软件源][kmods-v2] · [OTA 更新清单][ota-manifest] · [架构文档](docs/architecture/PATCH-INDEX.md) · [无线实测](docs/G100_WIFI_VALIDATION_ZH.md) · [问题反馈](https://github.com/Heroicus/ZWRT-G100S-17N3/issues)
+**[下载 v2.1.0](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v2.1.0)** · [文件校验清单][sums] · [v2.1.0 内核软件源][kmods-v2] · [OTA 更新清单][ota-manifest] · [架构文档](docs/architecture/PATCH-INDEX.md) · [无线实测](docs/G100_WIFI_VALIDATION_ZH.md) · [问题反馈](https://github.com/Heroicus/ZWRT-G100S-17N3/issues)
 
 > [!WARNING]
 > **先核对型号和分区。** G100S 的 464M 指 UBI 分区容量，G100P 的 256M 指整片闪存容量。两款设备的内核位置和启动环境不同，不能互刷。其他 ZX279133 机型也不适用。
@@ -18,17 +18,17 @@
 
 **验证范围**
 - **实机验证（G100P-17N3）**：基于 ZWRT 2.0 同源 Linux 7.3.8 内核、内核级 `ksmbd` 文件共享与回收后的保留内存布局（`idm_reserved=3M`）完成实机刷入与压测——有线实测 **1,740 Mbps**，移除 `quickstart` 前整机内存占用 **37%**，运行温度 **48.5°C**，内核全程 **0 oops**。
-- **v2.0.1 正式版增强与验证**：启用离线 Ed25519 固件与清单验签及防回退保护（无缝兼容 v2.0.0 一键在线升级）、修复 Wi-Fi 7 多链路选路/重排/MU-EDCA/弱信号漫游与首页实时网速锯齿及链路延迟显示、补齐软件商店 13 个防火墙兼容包（可装率提升至 96.7%，零固件体积增长）、内置按需启动的多制式纯开源 Rust Mini-OLT 与 10G-EPON 诊断扩展；已通过 **384/384 项 Rust 单元测试**、40/40 项宿主机门禁、265 个签名软件包逐包验签及 `usign` 离线验签校验。
+- **v2.1.0 正式版增强与验证**：纯开源 Rust Mini-OLT 补齐真机硬件复位安全门控、光模块完整初始化与掉电自愈巡检、零依赖实时光功率/温度/偏置电流/电压解码及真机 GPON 测距与静音灯效联动；新增洁净浅色「下联光口（Mini-OLT）」管理页（默认关闭、零常驻进程），一键切换多制式与透明桥接/监控客户端隔离；修复无线发送线程绑核竞态与老版本保配置升级遗留的 1000 MHz 频限及无线加速参数，同步吸收上游无线与硬件转发稳健性加固及核心温度优先读取；已通过 **390/390 项 Rust 全特性单元测试**、47/47 项宿主机门禁、265 个签名软件包逐包验签、真实 `usign` 离线验签以及 `v2.0.0`/`v2.0.1` OTA 解析兼容性实测。
 
 <details>
-<summary>查看 v2.0.1 两个升级镜像的 SHA-256</summary>
+<summary>查看 v2.1.0 两个升级镜像的 SHA-256</summary>
 
 | 文件 | 大小 | SHA-256 |
 | --- | ---: | --- |
-| G100S 464M | 29,573,792 B | `bfae6adc93d2bfa4b3e4f7f14cfde79e8227188cca77e9614d0caea9d8f8a3a0` |
-| G100P 256M | 29,573,526 B | `eb53264ec88cb42821e1a310823dc256c2badd73bdb11c6d75587fc6d8cd6d8d` |
+| G100S 464M | 29,604,512 B | `bedeb9eed59a1ecab95aed2aefcdf9b69a1224484cded4d31c42cc4fffa5f5d5` |
+| G100P 256M | 29,604,246 B | `d8689a11803d2d8192677406336376485e9e4d6e96ce88f650bf52167ab55c36` |
 
-镜像中的系统标识为 `iStoreOS 25.12.6 ZWRT-2.0.1`（构建源码提交 `ae1d9ebbda`）。对应的[固件源码](https://github.com/Heroicus/ZWRT-G100S-17N3/commit/ae1d9ebbda0547f71d494ea6be6219b47eaccfa9)与发布提交差异仅涉及 README；265 个软件源包（252 个 `7.3.8-r12` 内核模块与 13 个按需防火墙兼容包）均使用官方发布私钥逐包签署并发布至 `gh-pages`，同时完整保留既有 `v2.0.0` 软件源。过渡镜像与工具的校验值见[完整清单][sums]。
+镜像中的系统标识为 `iStoreOS 25.12.6 ZWRT-2.1.0`（构建源码提交 `8484138978`）。对应的[固件源码](https://github.com/Heroicus/ZWRT-G100S-17N3/commit/8484138978c9d70e9787ab57334ff4ef951bab80)与发布提交差异仅涉及 README；265 个软件源包（252 个 `7.3.8-r13` 内核模块与 13 个按需防火墙兼容包）均使用官方发布私钥逐包签署并发布至 `gh-pages`，同时完整保留既有 `v2.0.0` 与 `v2.0.1` 软件源。过渡镜像与工具的校验值见[完整清单][sums]。
 
 </details>
 
@@ -71,7 +71,8 @@ v2.0.0 使用原生轻量首页取代原 `quickstart`，用内核级 `ksmbd` 替
 | LuCI 页面 | 功能说明 |
 | --- | --- |
 | **网络总览（首页）** | 原生极速全光首页，一屏查看光纤光功率、宽带状态、Wi-Fi 7、端口速率、终端活跃度、应用流量与**一键在线 OTA 升级**，不再依赖常驻内存的 `quickstart`。 |
-| **光猫管理 → 光猫配置** | 按设备能力选择接入制式，配置认证、WAN、VLAN、NAT、设备标识及 FTTR 下行 Mini-OLT 开关（默认安全关闭）。出厂标识可先回填到表单，核对后再应用。 |
+| **光猫管理 → 光猫配置** | 按设备能力选择接入制式，配置认证、WAN、VLAN、NAT 及设备标识。出厂标识可先回填到表单，核对后再应用。 |
+| **光猫管理 → 下联光口（Mini-OLT）** | 按需启停纯开源多制式下联光口服务（默认关闭、零常驻进程），支持 GPON / XG(S)-PON / 1G&10G-EPON 切换、透明桥接与监控客户端隔离一键切换、实时光功率/温度/偏置监控及在线从光猫清单与光衰告警。 |
 | **光猫管理 → 硬件加速** | 配置 NPU 硬件流表、无线硬件卸载、MRU、MLO、TCP 加速、`688–1200 MHz` 固定轨调频与八级硬件队列 SQM（内置 103 款应用识别、国内反射源自动降速及无 RTC 历史持久化）。 |
 | **光猫管理 → 全光无缝漫游** | 统一管理 `usteer` 802.11k/11v/802.11r 智能频段引导与跨 AP 漫游策略（提供均衡/积极等预设，默认保护 MLO 与老旧终端）。 |
 | **光猫管理 → 诊断维护** | 查看运行事件、诊断数据与适用制式的 OMCI 记录，导出配置备份。重注册、校准和停用光口可能中断业务。 |
@@ -146,7 +147,7 @@ iw dev | grep -E 'Interface|channel'
 
 ## 软件源、OTA 与构建
 
-[软件源目录](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/) · [v2.0.1 签名索引][kmods-v2] · [OTA 更新清单][ota-manifest] · [构建工作流](.github/workflows/build-istoreos-g100s.yml)
+[软件源目录](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/) · [v2.1.0 签名索引][kmods-v2] · [OTA 更新清单][ota-manifest] · [构建工作流](.github/workflows/build-istoreos-g100s.yml)
 
 发布流程为仓库内的 kernel 和 kmod APK 逐包签名，同时签署软件源索引。固件和过渡镜像用下载页的 SHA-256 清单核对。APK 公钥的 DER SHA-256 指纹为 `56b9ce0342b6c975d5223b160d7a9ec4b76953600908d3a165b1a2b680f12f2c`。
 
@@ -187,10 +188,10 @@ tools/g100s-17n3/stage-dual-release.sh "$work/result" "$fingerprint"
 
 基于 [iStoreOS](https://github.com/istoreos/istoreos)、[OpenWrt](https://openwrt.org/) 和 [ZWRT](https://github.com/fxfall/ZWRT) 的工作。感谢 [Allen-1002](https://github.com/Allen-1002) 对平台、G100P 和 Wi-Fi 转发的贡献。项目按 [GPL-2.0-only](COPYING) 发布，各组件遵循其适用许可。
 
-[s-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.1/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin
-[p-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.1/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin
-[s-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.1/istoreos-zte-zx279133-zte_g100s-17n3.manifest
-[p-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.1/istoreos-zte-zx279133-zte_g100p-17n3-256m.manifest
-[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.1/SHA256SUMS.txt
-[kmods-v2]: https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.0.1/packages.adb
+[s-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.1.0/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin
+[p-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.1.0/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin
+[s-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.1.0/istoreos-zte-zx279133-zte_g100s-17n3.manifest
+[p-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.1.0/istoreos-zte-zx279133-zte_g100p-17n3-256m.manifest
+[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.1.0/SHA256SUMS.txt
+[kmods-v2]: https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.1.0/packages.adb
 [ota-manifest]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json
