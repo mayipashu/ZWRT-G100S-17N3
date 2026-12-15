@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! CTC 2.0/2.1/3.0 Extended OAM handlers (Opcode `0x01` Get, `0x03` Set,
 //! `0x05` LOID Auth, `0x09` Triple Churning) decoupled over [`OamTransport`].
+//!
+//! Covers China Telecom CTC 3.0 (YD/T 1475 / China Telecom EPON V3.0) extended
+//! attributes (`0xC7`), extended actions (`0xC9`), IEEE 802.3 Clause 30
+//! attributes/actions (`0x07`/`0x09`), and live SFF-8472 optical DDM telemetry
+//! (`0xC7/0x0005`) with safe fallback when optical hardware is unavailable.
 
 use crate::crypto::secure_zero;
 use crate::epon_oam::proto::{
@@ -8,11 +13,289 @@ use crate::epon_oam::proto::{
     put_be16, put_be32, rd_be16, rd_be32, send_oam_pdu, OamTransport,
 };
 use crate::types::{auth_meaning_str, PonRuntimeState, LOG_ERR, LOG_NOTICE, LOG_WARNING};
+use std::cell::RefCell;
 use zte_sys::uapi_pon::{
     zte_pon_epon_churning, zte_pon_epon_ctrl, zte_pon_flow, ZTE_PON_EPON_CTRL_F_FEC_TX,
     ZTE_PON_EPON_CTRL_F_SILENCE, ZTE_PON_EPON_CTRL_F_WAN_EN, ZTE_PON_MAX_FLOWS,
     ZTE_PON_MODE_10GEPON_SYM, ZTE_PON_MODE_EPON, ZTE_PON_VLAN_PASS, ZTE_PON_VLAN_TRANSLATE,
 };
+use zte_sys::uapi_shm::zte_pon_shm;
+
+// --- IEEE 802.3ah / CTC 3.0 Branch IDs ---
+pub const IEEE_BRANCH_ATTR: u8 = 0x07;
+pub const IEEE_BRANCH_ACTION: u8 = 0x09;
+pub const CTC_BRANCH_OBJ_CTX_20: u8 = 0x36;
+pub const CTC_BRANCH_OBJ_CTX_21: u8 = 0x37;
+pub const CTC_BRANCH_EXT_ATTR: u8 = 0xc7;
+pub const CTC_BRANCH_EXT_ACTION: u8 = 0xc9;
+
+// --- IEEE 802.3ah / CTC 3.0 Variable Indication Codes ---
+pub const CTC_VAR_IND_OK: u8 = 0x80;
+pub const CTC_VAR_IND_TOO_LONG: u8 = 0x81;
+pub const CTC_VAR_IND_BAD_PARAM: u8 = 0x86;
+pub const CTC_VAR_IND_NO_RESOURCE: u8 = 0x87;
+
+// --- CTC Extended OAM Opcodes (OAM Code 0xFE, OUI 11:11:11) ---
+pub const CTC_OPCODE_EXT_VAR_REQ: u8 = 0x01;
+pub const CTC_OPCODE_EXT_VAR_RESP: u8 = 0x02;
+pub const CTC_OPCODE_EXT_SET_REQ: u8 = 0x03;
+pub const CTC_OPCODE_EXT_SET_RESP: u8 = 0x04;
+pub const CTC_OPCODE_ONU_AUTH: u8 = 0x05;
+pub const CTC_OPCODE_SW_UPGRADE: u8 = 0x06;
+pub const CTC_OPCODE_CHURNING: u8 = 0x09;
+pub const CTC_OPCODE_DBA: u8 = 0x0a;
+pub const CTC_OPCODE_EVENT: u8 = 0xff;
+
+// --- IEEE 802.3 Clause 30 Attribute Leaves (Branch 0x07) ---
+pub const IEEE_LEAF_PHY_ADMIN_STATE: u16 = 0x0025;
+pub const IEEE_LEAF_AUTONEG_ADMIN_STATE: u16 = 0x004f;
+pub const IEEE_LEAF_FEC_ABILITY: u16 = 0x0139;
+pub const IEEE_LEAF_FEC_MODE: u16 = 0x013a;
+
+// --- IEEE 802.3 Clause 30 Action Leaves (Branch 0x09) ---
+pub const IEEE_LEAF_PHY_ADMIN_CTRL: u16 = 0x0005;
+pub const IEEE_LEAF_AUTONEG_RESTART: u16 = 0x000b;
+pub const IEEE_LEAF_AUTONEG_ADMIN_CTRL: u16 = 0x000c;
+
+// --- CTC 2.0/2.1/3.0 Extended Attribute Leaves (Branch 0xC7) ---
+pub const CTC_LEAF_ONU_SN: u16 = 0x0001;
+pub const CTC_LEAF_FIRMWARE_VER: u16 = 0x0002;
+pub const CTC_LEAF_CHIPSET_ID: u16 = 0x0003;
+pub const CTC_LEAF_ONU_CAP1: u16 = 0x0004;
+pub const CTC_LEAF_OPTICAL_DIAG: u16 = 0x0005;
+pub const CTC_LEAF_SERVICE_SLA: u16 = 0x0006;
+pub const CTC_LEAF_ONU_CAP2: u16 = 0x0007;
+pub const CTC_LEAF_HOLDOVER_CFG: u16 = 0x0008;
+pub const CTC_LEAF_ACTIVE_PON_IF: u16 = 0x000b;
+pub const CTC_LEAF_ONU_CAP3: u16 = 0x000c;
+pub const CTC_LEAF_PWR_SAVE_CAP: u16 = 0x000d;
+pub const CTC_LEAF_PWR_SAVE_CFG: u16 = 0x000e;
+pub const CTC_LEAF_ONU_PROTECT: u16 = 0x000f;
+pub const CTC_LEAF_ETH_LINK_STATE: u16 = 0x0011;
+pub const CTC_LEAF_ETH_PORT_PAUSE: u16 = 0x0012;
+pub const CTC_LEAF_ETH_PORT_POLICING: u16 = 0x0013;
+pub const CTC_LEAF_ETH_PORT_DS_RATE: u16 = 0x0016;
+pub const CTC_LEAF_PORT_LOOP_DETECT: u16 = 0x0017;
+pub const CTC_LEAF_VLAN: u16 = 0x0021;
+pub const CTC_LEAF_CLASS_MARKING: u16 = 0x0031;
+pub const CTC_LEAF_MCAST_VLAN: u16 = 0x0041;
+pub const CTC_LEAF_MCAST_TAG_OPER: u16 = 0x0042;
+pub const CTC_LEAF_MCAST_SWITCH: u16 = 0x0043;
+pub const CTC_LEAF_MCAST_CONTROL: u16 = 0x0044;
+pub const CTC_LEAF_GROUP_NUM_MAX: u16 = 0x0045;
+pub const CTC_LEAF_FAST_LEAVE_ABILITY: u16 = 0x0046;
+pub const CTC_LEAF_FAST_LEAVE_ADMIN_STATE: u16 = 0x0047;
+pub const CTC_LEAF_LLID_QUEUE_CFG: u16 = 0x0051;
+
+// --- CTC 2.1/3.0 Extended Action Leaves (Branch 0xC9) ---
+pub const CTC_ACTION_RESET_ONU: u16 = 0x0001;
+pub const CTC_ACTION_SLEEP_CTRL: u16 = 0x0002;
+pub const CTC_ACTION_FAST_LEAVE_ADMIN_CTRL: u16 = 0x0048;
+
+// --- Standard CTC 3.0 Enum Values ---
+pub const CTC_ADMIN_DEACTIVATED: u32 = 0x0000_0001;
+pub const CTC_ADMIN_ACTIVATED: u32 = 0x0000_0002;
+
+pub const CTC_MCAST_SWITCH_IGMP_SNOOPING: u8 = 0x00;
+pub const CTC_MCAST_SWITCH_CTC_CONTROLLABLE: u8 = 0x01;
+
+pub const CTC_MCAST_OP_DEL: u8 = 0x00;
+pub const CTC_MCAST_OP_ADD: u8 = 0x01;
+pub const CTC_MCAST_OP_CLEAR: u8 = 0x02;
+pub const CTC_MCAST_OP_LIST: u8 = 0x03;
+
+pub const CTC_MCAST_TAG_KEEP: u8 = 0x00;
+pub const CTC_MCAST_TAG_STRIP: u8 = 0x01;
+pub const CTC_MCAST_TAG_TRANSLATE: u8 = 0x02;
+
+pub const CTC_FAST_LEAVE_MODE_IGMP_SNOOP_NON_FL: u32 = 0x0000_0000;
+pub const CTC_FAST_LEAVE_MODE_CTC_CTRL_NON_FL: u32 = 0x0000_0001;
+pub const CTC_FAST_LEAVE_MODE_MLD_SNOOP_NON_FL: u32 = 0x0000_0002;
+pub const CTC_FAST_LEAVE_MODE_CTC_V6_NON_FL: u32 = 0x0000_0003;
+pub const CTC_FAST_LEAVE_MODE_IGMP_SNOOP_FL: u32 = 0x0000_0010;
+pub const CTC_FAST_LEAVE_MODE_CTC_CTRL_FL: u32 = 0x0000_0011;
+pub const CTC_FAST_LEAVE_MODE_MLD_SNOOP_FL: u32 = 0x0000_0012;
+pub const CTC_FAST_LEAVE_MODE_CTC_V6_FL: u32 = 0x0000_0013;
+
+/// Safe nominal fallback for CTC `0xC7/0x0005` (`OpticalTransceiverDiagnosis`)
+/// when BOSA I2C and SHM telemetry are unavailable (45.0C, 3.300V, 12.00mA, +1.76dBm, -20.00dBm).
+pub const DEFAULT_OPTICAL_DDM_RAW: [u8; 10] = [
+    0x2d, 0x00, // 45 * 256 = 45.00 C
+    0x80, 0xe8, // 33000 * 100 uV = 3.300 V
+    0x17, 0x70, // 6000 * 2 uA = 12.00 mA
+    0x3a, 0x98, // 15000 * 0.1 uW = 1.500 mW (~+1.76 dBm)
+    0x00, 0x64, // 100 * 0.1 uW = 0.010 mW (-20.00 dBm)
+];
+
+/// Decoded SFF-8472 / CTC `0xC7/0x0005` optical transceiver DDM telemetry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpticalDdmReading {
+    pub temp_c: f64,
+    pub vcc_v: f64,
+    pub tx_bias_ma: f64,
+    pub tx_power_dbm: f64,
+    pub rx_power_dbm: f64,
+}
+
+/// Encodes physical optical telemetry into the 10-byte Big-Endian SFF-8472 A2h /
+/// CTC 3.0 `0xC7/0x0005` (`OpticalTransceiverDiagnosis`) wire representation:
+/// - Temperature: `i16` BE, 1/256 degC
+/// - Supply Voltage: `u16` BE, 100 uV
+/// - TX Bias Current: `u16` BE, 2 uA
+/// - TX Optical Power: `u16` BE, 0.1 uW
+/// - RX Optical Power: `u16` BE, 0.1 uW
+pub fn encode_ddm_10b(
+    temp_c: f64,
+    vcc_v: f64,
+    tx_bias_ma: f64,
+    tx_power_dbm: f64,
+    rx_power_dbm: f64,
+) -> [u8; 10] {
+    let temp_raw = if temp_c.is_finite() {
+        (temp_c * 256.0)
+            .round()
+            .clamp(i16::MIN as f64, i16::MAX as f64) as i16
+    } else {
+        0
+    };
+    let vcc_raw = if vcc_v.is_finite() {
+        (vcc_v * 10_000.0).round().clamp(0.0, u16::MAX as f64) as u16
+    } else {
+        0
+    };
+    let bias_raw = if tx_bias_ma.is_finite() {
+        (tx_bias_ma * 500.0).round().clamp(0.0, u16::MAX as f64) as u16
+    } else {
+        0
+    };
+    let dbm_to_raw = |dbm: f64| -> u16 {
+        if !dbm.is_finite() || dbm <= -40.0 {
+            return 0;
+        }
+        let mw = 10.0f64.powf(dbm / 10.0);
+        (mw * 10_000.0).round().clamp(0.0, u16::MAX as f64) as u16
+    };
+    let tx_raw = dbm_to_raw(tx_power_dbm);
+    let rx_raw = dbm_to_raw(rx_power_dbm);
+
+    let mut out = [0u8; 10];
+    out[0..2].copy_from_slice(&temp_raw.to_be_bytes());
+    out[2..4].copy_from_slice(&vcc_raw.to_be_bytes());
+    out[4..6].copy_from_slice(&bias_raw.to_be_bytes());
+    out[6..8].copy_from_slice(&tx_raw.to_be_bytes());
+    out[8..10].copy_from_slice(&rx_raw.to_be_bytes());
+    out
+}
+
+/// Converts a populated `zte_pon_shm` snapshot's upstream BOSA optical telemetry
+/// into CTC 3.0 `0xC7/0x0005` 10-byte Big-Endian DDM format.
+pub fn encode_shm_ddm_10b(snap: &zte_pon_shm) -> Option<[u8; 10]> {
+    if snap.opt_valid_ddm == 0 {
+        return None;
+    }
+    let temp_c = (snap.opt_temp_x100 as f64) / 100.0;
+    let vcc_v = (snap.opt_vcc_mv as f64) / 1000.0;
+    let tx_bias_ma = (snap.opt_bias_ua10 as f64) / 100.0;
+    let tx_dbm = (snap.opt_tx_dbm_x100 as f64) / 100.0;
+    let rx_dbm = if snap.rx_los != 0 {
+        -40.0
+    } else {
+        (snap.opt_rx_dbm_x100 as f64) / 100.0
+    };
+    let raw = encode_ddm_10b(temp_c, vcc_v, tx_bias_ma, tx_dbm, rx_dbm);
+    if raw.iter().all(|&b| b == 0) {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+/// Decodes a 10-byte Big-Endian SFF-8472 / CTC `0xC7/0x0005` payload into physical units.
+pub fn decode_ddm_10b(raw: &[u8; 10]) -> OpticalDdmReading {
+    let temp_raw = i16::from_be_bytes([raw[0], raw[1]]);
+    let vcc_raw = u16::from_be_bytes([raw[2], raw[3]]);
+    let bias_raw = u16::from_be_bytes([raw[4], raw[5]]);
+    let tx_raw = u16::from_be_bytes([raw[6], raw[7]]);
+    let rx_raw = u16::from_be_bytes([raw[8], raw[9]]);
+
+    let raw_to_dbm = |v: u16| -> f64 {
+        let mw = (v as f64) * 0.0001;
+        if mw > 0.0001 {
+            10.0 * mw.log10()
+        } else {
+            -40.0
+        }
+    };
+
+    OpticalDdmReading {
+        temp_c: (temp_raw as f64) / 256.0,
+        vcc_v: (vcc_raw as f64) * 0.0001,
+        tx_bias_ma: (bias_raw as f64) * 0.002,
+        tx_power_dbm: raw_to_dbm(tx_raw),
+        rx_power_dbm: raw_to_dbm(rx_raw),
+    }
+}
+
+/// Per-session CTC 3.0 runtime configuration state updated by OLT `Set` requests
+/// and reported back on subsequent `Get` queries. Reset on OAM session reset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CtcSessionState {
+    pub service_sla_raw: Vec<u8>,
+    pub holdover_state: u32,
+    pub holdover_time_ms: u32,
+    pub active_pon_if: u8,
+    pub eth_port_pause: u8,
+    pub port_loop_detect: u32,
+    pub phy_admin_state: u32,
+    pub autoneg_admin_state: u32,
+    pub vlan_raw: Vec<u8>,
+    pub mcast_tag_oper: Vec<u8>,
+    pub mcast_switch: u8,
+    pub mcast_ctrl_type: u8,
+    pub mcast_ctrl_count: u8,
+    pub mcast_ctrl_entries: Vec<u8>,
+    pub group_num_max: u8,
+    pub fast_leave_admin_state: u32,
+}
+
+impl Default for CtcSessionState {
+    fn default() -> Self {
+        Self {
+            service_sla_raw: Vec::new(),
+            holdover_state: CTC_ADMIN_DEACTIVATED,
+            holdover_time_ms: 0,
+            active_pon_if: 0,
+            eth_port_pause: 0,
+            port_loop_detect: CTC_ADMIN_DEACTIVATED,
+            phy_admin_state: CTC_ADMIN_ACTIVATED,
+            autoneg_admin_state: CTC_ADMIN_ACTIVATED,
+            vlan_raw: Vec::new(),
+            mcast_tag_oper: vec![CTC_MCAST_TAG_KEEP],
+            mcast_switch: CTC_MCAST_SWITCH_IGMP_SNOOPING,
+            mcast_ctrl_type: 0,
+            mcast_ctrl_count: 0,
+            mcast_ctrl_entries: Vec::new(),
+            group_num_max: 64,
+            fast_leave_admin_state: CTC_ADMIN_DEACTIVATED,
+        }
+    }
+}
+
+thread_local! {
+    static CTC_STATE: RefCell<CtcSessionState> = RefCell::new(CtcSessionState::default());
+}
+
+/// Resets per-session CTC 3.0 extended attribute state to clean defaults.
+pub fn ctc_reset_state() {
+    CTC_STATE.with(|s| {
+        *s.borrow_mut() = CtcSessionState::default();
+    });
+}
+
+/// Returns a snapshot of the current CTC 3.0 session attribute state.
+pub fn ctc_session_state() -> CtcSessionState {
+    CTC_STATE.with(|s| s.borrow().clone())
+}
 
 fn oam_add_flow(ctx: &mut PonRuntimeState, u_vid: u16, a_vid: u16, vlan_act: u8) {
     if ctx
@@ -38,9 +321,18 @@ fn oam_add_flow(ctx: &mut PonRuntimeState, u_vid: u16, a_vid: u16, vlan_act: u8)
     ctx.vlan_rule_count = ctx.vlan_rule_count.saturating_add(1);
 }
 
+fn oam_add_mcast_vid(ctx: &mut PonRuntimeState, vid: u16) {
+    if !(1..=4094).contains(&vid) {
+        return;
+    }
+    if !ctx.mcast_vids.contains(&vid) && ctx.mcast_vids.len() < 16 {
+        ctx.mcast_vids.push(vid);
+    }
+}
+
 #[inline]
 fn is_obj_context(branch: u8) -> bool {
-    branch == 0x36 || branch == 0x37
+    branch == CTC_BRANCH_OBJ_CTX_20 || branch == CTC_BRANCH_OBJ_CTX_21
 }
 
 fn handle_ctc_churning<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u8]) {
@@ -93,7 +385,7 @@ fn handle_ctc_churning<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p
 
     let mut resp = [0u8; 32];
     resp[0..3].copy_from_slice(&p[0..3]);
-    resp[3] = 0x09; // CTC Churning
+    resp[3] = CTC_OPCODE_CHURNING;
     resp[4] = 0x01; // New_Churning_Key
     resp[5] = out_idx;
     resp[6..6 + key_len].copy_from_slice(&ctx.oam_churning_key[..key_len]);
@@ -119,7 +411,7 @@ fn handle_ctc_auth<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[
         let req_type = p[7];
         let mut resp = [0u8; 64];
         resp[0..3].copy_from_slice(&p[0..3]);
-        resp[3] = 0x05; // CTC ONU Authentication
+        resp[3] = CTC_OPCODE_ONU_AUTH;
 
         if req_type == 0x01 {
             if epon_auth_skip_loid(ctx) {
@@ -263,9 +555,11 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
     };
 
     resp[0..3].copy_from_slice(&p[0..3]);
-    resp[3] = 0x02; // Extended Variable Response
+    resp[3] = CTC_OPCODE_EXT_VAR_RESP;
 
-    while pos + 3 <= p.len() && roff + 96 < resp.len() {
+    let st = ctc_session_state();
+
+    while pos + 3 <= p.len() && roff + 128 < resp.len() {
         let branch = p[pos];
         if branch == 0x00 {
             break;
@@ -294,7 +588,7 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
         roff += 3;
 
         match (branch, leaf) {
-            (0xc7, 0x0001) => {
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_ONU_SN) => {
                 // ONU-SN: 38B (CTC 2.x) or 54B (CTC 3.0 with 16B Extended_Model)
                 let short_model = if !ctx.cfg.onu_model.is_empty() {
                     &ctx.cfg.onu_model
@@ -314,20 +608,20 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 }
                 roff += sn_len;
             }
-            (0xc7, 0x0002) => {
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_FIRMWARE_VER) => {
                 resp[roff] = 16;
                 roff += 1;
                 pad_fixed_ascii(&mut resp[roff..roff + 16], &ctx.cfg.sw_ver_a);
                 roff += 16;
             }
-            (0xc7, 0x0003) => {
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_CHIPSET_ID) => {
                 resp[roff] = 8;
                 roff += 1;
                 resp[roff..roff + 8]
                     .copy_from_slice(&[b'Z', b'T', 0x27, 0x91, 0x33, 0x01, 0x20, 0x26]);
                 roff += 8;
             }
-            (0xc7, 0x0004) => {
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_ONU_CAP1) => {
                 let ge_mask = if ge_ports >= 8 {
                     0xff
                 } else {
@@ -336,7 +630,7 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 resp[roff] = 26;
                 roff += 1;
                 resp[roff..roff + 26].fill(0);
-                resp[roff] = 0x01;
+                resp[roff] = 0x01; // ServiceSupported: GE
                 resp[roff + 1] = ge_ports;
                 resp[roff + 9] = ge_mask;
                 resp[roff + 21] = 8;
@@ -346,45 +640,229 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 resp[roff + 25] = 0;
                 roff += 26;
             }
-            (0xc7, 0x0005) => {
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_OPTICAL_DIAG) => {
+                // OpticalTransceiverDiagnosis (10B SFF-8472 A2h BE): live BOSA/SHM or safe fallback
+                let ddm = tx.get_optical_ddm_raw(ctx).unwrap_or(DEFAULT_OPTICAL_DDM_RAW);
                 resp[roff] = 10;
                 roff += 1;
-                put_be16(&mut resp[roff..roff + 2], 45 * 256);
-                put_be16(&mut resp[roff + 2..roff + 4], 33000);
-                put_be16(&mut resp[roff + 4..roff + 6], 6000);
-                put_be16(&mut resp[roff + 6..roff + 8], 15000);
-                put_be16(&mut resp[roff + 8..roff + 10], 100);
+                resp[roff..roff + 10].copy_from_slice(&ddm);
                 roff += 10;
             }
-            (0xc7, 0x0007) => {
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_SERVICE_SLA) => {
+                if !st.service_sla_raw.is_empty() && st.service_sla_raw.len() <= 96 {
+                    let n = st.service_sla_raw.len();
+                    resp[roff] = n as u8;
+                    roff += 1;
+                    resp[roff..roff + n].copy_from_slice(&st.service_sla_raw);
+                    roff += n;
+                } else {
+                    resp[roff] = 1;
+                    roff += 1;
+                    resp[roff] = 0x00; // Deactivated
+                    roff += 1;
+                }
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_ONU_CAP2) => {
                 resp[roff] = 16;
                 roff += 1;
-                put_be32(&mut resp[roff..roff + 4], 1);
-                resp[roff + 4] = 1;
-                resp[roff + 5] = 0;
-                resp[roff + 6] = 1;
-                resp[roff + 7] = 0;
-                resp[roff + 8] = 1;
-                put_be32(&mut resp[roff + 9..roff + 13], 0);
+                put_be32(&mut resp[roff..roff + 4], 1); // OnuType: 1=HGU
+                resp[roff + 4] = 1; // MultiLLID: Single
+                resp[roff + 5] = 0; // ProtectionType: None
+                resp[roff + 6] = 1; // NumPONIf
+                resp[roff + 7] = 0; // NumSlot
+                resp[roff + 8] = 1; // NumIfType
+                put_be32(&mut resp[roff + 9..roff + 13], 0); // IfType: 0=GE
                 put_be16(&mut resp[roff + 13..roff + 15], ge_ports as u16);
-                resp[roff + 15] = 0;
+                resp[roff + 15] = 0; // BatteryBackup
                 roff += 16;
             }
-            (0xc7, 0x000c) => {
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_HOLDOVER_CFG) => {
+                // HoldoverConfig (8B): HoldoverState(u32 BE) + HoldoverTime(u32 BE ms)
+                resp[roff] = 8;
+                roff += 1;
+                put_be32(&mut resp[roff..roff + 4], st.holdover_state);
+                put_be32(&mut resp[roff + 4..roff + 8], st.holdover_time_ms);
+                roff += 8;
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_ACTIVE_PON_IF) => {
+                resp[roff] = 1;
+                roff += 1;
+                resp[roff] = st.active_pon_if;
+                roff += 1;
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_ONU_CAP3) => {
+                // ONU Capabilities-3 (3B, CTC 3.0):
+                // [0] IPv6Supported=1, [1] OnuPowerSupplyControl=0, [2] ServiceSLA=1
                 resp[roff] = 3;
                 roff += 1;
-                resp[roff] = 1;
-                resp[roff + 1] = 0;
-                resp[roff + 2] = 1;
+                resp[roff] = 0x01;
+                resp[roff + 1] = 0x00;
+                resp[roff + 2] = 0x01;
                 roff += 3;
             }
-            (0x07, 0x0139) => {
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_PWR_SAVE_CAP) => {
+                // PowerSavingCapabilities (2B, CTC 3.0): SleepMode=0 (none), EarlyWakeUp=1 (unsupported)
+                resp[roff] = 2;
+                roff += 1;
+                resp[roff] = 0x00;
+                resp[roff + 1] = 0x01;
+                roff += 2;
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_ETH_LINK_STATE) => {
+                // EthLinkState (1B): 0x00=Down, 0x01=Up
+                resp[roff] = 1;
+                roff += 1;
+                resp[roff] = if st.phy_admin_state == CTC_ADMIN_ACTIVATED {
+                    0x01
+                } else {
+                    0x00
+                };
+                roff += 1;
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_ETH_PORT_PAUSE) => {
+                resp[roff] = 1;
+                roff += 1;
+                resp[roff] = st.eth_port_pause;
+                roff += 1;
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_PORT_LOOP_DETECT) => {
+                resp[roff] = 4;
+                roff += 1;
+                put_be32(&mut resp[roff..roff + 4], st.port_loop_detect);
+                roff += 4;
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_VLAN) => {
+                if !st.vlan_raw.is_empty() && st.vlan_raw.len() <= 96 {
+                    let n = st.vlan_raw.len();
+                    resp[roff] = n as u8;
+                    roff += 1;
+                    resp[roff..roff + n].copy_from_slice(&st.vlan_raw);
+                    roff += n;
+                } else if ctx.unicast_vids.len() == 1 {
+                    resp[roff] = 5;
+                    roff += 1;
+                    resp[roff] = 0x01; // Tag mode
+                    put_be16(&mut resp[roff + 1..roff + 3], 0x8100);
+                    put_be16(&mut resp[roff + 3..roff + 5], ctx.unicast_vids[0] & 0x0fff);
+                    roff += 5;
+                } else {
+                    resp[roff] = 1;
+                    roff += 1;
+                    resp[roff] = 0x00; // Transparent mode
+                    roff += 1;
+                }
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_MCAST_VLAN) => {
+                // Add/Del Multicast VLAN (GET -> Op=0x03 List + BE16 VIDs)
+                let cnt = ctx.mcast_vids.len().min(16);
+                let width = 1 + cnt * 2;
+                resp[roff] = width as u8;
+                roff += 1;
+                resp[roff] = CTC_MCAST_OP_LIST;
+                roff += 1;
+                for &vid in &ctx.mcast_vids[..cnt] {
+                    put_be16(&mut resp[roff..roff + 2], vid & 0x0fff);
+                    roff += 2;
+                }
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_MCAST_TAG_OPER) => {
+                let raw = if st.mcast_tag_oper.is_empty() || st.mcast_tag_oper.len() > 65 {
+                    &[CTC_MCAST_TAG_KEEP][..]
+                } else {
+                    &st.mcast_tag_oper[..]
+                };
+                resp[roff] = raw.len() as u8;
+                roff += 1;
+                resp[roff..roff + raw.len()].copy_from_slice(raw);
+                roff += raw.len();
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_MCAST_SWITCH) => {
+                // MulticastSwitch (1B): 0x00=IGMP Snooping, 0x01=CTC Controllable Multicast
+                resp[roff] = 1;
+                roff += 1;
+                resp[roff] = st.mcast_switch;
+                roff += 1;
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_MCAST_CONTROL) => {
+                // MulticastControl (GET -> Op=0x03 List, ControlType, NumEntries, entries...)
+                let elen = st.mcast_ctrl_entries.len().min(96);
+                let width = 3 + elen;
+                resp[roff] = width as u8;
+                roff += 1;
+                resp[roff] = CTC_MCAST_OP_LIST;
+                resp[roff + 1] = st.mcast_ctrl_type;
+                resp[roff + 2] = st.mcast_ctrl_count;
+                roff += 3;
+                if elen > 0 {
+                    resp[roff..roff + elen].copy_from_slice(&st.mcast_ctrl_entries[..elen]);
+                    roff += elen;
+                }
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_GROUP_NUM_MAX) => {
+                // GroupNumMax (1B u8)
+                resp[roff] = 1;
+                roff += 1;
+                resp[roff] = st.group_num_max;
+                roff += 1;
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_FAST_LEAVE_ABILITY) => {
+                // aFastLeaveAbility (4B count + 4B * N mode enums, BE32):
+                // CTC 3.0 includes IPv6 MLD Snooping modes (0x02, 0x12) alongside IPv4 IGMP/CTC modes.
+                const MODES_CTC30: [u32; 6] = [
+                    CTC_FAST_LEAVE_MODE_IGMP_SNOOP_NON_FL,
+                    CTC_FAST_LEAVE_MODE_CTC_CTRL_NON_FL,
+                    CTC_FAST_LEAVE_MODE_MLD_SNOOP_NON_FL,
+                    CTC_FAST_LEAVE_MODE_IGMP_SNOOP_FL,
+                    CTC_FAST_LEAVE_MODE_CTC_CTRL_FL,
+                    CTC_FAST_LEAVE_MODE_MLD_SNOOP_FL,
+                ];
+                const MODES_CTC21: [u32; 4] = [
+                    CTC_FAST_LEAVE_MODE_IGMP_SNOOP_NON_FL,
+                    CTC_FAST_LEAVE_MODE_CTC_CTRL_NON_FL,
+                    CTC_FAST_LEAVE_MODE_IGMP_SNOOP_FL,
+                    CTC_FAST_LEAVE_MODE_CTC_CTRL_FL,
+                ];
+                let modes: &[u32] = if ctx.oam_ctc_version == 0 || ctx.oam_ctc_version >= 0x30 {
+                    &MODES_CTC30
+                } else {
+                    &MODES_CTC21
+                };
+                let width = 4 + modes.len() * 4;
+                resp[roff] = width as u8;
+                roff += 1;
+                put_be32(&mut resp[roff..roff + 4], modes.len() as u32);
+                roff += 4;
+                for &m in modes {
+                    put_be32(&mut resp[roff..roff + 4], m);
+                    roff += 4;
+                }
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_FAST_LEAVE_ADMIN_STATE) => {
+                // aFastLeaveAdminState (4B BE32): 1=Deactivated, 2=Activated
+                resp[roff] = 4;
+                roff += 1;
+                put_be32(&mut resp[roff..roff + 4], st.fast_leave_admin_state);
+                roff += 4;
+            }
+            (IEEE_BRANCH_ATTR, IEEE_LEAF_PHY_ADMIN_STATE) => {
+                resp[roff] = 4;
+                roff += 1;
+                put_be32(&mut resp[roff..roff + 4], st.phy_admin_state);
+                roff += 4;
+            }
+            (IEEE_BRANCH_ATTR, IEEE_LEAF_AUTONEG_ADMIN_STATE) => {
+                resp[roff] = 4;
+                roff += 1;
+                put_be32(&mut resp[roff..roff + 4], st.autoneg_admin_state);
+                roff += 4;
+            }
+            (IEEE_BRANCH_ATTR, IEEE_LEAF_FEC_ABILITY) => {
                 resp[roff] = 4;
                 roff += 1;
                 put_be32(&mut resp[roff..roff + 4], 2);
                 roff += 4;
             }
-            (0x07, 0x013a) => {
+            (IEEE_BRANCH_ATTR, IEEE_LEAF_FEC_MODE) => {
                 let mut fec_val = 2u32;
                 if let Some(ei) = tx.get_epon_info(ctx) {
                     if ei.fec_tx_en == 0 {
@@ -397,7 +875,7 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 roff += 4;
             }
             _ => {
-                resp[roff] = 0x86; // Attribute unsupported
+                resp[roff] = CTC_VAR_IND_BAD_PARAM; // Attribute unsupported
                 roff += 1;
             }
         }
@@ -413,7 +891,7 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
     let mut pos = 4usize;
 
     resp[0..3].copy_from_slice(&p[0..3]);
-    resp[3] = 0x04; // Extended Variable Set Response
+    resp[3] = CTC_OPCODE_EXT_SET_RESP;
 
     while pos + 4 <= p.len() && roff + 16 < resp.len() {
         let branch = p[pos];
@@ -432,75 +910,361 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
             }
             break;
         }
+
+        // Parameterless Extended Actions may carry indication byte 0x80 (0 data bytes)
         if w >= 0x80 {
+            if matches!(
+                (branch, leaf),
+                (CTC_BRANCH_EXT_ACTION, CTC_ACTION_RESET_ONU)
+                    | (IEEE_BRANCH_ACTION, IEEE_LEAF_AUTONEG_RESTART)
+            ) {
+                if branch == CTC_BRANCH_EXT_ACTION && leaf == CTC_ACTION_RESET_ONU {
+                    ctx.log_event("oam", "CTC ResetONU action acknowledged");
+                } else {
+                    ctx.log_event("oam", "IEEE acAutoNegRestartAutoConfig acknowledged");
+                }
+                resp[roff] = branch;
+                put_be16(&mut resp[roff + 1..roff + 3], leaf);
+                resp[roff + 3] = CTC_VAR_IND_OK;
+                roff += 4;
+            }
             pos += 4;
             continue;
         }
+
         if pos + 4 + w > p.len() {
             break;
         }
 
-        if branch == 0x07 && leaf == 0x013a && w == 4 {
-            let v = rd_be32(&p[pos + 4..pos + 8]);
-            let en = v == 2;
-            // 10G-EPON Sym RS-FEC is mandatory ON per 802.3av
-            if ctx.cfg.pon_mode != ZTE_PON_MODE_10GEPON_SYM {
-                let ctrl = zte_pon_epon_ctrl {
-                    flags: ZTE_PON_EPON_CTRL_F_FEC_TX,
-                    fec_tx: u8::from(en),
-                    ..Default::default()
-                };
-                let _ = tx.set_epon_ctrl(ctx, &ctrl);
-            }
-            ctx.log_event(
-                "oam",
-                format!("CTC FEC mode set -> {}", if en { "enable" } else { "disable" }),
-            );
-        } else if branch == 0xc7 && leaf == 0x0021 && w >= 1 {
-            let vmode = p[pos + 4];
-            if vmode == 1 && w >= 5 {
-                let vid = rd_be16(&p[pos + 7..pos + 9]) & 0x0fff;
-                if (1..=4094).contains(&vid) {
-                    if ctx.unicast_vids.len() < 16 {
-                        ctx.unicast_vids.push(vid);
+        let val = &p[pos + 4..pos + 4 + w];
+        let mut status = CTC_VAR_IND_OK;
+
+        match (branch, leaf) {
+            (IEEE_BRANCH_ATTR, IEEE_LEAF_FEC_MODE) => {
+                if w == 4 {
+                    let v = rd_be32(val);
+                    if v == 2 || v == 3 {
+                        let en = v == 2;
+                        // 10G-EPON Sym RS-FEC is mandatory ON per 802.3av
+                        if ctx.cfg.pon_mode != ZTE_PON_MODE_10GEPON_SYM {
+                            let ctrl = zte_pon_epon_ctrl {
+                                flags: ZTE_PON_EPON_CTRL_F_FEC_TX,
+                                fec_tx: u8::from(en),
+                                ..Default::default()
+                            };
+                            let _ = tx.set_epon_ctrl(ctx, &ctrl);
+                        }
+                        ctx.log_event(
+                            "oam",
+                            format!("CTC FEC mode set -> {}", if en { "enable" } else { "disable" }),
+                        );
+                    } else {
+                        status = CTC_VAR_IND_BAD_PARAM;
                     }
-                    oam_add_flow(ctx, vid, vid, ZTE_PON_VLAN_PASS);
+                } else {
+                    status = CTC_VAR_IND_BAD_PARAM;
                 }
-            } else if vmode == 2 && w >= 9 {
-                let mut p_off = pos + 9;
-                while p_off + 8 <= pos + 4 + w {
-                    let u_vid = rd_be16(&p[p_off + 2..p_off + 4]) & 0x0fff;
-                    let a_vid = rd_be16(&p[p_off + 6..p_off + 8]) & 0x0fff;
-                    if (1..=4094).contains(&u_vid) && (1..=4094).contains(&a_vid) {
-                        let act = if u_vid == a_vid {
-                            ZTE_PON_VLAN_PASS
+            }
+            (IEEE_BRANCH_ACTION, IEEE_LEAF_PHY_ADMIN_CTRL) => {
+                if w == 4 {
+                    let v = rd_be32(val);
+                    if v == CTC_ADMIN_DEACTIVATED || v == CTC_ADMIN_ACTIVATED {
+                        CTC_STATE.with(|s| s.borrow_mut().phy_admin_state = v);
+                    } else {
+                        status = CTC_VAR_IND_BAD_PARAM;
+                    }
+                } else {
+                    status = CTC_VAR_IND_BAD_PARAM;
+                }
+            }
+            (IEEE_BRANCH_ACTION, IEEE_LEAF_AUTONEG_RESTART) => {
+                ctx.log_event("oam", "IEEE acAutoNegRestartAutoConfig acknowledged");
+            }
+            (IEEE_BRANCH_ACTION, IEEE_LEAF_AUTONEG_ADMIN_CTRL) => {
+                if w == 4 {
+                    let v = rd_be32(val);
+                    if v == CTC_ADMIN_DEACTIVATED || v == CTC_ADMIN_ACTIVATED {
+                        CTC_STATE.with(|s| s.borrow_mut().autoneg_admin_state = v);
+                    } else {
+                        status = CTC_VAR_IND_BAD_PARAM;
+                    }
+                } else {
+                    status = CTC_VAR_IND_BAD_PARAM;
+                }
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_SERVICE_SLA) => {
+                if w >= 1 && (val[0] == 0x00 || val[0] == 0x01) && w <= 96 {
+                    CTC_STATE.with(|s| {
+                        let mut st = s.borrow_mut();
+                        if val[0] == 0x00 {
+                            st.service_sla_raw.clear();
                         } else {
-                            ZTE_PON_VLAN_TRANSLATE
-                        };
-                        oam_add_flow(ctx, u_vid, a_vid, act);
-                    }
-                    p_off += 8;
-                }
-            } else if vmode == 4 && w >= 5 {
-                let mut p_off = pos + 9;
-                while p_off + 4 <= pos + 4 + w {
-                    let vid = rd_be16(&p[p_off + 2..p_off + 4]) & 0x0fff;
-                    if (1..=4094).contains(&vid) {
-                        oam_add_flow(ctx, vid, vid, ZTE_PON_VLAN_PASS);
-                    }
-                    p_off += 4;
+                            st.service_sla_raw = val.to_vec();
+                        }
+                    });
+                } else {
+                    status = CTC_VAR_IND_BAD_PARAM;
                 }
             }
-            if ctx.cfg.loid.is_empty() || ctx.auth_status == -1 {
-                epon_maybe_mark_service_ready(ctx, tx, "ctc_vlan");
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_HOLDOVER_CFG) => {
+                if w == 8 {
+                    let h_state = rd_be32(&val[0..4]);
+                    let h_time = rd_be32(&val[4..8]);
+                    if h_state == CTC_ADMIN_DEACTIVATED || h_state == CTC_ADMIN_ACTIVATED {
+                        CTC_STATE.with(|s| {
+                            let mut st = s.borrow_mut();
+                            st.holdover_state = h_state;
+                            st.holdover_time_ms = if h_state == CTC_ADMIN_ACTIVATED {
+                                h_time
+                            } else {
+                                0
+                            };
+                        });
+                    } else {
+                        status = CTC_VAR_IND_BAD_PARAM;
+                    }
+                } else {
+                    status = CTC_VAR_IND_BAD_PARAM;
+                }
             }
-            ctx.datapath_dirty = true;
-            ctx.datapath_due_ms = tx.mono_ms().saturating_add(100);
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_ACTIVE_PON_IF) => {
+                if w == 1 {
+                    CTC_STATE.with(|s| s.borrow_mut().active_pon_if = val[0]);
+                } else {
+                    status = CTC_VAR_IND_BAD_PARAM;
+                }
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_ETH_PORT_PAUSE) => {
+                if w == 1 && val[0] <= 0x03 {
+                    CTC_STATE.with(|s| s.borrow_mut().eth_port_pause = val[0]);
+                } else {
+                    status = CTC_VAR_IND_BAD_PARAM;
+                }
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_PORT_LOOP_DETECT) => {
+                if w == 4 {
+                    let v = rd_be32(val);
+                    if v == CTC_ADMIN_DEACTIVATED || v == CTC_ADMIN_ACTIVATED {
+                        CTC_STATE.with(|s| s.borrow_mut().port_loop_detect = v);
+                    } else {
+                        status = CTC_VAR_IND_BAD_PARAM;
+                    }
+                } else {
+                    status = CTC_VAR_IND_BAD_PARAM;
+                }
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_VLAN) => {
+                if w >= 1 {
+                    let vmode = val[0];
+                    if w <= 96 {
+                        CTC_STATE.with(|s| s.borrow_mut().vlan_raw = val.to_vec());
+                    }
+                    if vmode == 0 {
+                        // Transparent mode
+                    } else if vmode == 1 && w >= 5 {
+                        let vid = rd_be16(&val[3..5]) & 0x0fff;
+                        if (1..=4094).contains(&vid) {
+                            if !ctx.unicast_vids.contains(&vid) && ctx.unicast_vids.len() < 16 {
+                                ctx.unicast_vids.push(vid);
+                            }
+                            oam_add_flow(ctx, vid, vid, ZTE_PON_VLAN_PASS);
+                        }
+                    } else if vmode == 2 && w >= 9 {
+                        let mut p_off = 5usize;
+                        while p_off + 8 <= w {
+                            let u_vid = rd_be16(&val[p_off + 2..p_off + 4]) & 0x0fff;
+                            let a_vid = rd_be16(&val[p_off + 6..p_off + 8]) & 0x0fff;
+                            if (1..=4094).contains(&u_vid) && (1..=4094).contains(&a_vid) {
+                                let act = if u_vid == a_vid {
+                                    ZTE_PON_VLAN_PASS
+                                } else {
+                                    ZTE_PON_VLAN_TRANSLATE
+                                };
+                                oam_add_flow(ctx, u_vid, a_vid, act);
+                            }
+                            p_off += 8;
+                        }
+                    } else if vmode == 4 && w >= 5 {
+                        let mut p_off = 5usize;
+                        while p_off + 4 <= w {
+                            let vid = rd_be16(&val[p_off + 2..p_off + 4]) & 0x0fff;
+                            if (1..=4094).contains(&vid) {
+                                oam_add_flow(ctx, vid, vid, ZTE_PON_VLAN_PASS);
+                            }
+                            p_off += 4;
+                        }
+                    }
+                    if ctx.cfg.loid.is_empty() || ctx.auth_status == -1 {
+                        epon_maybe_mark_service_ready(ctx, tx, "ctc_vlan");
+                    }
+                    ctx.datapath_dirty = true;
+                    ctx.datapath_due_ms = tx.mono_ms().saturating_add(100);
+                } else {
+                    status = CTC_VAR_IND_BAD_PARAM;
+                }
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_MCAST_VLAN) => {
+                if w >= 1 {
+                    let op = val[0];
+                    let rem = &val[1..];
+                    match op {
+                        CTC_MCAST_OP_ADD if rem.len() % 2 == 0 => {
+                            for chunk in rem.chunks_exact(2) {
+                                let vid = rd_be16(chunk) & 0x0fff;
+                                oam_add_mcast_vid(ctx, vid);
+                            }
+                            ctx.datapath_dirty = true;
+                            ctx.datapath_due_ms = tx.mono_ms().saturating_add(100);
+                        }
+                        CTC_MCAST_OP_DEL if rem.len() % 2 == 0 => {
+                            for chunk in rem.chunks_exact(2) {
+                                let vid = rd_be16(chunk) & 0x0fff;
+                                ctx.mcast_vids.retain(|&v| v != vid);
+                            }
+                            ctx.datapath_dirty = true;
+                            ctx.datapath_due_ms = tx.mono_ms().saturating_add(100);
+                        }
+                        CTC_MCAST_OP_CLEAR => {
+                            ctx.mcast_vids.clear();
+                            ctx.datapath_dirty = true;
+                            ctx.datapath_due_ms = tx.mono_ms().saturating_add(100);
+                        }
+                        _ => status = CTC_VAR_IND_BAD_PARAM,
+                    }
+                } else {
+                    status = CTC_VAR_IND_BAD_PARAM;
+                }
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_MCAST_TAG_OPER) => {
+                if w == 1 && (val[0] == CTC_MCAST_TAG_KEEP || val[0] == CTC_MCAST_TAG_STRIP) {
+                    CTC_STATE.with(|s| s.borrow_mut().mcast_tag_oper = vec![val[0]]);
+                } else if w >= 5 && val[0] == CTC_MCAST_TAG_TRANSLATE && (w - 1) % 4 == 0 && w <= 65
+                {
+                    CTC_STATE.with(|s| s.borrow_mut().mcast_tag_oper = val.to_vec());
+                    for pair in val[1..].chunks_exact(4) {
+                        let mvid = rd_be16(&pair[0..2]) & 0x0fff;
+                        oam_add_mcast_vid(ctx, mvid);
+                    }
+                } else {
+                    status = CTC_VAR_IND_BAD_PARAM;
+                }
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_MCAST_SWITCH) => {
+                if w == 1
+                    && (val[0] == CTC_MCAST_SWITCH_IGMP_SNOOPING
+                        || val[0] == CTC_MCAST_SWITCH_CTC_CONTROLLABLE)
+                {
+                    let mode = val[0];
+                    CTC_STATE.with(|s| s.borrow_mut().mcast_switch = mode);
+                    ctx.log_event(
+                        "oam",
+                        format!(
+                            "CTC MulticastSwitch set -> {}",
+                            if mode == CTC_MCAST_SWITCH_IGMP_SNOOPING {
+                                "igmp_snooping"
+                            } else {
+                                "ctc_controllable"
+                            }
+                        ),
+                    );
+                } else {
+                    status = CTC_VAR_IND_BAD_PARAM;
+                }
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_MCAST_CONTROL) => {
+                if w >= 1 && val[0] == CTC_MCAST_OP_CLEAR {
+                    CTC_STATE.with(|s| {
+                        let mut st = s.borrow_mut();
+                        st.mcast_ctrl_count = 0;
+                        st.mcast_ctrl_entries.clear();
+                    });
+                } else if w >= 3
+                    && (val[0] == CTC_MCAST_OP_ADD || val[0] == CTC_MCAST_OP_DEL)
+                    && val[1] <= 0x05
+                {
+                    let op = val[0];
+                    let ctype = val[1];
+                    let cnt = val[2];
+                    let body = &val[3..];
+                    if op == CTC_MCAST_OP_ADD {
+                        if body.len() > 96 {
+                            status = CTC_VAR_IND_NO_RESOURCE;
+                        } else {
+                            CTC_STATE.with(|s| {
+                                let mut st = s.borrow_mut();
+                                st.mcast_ctrl_type = ctype;
+                                st.mcast_ctrl_count = cnt;
+                                st.mcast_ctrl_entries = body.to_vec();
+                            });
+                            // Extract 10B (UserID:2 + MAC:6 + VID:2) entries when control_type is 0 or 1
+                            if (ctype == 0x00 || ctype == 0x01)
+                                && cnt > 0
+                                && body.len() == (cnt as usize) * 10
+                            {
+                                for ent in body.chunks_exact(10) {
+                                    let vid = rd_be16(&ent[8..10]) & 0x0fff;
+                                    oam_add_mcast_vid(ctx, vid);
+                                }
+                            }
+                        }
+                    } else {
+                        CTC_STATE.with(|s| {
+                            let mut st = s.borrow_mut();
+                            if body.is_empty() || st.mcast_ctrl_entries == body {
+                                st.mcast_ctrl_count = 0;
+                                st.mcast_ctrl_entries.clear();
+                            }
+                        });
+                    }
+                } else {
+                    status = CTC_VAR_IND_BAD_PARAM;
+                }
+            }
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_GROUP_NUM_MAX) => {
+                if w == 1 {
+                    CTC_STATE.with(|s| s.borrow_mut().group_num_max = val[0]);
+                } else {
+                    status = CTC_VAR_IND_BAD_PARAM;
+                }
+            }
+            // Read-only FastLeave attributes MUST be rejected on Set per CTC 3.0;
+            // OLT changes FastLeave state via Branch 0xC9 / Leaf 0x0048 acFastLeaveAdminControl.
+            (CTC_BRANCH_EXT_ATTR, CTC_LEAF_FAST_LEAVE_ABILITY)
+            | (CTC_BRANCH_EXT_ATTR, CTC_LEAF_FAST_LEAVE_ADMIN_STATE) => {
+                status = CTC_VAR_IND_BAD_PARAM;
+            }
+            (CTC_BRANCH_EXT_ACTION, CTC_ACTION_FAST_LEAVE_ADMIN_CTRL) => {
+                if w == 4 {
+                    let v = rd_be32(val);
+                    if v == CTC_ADMIN_DEACTIVATED || v == CTC_ADMIN_ACTIVATED {
+                        CTC_STATE.with(|s| s.borrow_mut().fast_leave_admin_state = v);
+                        ctx.log_event(
+                            "oam",
+                            format!(
+                                "CTC FastLeaveAdminControl -> {}",
+                                if v == CTC_ADMIN_ACTIVATED {
+                                    "activated"
+                                } else {
+                                    "deactivated"
+                                }
+                            ),
+                        );
+                    } else {
+                        status = CTC_VAR_IND_BAD_PARAM;
+                    }
+                } else {
+                    status = CTC_VAR_IND_BAD_PARAM;
+                }
+            }
+            (CTC_BRANCH_EXT_ACTION, CTC_ACTION_RESET_ONU) => {
+                ctx.log_event("oam", "CTC ResetONU action acknowledged");
+            }
+            _ => {}
         }
 
         resp[roff] = branch;
         put_be16(&mut resp[roff + 1..roff + 3], leaf);
-        resp[roff + 3] = 0x80; // Set_OK
+        resp[roff + 3] = status;
         roff += 4;
         pos += 4 + w;
     }
@@ -519,10 +1283,10 @@ pub(crate) fn handle_ctc_ext_oam<T: OamTransport>(
         return;
     }
     match p[3] {
-        0x09 => handle_ctc_churning(ctx, tx, p),
-        0x05 => handle_ctc_auth(ctx, tx, p),
-        0x01 => handle_ctc_get(ctx, tx, p),
-        0x03 => handle_ctc_set(ctx, tx, p),
+        CTC_OPCODE_CHURNING => handle_ctc_churning(ctx, tx, p),
+        CTC_OPCODE_ONU_AUTH => handle_ctc_auth(ctx, tx, p),
+        CTC_OPCODE_EXT_VAR_REQ => handle_ctc_get(ctx, tx, p),
+        CTC_OPCODE_EXT_SET_REQ => handle_ctc_set(ctx, tx, p),
         _ => {}
     }
 }

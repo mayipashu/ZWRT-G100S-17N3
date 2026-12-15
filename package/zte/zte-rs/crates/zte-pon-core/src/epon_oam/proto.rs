@@ -3,7 +3,7 @@
 //! (100% wire-level parity with `epon_oam.c` & `tests/pon/epon_oam_test.c`).
 
 use crate::crypto::secure_zero;
-use crate::epon_oam::ctc::handle_ctc_ext_oam;
+use crate::epon_oam::ctc::{ctc_reset_state, handle_ctc_ext_oam};
 use crate::types::{PonRuntimeState, LOG_NOTICE, LOG_WARNING};
 use zte_sys::uapi_pon::{zte_pon_epon_churning, zte_pon_epon_ctrl, zte_pon_epon_info};
 
@@ -19,6 +19,12 @@ pub trait OamTransport {
     fn set_churning(&mut self, ctx: &PonRuntimeState, ch: &zte_pon_epon_churning) -> Result<(), i32>;
     fn set_epon_ctrl(&mut self, ctx: &PonRuntimeState, ctrl: &zte_pon_epon_ctrl) -> Result<(), i32>;
     fn get_epon_info(&mut self, ctx: &PonRuntimeState) -> Option<zte_pon_epon_info>;
+    /// Reads raw 10-byte SFF-8472 A2h (`0x60..0x69`) upstream optical DDM telemetry
+    /// for CTC `0xC7/0x0005` (`OpticalTransceiverDiagnosis`). Returns `None` when
+    /// hardware/SHM telemetry is unavailable so the handler safely falls back.
+    fn get_optical_ddm_raw(&mut self, _ctx: &PonRuntimeState) -> Option<[u8; 10]> {
+        None
+    }
     fn trigger_reregister(&mut self, ctx: &PonRuntimeState) -> Result<(), i32>;
     fn fill_random(&mut self, buf: &mut [u8]);
     fn mono_ms(&self) -> u64;
@@ -95,6 +101,7 @@ pub fn oam_reset_state(ctx: &mut PonRuntimeState) {
     ctx.vlan_rule_count = 0;
     ctx.unicast_vids.clear();
     ctx.mcast_vids.clear();
+    ctc_reset_state();
 }
 
 /// Builds a complete IEEE 802.3ah Slow Protocol OAMPDU Ethernet frame (padded to >= 64B).
@@ -309,6 +316,7 @@ pub fn oam_process_frame_with<T: OamTransport>(
                 ctx.vlan_rule_count = 0;
                 ctx.unicast_vids.clear();
                 ctx.mcast_vids.clear();
+                ctc_reset_state();
                 ctx.oam_churning_valid = false;
                 ctx.oam_churning_last_req_idx = 0xff;
                 ctx.auth_status = -1;

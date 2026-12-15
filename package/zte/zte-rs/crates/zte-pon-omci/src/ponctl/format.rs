@@ -6,6 +6,9 @@
 #![allow(dead_code)]
 
 use zte_pon_core::crypto::bytes_to_hex;
+use zte_pon_core::epon_oam::{
+    decode_epon_oam, oam_flag_names, oam_flags_short, DecodedOamFrame,
+};
 use zte_pon_core::types::{
     auth_meaning_str, enh_mode_to_str, mode_to_str, omci_action_name, omci_me_name, onu_state_str,
 };
@@ -615,6 +618,77 @@ pub fn format_status_json(inp: &StatusInputs<'_>) -> String {
     j.into_string()
 }
 
+fn write_epon_oam_json_fields(j: &mut JsonWriter, oam: &DecodedOamFrame) {
+    j.kv_str("protocol", "epon_oam");
+    j.kv_str("framing", oam.framing.as_str());
+    if let Some(et) = oam.ethertype {
+        j.kv_str("ethertype", &format!("0x{et:04x}"));
+    }
+    if let Some(dst) = oam.dst_mac {
+        j.kv_str(
+            "dst_mac",
+            &format!(
+                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                dst[0], dst[1], dst[2], dst[3], dst[4], dst[5]
+            ),
+        );
+    }
+    if let Some(src) = oam.src_mac {
+        j.kv_str(
+            "src_mac",
+            &format!(
+                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                src[0], src[1], src[2], src[3], src[4], src[5]
+            ),
+        );
+    }
+    j.kv_u64("subtype", oam.subtype as u64);
+    j.kv_str("flags", &format!("0x{:04x}", oam.flags));
+    j.kv_u64("flags_num", oam.flags as u64);
+    j.key_arr("flag_names");
+    for name in oam_flag_names(oam.flags) {
+        j.val_str(name);
+    }
+    j.end_arr();
+    j.kv_str("oam_code", &format!("0x{:02x}", oam.code));
+    j.kv_u64("oam_code_num", oam.code as u64);
+    j.kv_str("oam_code_name", oam.code_name);
+    if let Some(oui) = oam.oui {
+        j.kv_str("oui", &format!("{:02x}:{:02x}:{:02x}", oui[0], oui[1], oui[2]));
+        j.kv_str("vendor", if oam.is_ctc { "CTC" } else { "unknown" });
+    }
+    if let Some(ext_op) = oam.ext_opcode {
+        j.kv_str("ext_opcode", &format!("0x{ext_op:02x}"));
+        j.kv_u64("ext_opcode_num", ext_op as u64);
+        if let Some(name) = oam.ext_opcode_name {
+            j.kv_str("ext_opcode_name", name);
+        }
+    }
+    if !oam.variables.is_empty() {
+        j.key_arr("variables");
+        for v in &oam.variables {
+            j.begin_obj();
+            j.kv_str("branch", &format!("0x{:02x}", v.branch));
+            j.kv_str("leaf", &format!("0x{:04x}", v.leaf));
+            j.kv_str("name", v.name);
+            if let Some(w) = v.width {
+                j.kv_u64("width", w as u64);
+            }
+            if let Some(ind) = v.indication {
+                j.kv_str("indication", &format!("0x{ind:02x}"));
+                if let Some(iname) = v.indication_name {
+                    j.kv_str("indication_name", iname);
+                }
+            }
+            j.kv_bool("truncated", v.truncated);
+            j.kv_str("detail", &v.detail);
+            j.end_obj();
+        }
+        j.end_arr();
+    }
+    j.kv_str("summary", &oam.summary);
+}
+
 pub fn format_omci_cap_json(cap: &zte_pon_omci_cap) -> String {
     let mut j = JsonWriter::with_capacity(4096);
     let cnt = (cap.count as usize).min(ZTE_PON_OMCI_CAP_RING_SIZE);
@@ -624,31 +698,36 @@ pub fn format_omci_cap_json(cap: &zte_pon_omci_cap) -> String {
     j.key_arr("frames");
     for e in &cap.entries[..cnt] {
         let hex_len = (e.len as usize).min(64);
-        let (tci, mt, act, dev_id, cid, eid) = if hex_len >= 8 {
-            let tci = u16::from_be_bytes([e.pdu[0], e.pdu[1]]);
-            let mt = e.pdu[2];
-            let act = mt & 0x1f;
-            let dev_id = e.pdu[3];
-            let cid = u16::from_be_bytes([e.pdu[4], e.pdu[5]]);
-            let eid = u16::from_be_bytes([e.pdu[6], e.pdu[7]]);
-            (tci, mt, act, dev_id, cid, eid)
-        } else {
-            (0, 0, 0, 0, 0, 0)
-        };
         let hex = bytes_to_hex(&e.pdu[..hex_len], false);
         j.begin_obj();
         j.kv_u64("mono_ns", e.mono_ns);
         j.kv_str("dir", if e.dir == 1 { "RX" } else { "TX" });
         j.kv_u64("len", e.len as u64);
-        j.kv_bool("mic_ok", e.mic_ok != 0);
-        j.kv_u64("tci", tci as u64);
-        j.kv_str("dev_id", &format!("0x{dev_id:02x}"));
-        j.kv_u64("class_id", cid as u64);
-        j.kv_str("me_name", omci_me_name(cid));
-        j.kv_u64("entity_id", eid as u64);
-        j.kv_u64("action", act as u64);
-        j.kv_str("action_name", omci_action_name(act));
-        j.kv_bool("ak", (mt & 0x20) != 0);
+        if let Some(oam) = decode_epon_oam(&e.pdu[..hex_len]) {
+            write_epon_oam_json_fields(&mut j, &oam);
+        } else {
+            let (tci, mt, act, dev_id, cid, eid) = if hex_len >= 8 {
+                let tci = u16::from_be_bytes([e.pdu[0], e.pdu[1]]);
+                let mt = e.pdu[2];
+                let act = mt & 0x1f;
+                let dev_id = e.pdu[3];
+                let cid = u16::from_be_bytes([e.pdu[4], e.pdu[5]]);
+                let eid = u16::from_be_bytes([e.pdu[6], e.pdu[7]]);
+                (tci, mt, act, dev_id, cid, eid)
+            } else {
+                (0, 0, 0, 0, 0, 0)
+            };
+            j.kv_str("protocol", "omci");
+            j.kv_bool("mic_ok", e.mic_ok != 0);
+            j.kv_u64("tci", tci as u64);
+            j.kv_str("dev_id", &format!("0x{dev_id:02x}"));
+            j.kv_u64("class_id", cid as u64);
+            j.kv_str("me_name", omci_me_name(cid));
+            j.kv_u64("entity_id", eid as u64);
+            j.kv_u64("action", act as u64);
+            j.kv_str("action_name", omci_action_name(act));
+            j.kv_bool("ak", (mt & 0x20) != 0);
+        }
         j.kv_str("hex", &hex);
         j.end_obj();
     }
@@ -660,42 +739,83 @@ pub fn format_omci_cap_json(cap: &zte_pon_omci_cap) -> String {
 pub fn format_omci_cap_human(cap: &zte_pon_omci_cap) -> String {
     let mut out = String::with_capacity(1024);
     let cnt = (cap.count as usize).min(ZTE_PON_OMCI_CAP_RING_SIZE);
+    let mut has_oam = false;
+    let mut has_omci = false;
+    let mut decoded: Vec<Option<DecodedOamFrame>> = Vec::with_capacity(cnt);
+    for e in &cap.entries[..cnt] {
+        let cap_len = (e.len as usize).min(64);
+        let d = decode_epon_oam(&e.pdu[..cap_len]);
+        if d.is_some() {
+            has_oam = true;
+        } else {
+            has_omci = true;
+        }
+        decoded.push(d);
+    }
+    let header_kind = match (has_oam, has_omci) {
+        (true, false) => "EPON OAM Ring Snapshot",
+        (true, true) => "PON Control Ring Snapshot",
+        _ => "OMCI Ring Snapshot",
+    };
     let _ = writeln!(
         out,
-        "=== OMCI Ring Snapshot (captured={}, showing={}) ===",
+        "=== {header_kind} (captured={}, showing={}) ===",
         cap.total_captured, cap.count
     );
-    for (i, e) in cap.entries[..cnt].iter().enumerate() {
+    for (i, (e, oam_opt)) in cap.entries[..cnt].iter().zip(decoded.iter()).enumerate() {
         let hex_len = (e.len as usize).min(24);
-        let (tci, mt, act, dev_id, cid, eid) = if e.len >= 8 {
-            let tci = u16::from_be_bytes([e.pdu[0], e.pdu[1]]);
-            let mt = e.pdu[2];
-            let act = mt & 0x1f;
-            let dev_id = e.pdu[3];
-            let cid = u16::from_be_bytes([e.pdu[4], e.pdu[5]]);
-            let eid = u16::from_be_bytes([e.pdu[6], e.pdu[7]]);
-            (tci, mt, act, dev_id, cid, eid)
-        } else {
-            (0, 0, 0, 0, 0, 0)
-        };
         let hex = bytes_to_hex(&e.pdu[..hex_len], false);
-        let _ = writeln!(
-            out,
-            "[{:02}] {:9.3}s {:<2} len={:<3} mic={} TCI=0x{:04x} dev=0x{:02x} {}{} {}({}):0x{:04x} {}",
-            i,
-            (e.mono_ns as f64) / 1e9,
-            if e.dir == 1 { "RX" } else { "TX" },
-            e.len,
-            e.mic_ok,
-            tci,
-            dev_id,
-            omci_action_name(act),
-            if (mt & 0x20) != 0 { "Resp" } else { "" },
-            omci_me_name(cid),
-            cid,
-            eid,
-            hex
-        );
+        if let Some(oam) = oam_opt {
+            let framing_tag = if oam.ethertype.is_some() {
+                "0x8809"
+            } else {
+                "bare"
+            };
+            let _ = writeln!(
+                out,
+                "[{:02}] {:9.3}s {:<2} len={:<3} EPON-OAM {} flags=0x{:04x}({}) code=0x{:02x}({}) {} {}",
+                i,
+                (e.mono_ns as f64) / 1e9,
+                if e.dir == 1 { "RX" } else { "TX" },
+                e.len,
+                framing_tag,
+                oam.flags,
+                oam_flags_short(oam.flags),
+                oam.code,
+                oam.code_name,
+                oam.summary,
+                hex
+            );
+        } else {
+            let (tci, mt, act, dev_id, cid, eid) = if e.len >= 8 {
+                let tci = u16::from_be_bytes([e.pdu[0], e.pdu[1]]);
+                let mt = e.pdu[2];
+                let act = mt & 0x1f;
+                let dev_id = e.pdu[3];
+                let cid = u16::from_be_bytes([e.pdu[4], e.pdu[5]]);
+                let eid = u16::from_be_bytes([e.pdu[6], e.pdu[7]]);
+                (tci, mt, act, dev_id, cid, eid)
+            } else {
+                (0, 0, 0, 0, 0, 0)
+            };
+            let _ = writeln!(
+                out,
+                "[{:02}] {:9.3}s {:<2} len={:<3} mic={} TCI=0x{:04x} dev=0x{:02x} {}{} {}({}):0x{:04x} {}",
+                i,
+                (e.mono_ns as f64) / 1e9,
+                if e.dir == 1 { "RX" } else { "TX" },
+                e.len,
+                e.mic_ok,
+                tci,
+                dev_id,
+                omci_action_name(act),
+                if (mt & 0x20) != 0 { "Resp" } else { "" },
+                omci_me_name(cid),
+                cid,
+                eid,
+                hex
+            );
+        }
     }
     out
 }

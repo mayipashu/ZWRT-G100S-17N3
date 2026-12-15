@@ -2,15 +2,18 @@
 //! Linux `/dev/zte-pon` + `AF_PACKET` (`ETH_P_SLOW`) transport and ioctl adapter
 //! for `epon_oam`.
 
+use crate::epon_oam::ctc::encode_shm_ddm_10b;
 use crate::epon_oam::proto::{
     oam_periodic_with, oam_process_frame_with, OamTransport, SLOW_PROTO_MAC,
 };
+use crate::pon_shm::{ShmReader, ZTE_PON_SHM_PATH};
 use crate::sys_linux::{
     ifreq, last_errno, packet_mreq, ENETDOWN, ENOSYS, ENXIO, ETH_P_SLOW, FD_CLOEXEC, F_SETFD,
     IFF_UP, MSG_DONTWAIT, PACKET_ADD_MEMBERSHIP, PACKET_MR_MULTICAST, SIOCGIFFLAGS, SIOCGIFHWADDR,
     SIOCGIFINDEX, SOL_PACKET, SO_ERROR,
 };
 use crate::types::PonRuntimeState;
+use crate::uci_cfg::read_bosa_ddm_raw;
 use std::fs;
 use std::io::Read;
 use std::os::raw::{c_int, c_void};
@@ -265,6 +268,21 @@ impl OamTransport for LinuxOamTransport {
         libc_ffi::ioctl_ptr(ctx.pon_fd, ZTE_PON_IOC_GET_EPON_INFO, &mut ei)
             .ok()
             .map(|_| ei)
+    }
+
+    fn get_optical_ddm_raw(&mut self, ctx: &PonRuntimeState) -> Option<[u8; 10]> {
+        let bus_ov = (ctx.cfg.i2c_bus >= 0).then_some(ctx.cfg.i2c_bus);
+        if let (Some(a2), _) = read_bosa_ddm_raw(bus_ov) {
+            return Some(a2);
+        }
+        if let Ok(reader) = ShmReader::open(ZTE_PON_SHM_PATH, false) {
+            if let Some(snap) = reader.read_snapshot() {
+                if let Some(ddm) = encode_shm_ddm_10b(&snap) {
+                    return Some(ddm);
+                }
+            }
+        }
+        None
     }
 
     fn trigger_reregister(&mut self, ctx: &PonRuntimeState) -> Result<(), i32> {

@@ -826,7 +826,7 @@ Commands:\n\
   reregister | register     Trigger PLOAM / LOID re-registration\n\
   init | reinit [mode]      Initialize or force-reinit PON MAC/SerDes\n\
   laser <on|off> | stop | stop-laser  Enable or shut down BOSA TX laser\n\
-  omci-dump | omci-cap [--json|-j]    Dump last 32 OMCI PDUs from /dev/zte-pon\n\
+  omci-dump | omci-cap [--json|-j]    Dump last 32 OMCI / EPON 0x8809 OAM PDUs from /dev/zte-pon\n\
   diag [--json|-j] | diag-snap [out.bin]  Show or dump hardware diagnostic snapshot\n\
   epon [--json|-j]          Show EPON / 10G-EPON MPCP, FEC, and OAM churning stats\n\
   ddm | i2c | optical       Read Semtech GN28L96/GN28L97 optical DDM telemetry\n\
@@ -835,7 +835,7 @@ Commands:\n\
   calibrate | recalibrate   Program GN28L96/GN28L97 BOSA LUTs\n\
   calibrate-bin [--force] <blob> [bus]  Program 1028B/1024B binary BOSA image\n\
   flows | datapath | gemport  Show active OMCI T-CONT/GEM/VLAN flows\n\
-  l2br [--json|-j]          Show D-13 v2 pure-L2 optical bridge offload status\n\
+  l2br [--json|-j]          Show pure-L2 optical bridge offload status\n\
   sn|mac|loid|loid-password|regid [val]  Get or set credential\n\
   watch [secs]              Monitor live PON counters (default 15s)\n"
     );

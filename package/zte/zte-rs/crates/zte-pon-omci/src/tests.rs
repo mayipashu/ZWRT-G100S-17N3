@@ -1098,3 +1098,161 @@ fn test_cli_argv0_dispatch_entrypoints() {
     ];
     assert_eq!(crate::main_zte_pond(&args_bad_ctl), 1);
 }
+
+#[test]
+fn test_ponctl_omci_dump_epon_0x8809_oam_and_gpon_regression() {
+    use crate::ponctl::format::format_omci_cap_human;
+    use zte_pon_core::epon_oam::{build_oam_frame, encode_ddm_10b};
+
+    let olt_mac = [0x00, 0x25, 0x9e, 0x11, 0x22, 0x33];
+    let onu_mac = [0x02, 0x27, 0x91, 0x33, 0x00, 0x01];
+
+    let push_entry = |cap: &mut zte_pon_omci_cap, dir: u8, mono_ns: u64, frame: &[u8]| {
+        let idx = cap.count as usize;
+        cap.entries[idx].mono_ns = mono_ns;
+        cap.entries[idx].dir = dir;
+        cap.entries[idx].len = frame.len() as u16;
+        cap.entries[idx].mic_ok = 1;
+        let cp = frame.len().min(64);
+        cap.entries[idx].pdu[..cp].copy_from_slice(&frame[..cp]);
+        cap.count += 1;
+        cap.total_captured += 1;
+    };
+
+    // 1. Pure EPON 0x8809 capture ring (Info Confirm, DDM + Cap-3 Resp, Multicast + FastLeave Set, Churning, Auth, Bare Loopback)
+    let mut epon_cap = zte_pon_omci_cap::default();
+
+    let info_body = [
+        0x01, 16, 0x01, 0x00, 0x02, 0x00, 0x15, 0x05, 0xee, 0x11, 0x11, 0x11, 0, 1, 2, 3,
+        0xfe, 7, 0x11, 0x11, 0x11, 0x01, 0x30, 0x00,
+    ];
+    push_entry(
+        &mut epon_cap,
+        1,
+        1_000_000_000,
+        &build_oam_frame(&olt_mac, 0x0050, 0x00, &info_body).unwrap(),
+    );
+
+    let ddm = encode_ddm_10b(40.5, 3.300, 12.5, 3.0103, -20.0);
+    let mut get_resp = vec![0x11, 0x11, 0x11, 0x02, 0xc7, 0x00, 0x05, 10];
+    get_resp.extend_from_slice(&ddm);
+    get_resp.extend_from_slice(&[0xc7, 0x00, 0x0c, 3, 0x01, 0x00, 0x01, 0x00]);
+    push_entry(
+        &mut epon_cap,
+        2,
+        1_250_000_000,
+        &build_oam_frame(&onu_mac, 0x0050, 0xfe, &get_resp).unwrap(),
+    );
+
+    let set_req = [
+        0x11, 0x11, 0x11, 0x03,
+        0xc7, 0x00, 0x43, 1, 0x01,
+        0xc9, 0x00, 0x48, 4, 0x00, 0x00, 0x00, 0x02,
+        0x00,
+    ];
+    push_entry(
+        &mut epon_cap,
+        1,
+        1_500_000_000,
+        &build_oam_frame(&olt_mac, 0x0050, 0xfe, &set_req).unwrap(),
+    );
+
+    let churn_resp = [
+        0x11, 0x11, 0x11, 0x09, 0x01, 0x01, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22, 0x33,
+    ];
+    push_entry(
+        &mut epon_cap,
+        2,
+        1_750_000_000,
+        &build_oam_frame(&onu_mac, 0x0050, 0xfe, &churn_resp).unwrap(),
+    );
+
+    let mut auth_resp = vec![0x11, 0x11, 0x11, 0x05, 0x02, 0x00, 37, 0x01];
+    let mut loid24 = [0u8; 24];
+    loid24[..10].copy_from_slice(b"EPONLOID01");
+    let mut pw12 = [0u8; 12];
+    pw12[..8].copy_from_slice(b"SECRET77");
+    auth_resp.extend_from_slice(&loid24);
+    auth_resp.extend_from_slice(&pw12);
+    push_entry(
+        &mut epon_cap,
+        2,
+        2_000_000_000,
+        &build_oam_frame(&onu_mac, 0x0050, 0xfe, &auth_resp).unwrap(),
+    );
+
+    // Bare Slow Protocols OAMPDU (LoopbackControl Enable)
+    push_entry(&mut epon_cap, 1, 2_250_000_000, &[0x03, 0x00, 0x50, 0x04, 0x01]);
+
+    let human = format_omci_cap_human(&epon_cap);
+    assert!(human.contains("=== EPON OAM Ring Snapshot"));
+    assert!(human.contains("EPON-OAM 0x8809"));
+    assert!(human.contains("EPON-OAM bare"));
+    assert!(human.contains("Information"));
+    assert!(human.contains("CTC(confirm sup=1 ver=0x30)"));
+    assert!(human.contains("OpticalTransceiverDiagnosis(temp=40.50C vcc=3.300V bias=12.50mA"));
+    assert!(human.contains("ONUCapabilities-3(ipv6=1 pwr_ctrl=0 sla=1)"));
+    assert!(human.contains("MulticastSwitch(CTC_Controllable(1))"));
+    assert!(human.contains("acFastLeaveAdminControl(Activated(2))"));
+    assert!(human.contains("NewChurningKey key_idx=1 (9B)"));
+    assert!(human.contains("loid=EPONLOID01 has_passwd=true"));
+    assert!(human.contains("EnableRemoteLoopback(1)"));
+    assert!(!human.contains("ONU_Data"), "EPON 0x8809 must never decode as GPON ONU_Data");
+    assert!(!human.contains("TCI=0x0180"), "EPON 0x8809 must never decode SLOW_PROTO_MAC as OMCI TCI");
+    assert!(!human.contains("SECRET77"), "LOID password must not leak in human summary");
+
+    let json = format_omci_cap_json(&epon_cap);
+    assert!(json.contains("\"protocol\":\"epon_oam\""));
+    assert!(json.contains("\"framing\":\"ethernet\""));
+    assert!(json.contains("\"framing\":\"bare_pdu\""));
+    assert!(json.contains("\"ethertype\":\"0x8809\""));
+    assert!(json.contains("\"oam_code_name\":\"OrganizationSpecific\""));
+    assert!(json.contains("\"vendor\":\"CTC\""));
+    assert!(json.contains("\"ext_opcode_name\":\"ExtVarResponse\""));
+    assert!(json.contains("\"ext_opcode_name\":\"ExtVarSetRequest\""));
+    assert!(json.contains("\"ext_opcode_name\":\"Churning\""));
+    assert!(json.contains("\"ext_opcode_name\":\"ONUAuthentication\""));
+    assert!(json.contains("\"name\":\"OpticalTransceiverDiagnosis\""));
+    assert!(json.contains("\"name\":\"ONUCapabilities-3\""));
+    assert!(json.contains("\"name\":\"MulticastSwitch\""));
+    assert!(json.contains("\"name\":\"acFastLeaveAdminControl\""));
+    assert!(!json.contains("\"me_name\":\"ONU_Data\""));
+    assert!(!json.contains("\"class_id\":2"));
+
+    // 2. GPON OMCI regression: baseline (0x0a) + extended (0x0b) + embedded 0x880903 bytes
+    let mut gpon_cap = zte_pon_omci_cap::default();
+    let mut omci_get = [0u8; 44];
+    omci_get[0..8].copy_from_slice(&[0x00, 0x01, 0x49, 0x0a, 0x01, 0x00, 0x00, 0x00]);
+    omci_get[12..15].copy_from_slice(&[0x88, 0x09, 0x03]);
+    push_entry(&mut gpon_cap, 1, 3_000_000_000, &omci_get);
+
+    let mut omci_ext = [0u8; 48];
+    omci_ext[0..10].copy_from_slice(&[0x03, 0x00, 0x4f, 0x0b, 0x00, 0x02, 0x00, 0x00, 0x00, 0x08]);
+    push_entry(&mut gpon_cap, 1, 3_100_000_000, &omci_ext);
+
+    let gpon_human = format_omci_cap_human(&gpon_cap);
+    assert!(gpon_human.contains("=== OMCI Ring Snapshot"));
+    assert!(gpon_human.contains("ONU-G(256)"));
+    assert!(gpon_human.contains("ONU_Data(2)"));
+    assert!(!gpon_human.contains("EPON-OAM"));
+
+    let gpon_json = format_omci_cap_json(&gpon_cap);
+    assert!(gpon_json.contains("\"protocol\":\"omci\""));
+    assert!(gpon_json.contains("\"me_name\":\"ONU-G\""));
+    assert!(gpon_json.contains("\"me_name\":\"ONU_Data\""));
+    assert!(!gpon_json.contains("\"protocol\":\"epon_oam\""));
+
+    // 3. Mixed ring (EPON OAM + GPON OMCI) uses PON Control header and decodes each frame cleanly
+    let mut mixed_cap = zte_pon_omci_cap::default();
+    push_entry(
+        &mut mixed_cap,
+        1,
+        4_000_000_000,
+        &build_oam_frame(&olt_mac, 0x0050, 0x00, &info_body).unwrap(),
+    );
+    push_entry(&mut mixed_cap, 1, 4_100_000_000, &omci_get);
+    let mixed_human = format_omci_cap_human(&mixed_cap);
+    assert!(mixed_human.contains("=== PON Control Ring Snapshot"));
+    assert!(mixed_human.contains("EPON-OAM 0x8809"));
+    assert!(mixed_human.contains("ONU-G(256)"));
+}
