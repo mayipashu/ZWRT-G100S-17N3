@@ -16,6 +16,9 @@
 					"snapshot",
 					"home"
 				],
+				"luci.zte-pon": [
+					"olt_overview"
+				],
 				"file": [
 					"exec",
 					"read",
@@ -88,6 +91,10 @@
 				"firewall"
 			],
 			"ubus": {
+				"luci.zte-pon": [
+					"olt_apply",
+					"olt_discover"
+				],
 				"file": [
 					"exec",
 					"remove"

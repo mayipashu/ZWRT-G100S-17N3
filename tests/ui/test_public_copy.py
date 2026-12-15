@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Check visible text, not protocol keys, fixture values or comments."""
+import json
 from pathlib import Path
 import re
 import unittest
@@ -13,7 +14,7 @@ PRIVATE = re.compile(r"(?<![A-Za-z0-9])(?:769|770|771|772|773|PD0|D-13|woe-hw-d1
 def public_lines():
     for app in ZTE.glob("luci-app-zte-*"):
         for pattern in ("htdocs/**/*.js", "root/usr/share/luci/menu.d/*.json", "po/zh_Hans/*.po",
-                        "root/usr/sbin/*", "root/etc/init.d/*"):
+                        "root/usr/sbin/*", "root/etc/init.d/*", "root/usr/libexec/rpcd/*"):
             for path in app.glob(pattern):
                 if not path.is_file():
                     continue
@@ -65,3 +66,63 @@ class PublicCopy(unittest.TestCase):
                     if pat.search(line):
                         bad.append(f"{path.relative_to(REPO)}:{lineno}")
         self.assertEqual(bad, [], f"Argon theme styles <header> globally; use <div> instead: {bad}")
+
+    def test_mini_olt_public_copy_and_safety_hygiene(self):
+        pon_app = ZTE / "luci-app-zte-pon"
+        olt_js = pon_app / "htdocs/luci-static/resources/view/zte-pon/olt.js"
+        self.assertTrue(olt_js.is_file(), "Mini-OLT LuCI view olt.js must exist")
+        src = olt_js.read_text()
+
+        # jsmin safety, XSS safety, zero <header> and zero background polling
+        self.assertNotIn("`", src, "olt.js must not use ES6 template literals for jsmin compatibility")
+        self.assertNotRegex(src, r"\.(?:inner|outer)HTML\s*=|insertAdjacentHTML|document\.write|\beval\s*\(|new\s+Function\b")
+        self.assertNotRegex(src, r"\b(?:E|el)\(\s*['\"]header['\"]")
+        self.assertNotRegex(src, r"'require\s+poll'|poll\.add\s*\(")
+        self.assertIsNone(PRIVATE.search(src))
+        self.assertNotIn("quickstart", src.lower())
+
+        # Plain-Chinese user-facing copy coverage across all 4 cards
+        for phrase in (
+            "下联光口（Mini-OLT）",
+            "下联光口开关与基础模式",
+            "已停止，零后台进程占用",
+            "通用透明桥接（下挂光猫可互通）",
+            "监控客户端隔离（各点位仅通主路由、防横向互访）",
+            "下联光模块实时指标（UX3326）",
+            "未检测到下联光口硬件或当前未启用",
+            "在线下挂光猫清单",
+            "光衰与链路告警",
+        ):
+            self.assertIn(phrase, src, f"Missing expected plain-Chinese copy in olt.js: {phrase}")
+
+        # Menu entry & ACL least-privilege checks
+        menu = json.loads((pon_app / "root/usr/share/luci/menu.d/luci-app-zte-pon.json").read_text())
+        self.assertIn("admin/ont/olt", menu)
+        olt_menu = menu["admin/ont/olt"]
+        self.assertEqual(olt_menu["title"], "下联光口（Mini-OLT）")
+        self.assertEqual(olt_menu["order"], 25)
+        self.assertEqual(olt_menu["action"], {"type": "view", "path": "zte-pon/olt"})
+        self.assertEqual(olt_menu["depends"], {"acl": ["luci-app-zte-pon"]})
+
+        acl_raw = (pon_app / "root/usr/share/rpcd/acl.d/luci-app-zte-pon.json").read_text()
+        self.assertNotIn("*", acl_raw, "ACL must never grant wildcard permissions")
+        acl = json.loads(acl_raw)["luci-app-zte-pon"]
+        self.assertEqual(acl["read"]["ubus"].get("luci.zte-pon"), ["olt_overview"])
+        self.assertEqual(acl["write"]["ubus"].get("luci.zte-pon"), ["olt_apply", "olt_discover"])
+
+        # Zero resident process defaults in UCI config, init script, and Makefile
+        uci_cfg = (pon_app / "root/etc/config/zwrt-olt").read_text()
+        self.assertRegex(uci_cfg, r"(?m)^\s*option\s+enabled\s+'0'$")
+        self.assertRegex(uci_cfg, r"(?m)^\s*option\s+mode\s+'gpon'$")
+        self.assertRegex(uci_cfg, r"(?m)^\s*option\s+policy_mode\s+'transparent'$")
+
+        init_src = (pon_app / "root/etc/init.d/zwrt-olt").read_text()
+        self.assertIn("USE_PROCD=1", init_src)
+        self.assertIn('[ "$enabled" = "1" ] || return 0', init_src)
+        self.assertIn("laser-off", init_src)
+        self.assertIsNone(PRIVATE.search(init_src))
+
+        mk_src = (pon_app / "Makefile").read_text()
+        self.assertIn("/etc/config/zwrt-olt", mk_src)
+        self.assertNotIn("zwrt-olt enable", mk_src)
+        self.assertNotIn("zwrt-olt start", mk_src)

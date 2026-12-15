@@ -1776,6 +1776,175 @@ body[data-theme="dark"] .zont-page,
 .zont-violet { color: var(--zp-violet); font-weight: 650; }
 .zont-muted { color: var(--zp-muted); }
 
+/* Mini-OLT Downstream Optical Port Page (.ont_olt_*) */
+.ont_olt_status_bar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px 16px;
+	padding: 14px 16px;
+	margin-bottom: 16px;
+	border-radius: var(--zp-radius-sm);
+	background: var(--zp-subtle);
+	border: 1px solid var(--zp-line);
+}
+
+.ont_olt_status_bar.is-running {
+	background: var(--zp-ok-soft);
+	border-color: var(--zp-ok-border);
+}
+
+.ont_olt_status_meta {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+	min-width: 0;
+}
+
+.ont_olt_status_title {
+	font-size: 14.5px;
+	font-weight: 640;
+	color: var(--zp-ink);
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+}
+
+.ont_olt_status_desc {
+	font-size: 12.5px;
+	color: var(--zp-muted);
+	line-height: 1.5;
+}
+
+.ont_olt_status_bar.is-running .ont_olt_status_desc {
+	color: var(--zp-ink-2);
+}
+
+.ont_olt_form_row {
+	display: grid;
+	grid-template-columns: minmax(150px, 210px) minmax(0, 1fr);
+	gap: 8px 20px;
+	align-items: center;
+	margin-bottom: 16px;
+}
+
+.ont_olt_field_label {
+	font-size: 13.5px;
+	font-weight: 580;
+	color: var(--zp-ink);
+}
+
+.ont_olt_field_hint {
+	font-size: 12px;
+	color: var(--zp-muted);
+	margin-top: 5px;
+	line-height: 1.45;
+}
+
+.ont_olt_select {
+	width: min(380px, 100%);
+	max-width: 100%;
+	min-height: 38px;
+	padding: 7px 12px !important;
+	border-radius: 10px !important;
+	border: 1px solid var(--zp-border) !important;
+	background: var(--zp-subtle) !important;
+	color: var(--zp-ink) !important;
+	font-family: var(--zp-font);
+	font-size: 13.5px !important;
+	line-height: 1.4 !important;
+	box-shadow: none !important;
+	transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.ont_olt_select:hover {
+	border-color: var(--zp-border-strong) !important;
+	background: var(--zp-card) !important;
+}
+
+.ont_olt_select:focus {
+	outline: none !important;
+	background: var(--zp-card) !important;
+	border-color: var(--zp-primary) !important;
+	box-shadow: 0 0 0 3px var(--zp-primary-soft) !important;
+}
+
+.ont_olt_section_label {
+	font-size: 13.5px;
+	font-weight: 580;
+	color: var(--zp-ink);
+	margin: 0 0 10px;
+}
+
+.ont_olt_policy_grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 14px;
+	margin-bottom: 14px;
+}
+
+.ont_olt_policy_card {
+	width: 100%;
+	font-family: var(--zp-font);
+}
+
+.ont_olt_radio {
+	display: inline-block;
+	width: 16px;
+	height: 16px;
+	border-radius: 50%;
+	border: 1.8px solid var(--zp-border-strong);
+	background: var(--zp-card);
+	flex: none;
+	position: relative;
+}
+
+.ont_olt_policy_card.is-active .ont_olt_radio {
+	border-color: var(--zp-primary);
+	box-shadow: inset 0 0 0 4px var(--zp-primary);
+}
+
+.ont_olt_policy_head {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+}
+
+.ont_olt_actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px;
+	margin-top: 14px;
+	padding-top: 14px;
+	border-top: 1px solid var(--zp-line);
+}
+
+.ont_olt_notice {
+	padding: 12px 15px;
+	margin-bottom: 14px;
+	border-radius: var(--zp-radius-sm);
+	background: var(--zp-subtle);
+	border: 1px solid var(--zp-line);
+	color: var(--zp-ink-2);
+	font-size: 13px;
+	line-height: 1.5;
+}
+
+.ont_olt_notice.is-warn {
+	background: var(--zp-warn-soft);
+	border-color: var(--zp-warn-border);
+	color: var(--zp-warn);
+}
+
+.ont_olt_notice.is-err {
+	background: var(--zp-err-soft);
+	border-color: var(--zp-err-border);
+	color: var(--zp-err);
+}
+
 /* Responsive Breakpoints */
 @media (max-width: 1180px) {
 	.zont-chassis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -1787,7 +1956,8 @@ body[data-theme="dark"] .zont-page,
 @media (max-width: 860px) {
 	.zont-page { padding: 14px 16px 20px; }
 	.zont-card { padding: 18px 18px; }
-	.zont-grid-2, .zont-grid-3, .zont-modes, .zont-preset-grid, .zont-kv-grid { grid-template-columns: 1fr; }
+	.zont-grid-2, .zont-grid-3, .zont-modes, .zont-preset-grid, .zont-kv-grid,
+	.ont_olt_form_row, .ont_olt_policy_grid { grid-template-columns: 1fr; }
 	.zont-kpi-grid, .zont-kpi-grid.cols-3, .zont-kpi-grid.cols-5, .zont-kpi-grid.cols-6 {
 		grid-template-columns: repeat(2, minmax(0, 1fr));
 	}

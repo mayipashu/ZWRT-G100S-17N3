@@ -4,8 +4,8 @@
 'require rpc';
 'require ui';
 
-var CSS_ID = 'zont-stylesheet-v50';
-var CSS_HREF = L.resource('zte-pon/zte-pon.css') + '?v=50';
+var CSS_ID = 'zont-stylesheet-v51';
+var CSS_HREF = L.resource('zte-pon/zte-pon.css') + '?v=51';
 
 
 var callPonTick = rpc.declare({

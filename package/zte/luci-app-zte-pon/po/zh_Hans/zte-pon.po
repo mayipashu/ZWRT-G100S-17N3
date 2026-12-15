@@ -1541,3 +1541,6 @@ msgstr "光功率偏移："
 
 msgid "raw"
 msgstr "原始"
+
+msgid "Downstream Optical Port (Mini-OLT)"
+msgstr "下联光口（Mini-OLT）"

@@ -3,12 +3,18 @@
 #
 # Scoped rpcd plugin for luci-app-zte-pon: replaces direct ubus file.exec/write
 # and the shared /tmp/.zte-pon-bind.req file with per-request stdin piping and
-# explicit read/write ACL boundaries.
+# explicit read/write ACL boundaries, plus on-demand Mini-OLT control.
 
-MGR="/usr/sbin/zte-pon-mgr"
+MGR="${ZTE_PON_MGR:-/usr/sbin/zte-pon-mgr}"
+ZWRT_OLT_BIN="${ZWRT_OLT_BIN:-/usr/sbin/zwrt-olt}"
+ZWRT_OLT_INIT="${ZWRT_OLT_INIT:-/etc/init.d/zwrt-olt}"
+ZWRT_OLT_STATE_FILE="${ZWRT_OLT_STATE_FILE:-/var/run/zwrt-olt/state.json}"
+ZWRT_OLT_SYSFS_DIR="${ZWRT_OLT_SYSFS_DIR:-/sys/class/net/fttr0}"
+ZWRT_OLT_CONFIG_FILE="${ZWRT_OLT_CONFIG_FILE:-/etc/config/zwrt-olt}"
+UCI_BIN="${UCI_BIN:-uci}"
 
 emit_json_escaped_stream() {
-	tr -d '\000-\010\013\014\016-\037' | awk '
+	tr -d '\000-\010\013\014\016-\037' | LC_ALL=C awk '
 		function esc_ch(s, ch, rep,    out, pos) {
 			out = ""
 			while ((pos = index(s, ch)) > 0) {
@@ -42,6 +48,638 @@ emit_json_escaped_file() {
 
 emit_json_escaped_str() {
 	printf '%s' "$1" | emit_json_escaped_stream
+}
+
+is_valid_json_object() {
+	printf '%s' "$1" | LC_ALL=C awk '
+		function skip_ws(    c) {
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (index(ws, c) == 0) break
+				pos++
+			}
+		}
+		function parse_string(    c, i) {
+			if (pos > len || substr(s, pos, 1) != dq) return 0
+			pos++
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (c == dq) {
+					pos++
+					return 1
+				}
+				if (c == bs) {
+					pos++
+					if (pos > len) return 0
+					c = substr(s, pos, 1)
+					if (index(esc_simple, c) > 0) {
+						pos++
+					} else if (c == "u") {
+						pos++
+						for (i = 0; i < 4; i++) {
+							if (pos > len || index(hex, substr(s, pos, 1)) == 0) return 0
+							pos++
+						}
+					} else {
+						return 0
+					}
+				} else if (index(ctrl, c) > 0) {
+					return 0
+				} else {
+					pos++
+				}
+			}
+			return 0
+		}
+		function parse_number(    c, start) {
+			if (pos <= len && substr(s, pos, 1) == "-") pos++
+			if (pos > len) return 0
+			c = substr(s, pos, 1)
+			if (c == "0") {
+				pos++
+			} else if (index(digits19, c) > 0) {
+				pos++
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			} else {
+				return 0
+			}
+			if (pos <= len && substr(s, pos, 1) == ".") {
+				pos++
+				start = pos
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+				if (pos == start) return 0
+			}
+			if (pos <= len && (substr(s, pos, 1) == "e" || substr(s, pos, 1) == "E")) {
+				pos++
+				if (pos <= len && (substr(s, pos, 1) == "+" || substr(s, pos, 1) == "-")) pos++
+				start = pos
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+				if (pos == start) return 0
+			}
+			return 1
+		}
+		function parse_array(depth,    c) {
+			if (depth > 64 || pos > len || substr(s, pos, 1) != "[") return 0
+			pos++
+			skip_ws()
+			if (pos <= len && substr(s, pos, 1) == "]") {
+				pos++
+				return 1
+			}
+			while (1) {
+				if (!parse_value(depth + 1)) return 0
+				skip_ws()
+				if (pos > len) return 0
+				c = substr(s, pos, 1)
+				if (c == "]") {
+					pos++
+					return 1
+				}
+				if (c != ",") return 0
+				pos++
+				skip_ws()
+			}
+		}
+		function parse_object(depth,    c) {
+			if (depth > 64 || pos > len || substr(s, pos, 1) != "{") return 0
+			pos++
+			skip_ws()
+			if (pos <= len && substr(s, pos, 1) == "}") {
+				pos++
+				return 1
+			}
+			while (1) {
+				if (!parse_string()) return 0
+				skip_ws()
+				if (pos > len || substr(s, pos, 1) != ":") return 0
+				pos++
+				skip_ws()
+				if (!parse_value(depth + 1)) return 0
+				skip_ws()
+				if (pos > len) return 0
+				c = substr(s, pos, 1)
+				if (c == "}") {
+					pos++
+					return 1
+				}
+				if (c != ",") return 0
+				pos++
+				skip_ws()
+			}
+		}
+		function parse_value(depth,    c) {
+			if (depth > 64 || pos > len) return 0
+			c = substr(s, pos, 1)
+			if (c == "{") return parse_object(depth)
+			if (c == "[") return parse_array(depth)
+			if (c == dq) return parse_string()
+			if (c == "-" || index(digits, c) > 0) return parse_number()
+			if (substr(s, pos, 4) == "true") { pos += 4; return 1 }
+			if (substr(s, pos, 5) == "false") { pos += 5; return 1 }
+			if (substr(s, pos, 4) == "null") { pos += 4; return 1 }
+			return 0
+		}
+		BEGIN {
+			bs = sprintf("%c", 92)
+			dq = sprintf("%c", 34)
+			ws = " \t\r\n"
+			digits = "0123456789"
+			digits19 = "123456789"
+			hex = "0123456789abcdefABCDEF"
+			esc_simple = dq bs "/bfnrt"
+			ctrl = ""
+			for (i = 1; i < 32; i++) ctrl = ctrl sprintf("%c", i)
+		}
+		{
+			if (NR > 1) s = s "\n" $0
+			else s = $0
+		}
+		END {
+			len = length(s)
+			pos = 1
+			skip_ws()
+			if (!parse_object(0)) exit 1
+			skip_ws()
+			if (pos <= len) exit 1
+			exit 0
+		}
+	'
+}
+
+json_extract_scalar() {
+	local input="$1"
+	local key="$2"
+	local raw nl
+
+	[ -n "$input" ] || return 0
+	nl='
+'
+	if command -v jsonfilter >/dev/null 2>&1; then
+		raw="$(printf '%s' "$input" | jsonfilter -e "@.${key}" 2>/dev/null; printf 'x')"
+		raw="${raw%x}"
+		raw="${raw%"$nl"}"
+		printf '%s' "$raw"
+		return 0
+	fi
+
+	printf '%s' "$input" | LC_ALL=C awk -v target="$key" '
+		function skip_ws(    c) {
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (index(ws, c) == 0) break
+				pos++
+			}
+		}
+		function read_string(    c, out, i) {
+			if (pos > len || substr(s, pos, 1) != dq) { ok = 0; return "" }
+			pos++
+			out = ""
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (c == dq) {
+					pos++
+					return out
+				}
+				if (c == bs) {
+					pos++
+					if (pos > len) { ok = 0; return "" }
+					c = substr(s, pos, 1)
+					if (c == dq || c == bs || c == "/") { out = out c; pos++ }
+					else if (c == "n") { out = out "\n"; pos++ }
+					else if (c == "r") { out = out "\r"; pos++ }
+					else if (c == "t") { out = out "\t"; pos++ }
+					else if (c == "b") { out = out "\b"; pos++ }
+					else if (c == "f") { out = out "\f"; pos++ }
+					else if (c == "u") {
+						pos++
+						for (i = 0; i < 4; i++) {
+							if (pos > len || index(hex, substr(s, pos, 1)) == 0) { ok = 0; return "" }
+							pos++
+						}
+						out = out "?"
+					} else { ok = 0; return "" }
+				} else if (index(ctrl, c) > 0) {
+					ok = 0; return ""
+				} else {
+					out = out c
+					pos++
+				}
+			}
+			ok = 0
+			return ""
+		}
+		function read_number(    start, c) {
+			start = pos
+			if (pos <= len && substr(s, pos, 1) == "-") pos++
+			if (pos > len) { ok = 0; return "" }
+			c = substr(s, pos, 1)
+			if (c == "0") {
+				pos++
+			} else if (index(digits19, c) > 0) {
+				pos++
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			} else { ok = 0; return "" }
+			if (pos <= len && substr(s, pos, 1) == ".") {
+				pos++
+				if (pos > len || index(digits, substr(s, pos, 1)) == 0) { ok = 0; return "" }
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			}
+			if (pos <= len && (substr(s, pos, 1) == "e" || substr(s, pos, 1) == "E")) {
+				pos++
+				if (pos <= len && (substr(s, pos, 1) == "+" || substr(s, pos, 1) == "-")) pos++
+				if (pos > len || index(digits, substr(s, pos, 1)) == 0) { ok = 0; return "" }
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			}
+			return substr(s, start, pos - start)
+		}
+		function skip_value(depth,    c) {
+			if (!ok || depth > 32 || pos > len) { ok = 0; return }
+			c = substr(s, pos, 1)
+			if (c == dq) { read_string(); return }
+			if (c == "-" || index(digits, c) > 0) { read_number(); return }
+			if (substr(s, pos, 4) == "true") { pos += 4; return }
+			if (substr(s, pos, 5) == "false") { pos += 5; return }
+			if (substr(s, pos, 4) == "null") { pos += 4; return }
+			if (c == "[") {
+				pos++; skip_ws()
+				if (pos <= len && substr(s, pos, 1) == "]") { pos++; return }
+				while (ok) {
+					skip_value(depth + 1); skip_ws()
+					if (pos > len) { ok = 0; return }
+					c = substr(s, pos, 1)
+					if (c == "]") { pos++; return }
+					if (c != ",") { ok = 0; return }
+					pos++; skip_ws()
+				}
+				return
+			}
+			if (c == "{") {
+				pos++; skip_ws()
+				if (pos <= len && substr(s, pos, 1) == "}") { pos++; return }
+				while (ok) {
+					read_string(); skip_ws()
+					if (!ok || pos > len || substr(s, pos, 1) != ":") { ok = 0; return }
+					pos++; skip_ws()
+					skip_value(depth + 1); skip_ws()
+					if (pos > len) { ok = 0; return }
+					c = substr(s, pos, 1)
+					if (c == "}") { pos++; return }
+					if (c != ",") { ok = 0; return }
+					pos++; skip_ws()
+				}
+				return
+			}
+			ok = 0
+		}
+		BEGIN {
+			bs = sprintf("%c", 92)
+			dq = sprintf("%c", 34)
+			ws = " \t\r\n"
+			digits = "0123456789"
+			digits19 = "123456789"
+			hex = "0123456789abcdefABCDEF"
+			ctrl = ""
+			for (i = 1; i < 32; i++) ctrl = ctrl sprintf("%c", i)
+			ok = 1
+			found = 0
+			result = ""
+		}
+		{
+			if (NR > 1) s = s "\n" $0
+			else s = $0
+		}
+		END {
+			len = length(s)
+			pos = 1
+			skip_ws()
+			if (pos > len || substr(s, pos, 1) != "{") exit 0
+			pos++
+			skip_ws()
+			if (pos <= len && substr(s, pos, 1) == "}") exit 0
+			while (ok) {
+				k = read_string()
+				skip_ws()
+				if (!ok || pos > len || substr(s, pos, 1) != ":") break
+				pos++
+				skip_ws()
+				if (k == target) {
+					c = substr(s, pos, 1)
+					if (c == dq) {
+						result = read_string()
+						found = 1
+					} else if (c == "-" || index(digits, c) > 0) {
+						result = read_number()
+						found = 1
+					} else if (substr(s, pos, 4) == "true") {
+						pos += 4; result = "true"; found = 1
+					} else if (substr(s, pos, 5) == "false") {
+						pos += 5; result = "false"; found = 1
+					} else if (substr(s, pos, 4) == "null") {
+						pos += 4; result = ""; found = 1
+					} else {
+						skip_value(1)
+						result = "__NON_SCALAR__"
+						found = 1
+					}
+				} else {
+					skip_value(1)
+				}
+				skip_ws()
+				if (!ok || pos > len) break
+				c = substr(s, pos, 1)
+				if (c == "}") break
+				if (c != ",") { ok = 0; break }
+				pos++
+				skip_ws()
+			}
+			if (ok && found) printf "%s", result
+		}
+	'
+}
+
+olt_mode_valid() {
+	case "$1" in
+	gpon|gpon-sym|xgpon|xgspon|epon-1g|epon-10g) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+olt_policy_valid() {
+	case "$1" in
+	transparent|surveillance) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+olt_enabled_valid() {
+	case "$1" in
+	0|1) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+olt_is_running() {
+	if [ -x "$ZWRT_OLT_INIT" ] && "$ZWRT_OLT_INIT" running >/dev/null 2>&1; then
+		return 0
+	fi
+	return 1
+}
+
+olt_parse_isolate_stats() {
+	printf '%s' "$1" | LC_ALL=C awk '
+		BEGIN { tx = 0; rx = 0; total = -1 }
+		{
+			for (i = 1; i <= NF; i++) {
+				if ($i ~ /^tx_drops=[0-9]+$/) {
+					sub(/^tx_drops=/, "", $i)
+					tx = $i + 0
+				} else if ($i ~ /^rx_drops=[0-9]+$/) {
+					sub(/^rx_drops=/, "", $i)
+					rx = $i + 0
+				} else if ($i ~ /^total_drops=[0-9]+$/) {
+					sub(/^total_drops=/, "", $i)
+					total = $i + 0
+				}
+			}
+		}
+		END {
+			if (total < 0) total = tx + rx
+			printf "%d %d %d", tx, rx, total
+		}
+	'
+}
+
+olt_handle_overview() {
+	local enabled raw_mode raw_policy mode policy
+	local sysfs_present iso_raw iso_val stats_raw tx_drops rx_drops total_drops
+	local running bin_avail source snap_raw diag_raw status_raw hw_err
+	local tmpdir
+
+	enabled="$("$UCI_BIN" -q get zwrt-olt.main.enabled 2>/dev/null || echo 0)"
+	olt_enabled_valid "$enabled" || enabled="0"
+	raw_mode="$("$UCI_BIN" -q get zwrt-olt.main.mode 2>/dev/null || echo gpon)"
+	if olt_mode_valid "$raw_mode"; then mode="$raw_mode"; else mode="gpon"; fi
+	raw_policy="$("$UCI_BIN" -q get zwrt-olt.main.policy_mode 2>/dev/null || echo transparent)"
+	if olt_policy_valid "$raw_policy"; then policy="$raw_policy"; else policy="transparent"; fi
+
+	sysfs_present="false"
+	iso_val="null"
+	stats_raw=""
+	tx_drops="0"
+	rx_drops="0"
+	total_drops="0"
+	if [ -d "$ZWRT_OLT_SYSFS_DIR" ]; then
+		sysfs_present="true"
+		if [ -r "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" ]; then
+			iso_raw="$(cat "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" 2>/dev/null | tr -d ' \t\r\n')"
+			case "$iso_raw" in
+			0|1) iso_val="$iso_raw" ;;
+			esac
+		fi
+		if [ -r "$ZWRT_OLT_SYSFS_DIR/fttr_isolate_stats" ]; then
+			stats_raw="$(cat "$ZWRT_OLT_SYSFS_DIR/fttr_isolate_stats" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+			set -- $(olt_parse_isolate_stats "$stats_raw")
+			tx_drops="${1:-0}"
+			rx_drops="${2:-0}"
+			total_drops="${3:-0}"
+		fi
+	fi
+
+	running="false"
+	if olt_is_running; then
+		running="true"
+	fi
+
+	bin_avail="false"
+	[ -x "$ZWRT_OLT_BIN" ] && bin_avail="true"
+
+	source="unavailable"
+	snap_raw="null"
+	diag_raw="null"
+	status_raw="null"
+	hw_err=""
+
+	if [ "$running" = "true" ] && [ -r "$ZWRT_OLT_STATE_FILE" ]; then
+		snap_raw="$(cat "$ZWRT_OLT_STATE_FILE" 2>/dev/null || true)"
+		if [ -n "$snap_raw" ] && is_valid_json_object "$snap_raw"; then
+			source="snapshot"
+		else
+			snap_raw="null"
+		fi
+	fi
+
+	if [ "$source" != "snapshot" ] && [ "$bin_avail" = "true" ]; then
+		umask 077
+		tmpdir="$(mktemp -d /tmp/zte-olt-rpc.XXXXXX 2>/dev/null || true)"
+		if [ -n "$tmpdir" ]; then
+			trap 'rm -rf "$tmpdir"' EXIT INT TERM
+			if "$ZWRT_OLT_BIN" --mode "$mode" diag </dev/null >"$tmpdir/diag.out" 2>"$tmpdir/diag.err"; then
+				diag_raw="$(cat "$tmpdir/diag.out" 2>/dev/null || true)"
+				if [ -n "$diag_raw" ] && is_valid_json_object "$diag_raw"; then
+					source="on-demand"
+				else
+					diag_raw="null"
+				fi
+			else
+				hw_err="$(head -n 1 "$tmpdir/diag.err" 2>/dev/null || true)"
+			fi
+			if "$ZWRT_OLT_BIN" --mode "$mode" status </dev/null >"$tmpdir/status.out" 2>"$tmpdir/status.err"; then
+				status_raw="$(cat "$tmpdir/status.out" 2>/dev/null || true)"
+				if [ -n "$status_raw" ] && is_valid_json_object "$status_raw"; then
+					source="on-demand"
+				else
+					status_raw="null"
+				fi
+			elif [ -z "$hw_err" ]; then
+				hw_err="$(head -n 1 "$tmpdir/status.err" 2>/dev/null || true)"
+			fi
+			rm -rf "$tmpdir"
+			trap - EXIT INT TERM
+		fi
+	elif [ "$bin_avail" = "false" ] && [ "$source" != "snapshot" ]; then
+		hw_err="未检测到下联光口控制程序"
+	fi
+
+	printf '{"ok":true,"running":%s,"source":"%s","binary_available":%s,' "$running" "$source" "$bin_avail"
+	printf '"config":{"enabled":%s,"mode":"%s","policy_mode":"%s"},' "$enabled" "$mode" "$policy"
+	printf '"sysfs":{"present":%s,"client_isolate":%s,"isolate_drops":%s,"tx_drops":%s,"rx_drops":%s,"isolate_stats_raw":"%s"},' \
+		"$sysfs_present" "$iso_val" "$total_drops" "$tx_drops" "$rx_drops" "$(emit_json_escaped_str "$stats_raw")"
+	printf '"snapshot":%s,"diag":%s,"status":%s,"error":"%s"}\n' \
+		"$snap_raw" "$diag_raw" "$status_raw" "$(emit_json_escaped_str "$hw_err")"
+}
+
+olt_handle_apply() {
+	local input enabled mode policy_mode iso_val sysfs_applied laser_off_called init_rc
+
+	input="$(cat)"
+	if [ -z "$input" ] || ! is_valid_json_object "$input"; then
+		printf '{"ok":false,"error":"请求数据格式无效"}\n'
+		return 0
+	fi
+
+	enabled="$(json_extract_scalar "$input" enabled; printf 'x')"
+	enabled="${enabled%x}"
+	mode="$(json_extract_scalar "$input" mode; printf 'x')"
+	mode="${mode%x}"
+	policy_mode="$(json_extract_scalar "$input" policy_mode; printf 'x')"
+	policy_mode="${policy_mode%x}"
+
+	if ! olt_enabled_valid "$enabled"; then
+		printf '{"ok":false,"error":"开关参数无效，仅允许 0 或 1"}\n'
+		return 0
+	fi
+	if ! olt_mode_valid "$mode"; then
+		printf '{"ok":false,"error":"下联制式不在允许列表中"}\n'
+		return 0
+	fi
+	if ! olt_policy_valid "$policy_mode"; then
+		printf '{"ok":false,"error":"组网隔离模式不在允许列表中"}\n'
+		return 0
+	fi
+
+	if [ "$UCI_BIN" = "uci" ] && [ ! -f "$ZWRT_OLT_CONFIG_FILE" ] && [ -w "$(dirname "$ZWRT_OLT_CONFIG_FILE")" ]; then
+		: > "$ZWRT_OLT_CONFIG_FILE" 2>/dev/null || true
+	fi
+
+	if ! "$UCI_BIN" set zwrt-olt.main='olt' >/dev/null 2>&1 || \
+	   ! "$UCI_BIN" set zwrt-olt.main.enabled="$enabled" >/dev/null 2>&1 || \
+	   ! "$UCI_BIN" set zwrt-olt.main.mode="$mode" >/dev/null 2>&1 || \
+	   ! "$UCI_BIN" set zwrt-olt.main.policy_mode="$policy_mode" >/dev/null 2>&1 || \
+	   ! "$UCI_BIN" commit zwrt-olt >/dev/null 2>&1; then
+		printf '{"ok":false,"error":"写入下联光口配置失败"}\n'
+		return 0
+	fi
+
+	iso_val="0"
+	[ "$policy_mode" = "surveillance" ] && iso_val="1"
+	sysfs_applied="false"
+	if [ -w "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" ]; then
+		if printf '%s\n' "$iso_val" > "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" 2>/dev/null; then
+			sysfs_applied="true"
+		fi
+	fi
+
+	laser_off_called="false"
+	init_rc=0
+	if [ "$enabled" = "1" ]; then
+		if [ -x "$ZWRT_OLT_INIT" ]; then
+			if "$ZWRT_OLT_INIT" running >/dev/null 2>&1; then
+				"$ZWRT_OLT_INIT" restart >/dev/null 2>&1 || init_rc=$?
+			else
+				"$ZWRT_OLT_INIT" start >/dev/null 2>&1 || init_rc=$?
+			fi
+		fi
+		if [ "$init_rc" -ne 0 ]; then
+			printf '{"ok":false,"error":"启动下联光口服务失败，请检查硬件连接与系统日志"}\n'
+			return 0
+		fi
+	else
+		if [ -x "$ZWRT_OLT_INIT" ]; then
+			"$ZWRT_OLT_INIT" stop >/dev/null 2>&1 || true
+		fi
+		if [ -x "$ZWRT_OLT_BIN" ]; then
+			"$ZWRT_OLT_BIN" laser-off >/dev/null 2>&1 || true
+			laser_off_called="true"
+		fi
+		rm -f "$ZWRT_OLT_STATE_FILE" "$ZWRT_OLT_STATE_FILE.tmp" 2>/dev/null || true
+	fi
+
+	printf '{"ok":true,"enabled":%s,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":%s}\n' \
+		"$enabled" "$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$laser_off_called"
+}
+
+olt_handle_discover() {
+	local input req_mode mode tmpdir rc out err
+
+	input="$(cat)"
+	req_mode=""
+	if [ -n "$input" ]; then
+		if ! is_valid_json_object "$input"; then
+			printf '{"ok":false,"error":"请求数据格式无效"}\n'
+			return 0
+		fi
+		req_mode="$(json_extract_scalar "$input" mode; printf 'x')"
+		req_mode="${req_mode%x}"
+	fi
+
+	if [ -n "$req_mode" ]; then
+		if ! olt_mode_valid "$req_mode"; then
+			printf '{"ok":false,"error":"下联制式不在允许列表中"}\n'
+			return 0
+		fi
+		mode="$req_mode"
+	else
+		mode="$("$UCI_BIN" -q get zwrt-olt.main.mode 2>/dev/null || echo gpon)"
+		olt_mode_valid "$mode" || mode="gpon"
+	fi
+
+	if [ ! -x "$ZWRT_OLT_BIN" ]; then
+		printf '{"ok":false,"error":"未检测到下联光口控制程序"}\n'
+		return 0
+	fi
+
+	umask 077
+	tmpdir="$(mktemp -d /tmp/zte-olt-disc.XXXXXX 2>/dev/null)" || {
+		printf '{"ok":false,"error":"无法创建临时目录"}\n'
+		return 0
+	}
+	trap 'rm -rf "$tmpdir"' EXIT INT TERM
+
+	"$ZWRT_OLT_BIN" --mode "$mode" discover </dev/null >"$tmpdir/out" 2>"$tmpdir/err"
+	rc=$?
+	out="$(cat "$tmpdir/out" 2>/dev/null || true)"
+	err="$(head -n 1 "$tmpdir/err" 2>/dev/null || true)"
+
+	rm -rf "$tmpdir"
+	trap - EXIT INT TERM
+
+	if [ "$rc" -eq 0 ] && [ -n "$out" ] && is_valid_json_object "$out"; then
+		printf '{"ok":true,"mode":"%s","result":%s}\n' "$mode" "$out"
+	else
+		[ -n "$err" ] || err="${out:-扫描下挂光猫失败}"
+		printf '{"ok":false,"mode":"%s","code":%d,"error":"%s"}\n' \
+			"$mode" "$rc" "$(emit_json_escaped_str "$err")"
+	fi
 }
 
 run_mgr() {
@@ -111,7 +749,10 @@ list)
 	"bind_iptv": { "payload": "string" },
 	"bind_bridge": { "payload": "string" },
 	"unbind_bridge": { "payload": "string" },
-	"cleanup_download": { "path": "string" }
+	"cleanup_download": { "path": "string" },
+	"olt_overview": {},
+	"olt_apply": { "enabled": 0, "mode": "string", "policy_mode": "string" },
+	"olt_discover": { "mode": "string" }
 }
 EOF
 	;;
@@ -138,6 +779,9 @@ call)
 	bind_iptv)         run_bind_cmd bind-iptv ;;
 	bind_bridge)       run_bind_cmd bind-bridge ;;
 	unbind_bridge)     run_bind_cmd unbind-bridge ;;
+	olt_overview)      olt_handle_overview ;;
+	olt_apply)         olt_handle_apply ;;
+	olt_discover)      olt_handle_discover ;;
 	cleanup_download)
 		input="$(cat)"
 		path=""

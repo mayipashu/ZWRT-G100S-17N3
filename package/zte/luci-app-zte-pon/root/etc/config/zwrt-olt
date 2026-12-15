@@ -1,0 +1,4 @@
+config olt 'main'
+	option enabled '0'
+	option mode 'gpon'
+	option policy_mode 'transparent'
