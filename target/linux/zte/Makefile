@@ -16,7 +16,8 @@ KERNEL_PATCHVER:=7.3
 # v2.1.0 adds 775 WOE reorder lock/BA hardening and 765 Mini-OLT UX3326 fixes.
 # v2.1.1 adds 776 sw flowtable direct-xmit encap accounting and 766 FTTR hardening.
 # v2.2.0 hardens 765 TOP CRM ioctl write-block and adds 777 explicit-only Wi-Fi WMM QoS gate.
-LINUX_RELEASE:=16
+# v2.2.1 adds 778 MLD retire diagnostics/rearm and 765 readback-failure hardening.
+LINUX_RELEASE:=17
 
 DEVICE_TYPE:=basic
 

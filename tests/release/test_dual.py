@@ -244,13 +244,13 @@ class ReleaseTests(unittest.TestCase):
         files["etc/config/sqm-npu"] = b"option autorate_reflectors '223.5.5.5 119.29.29.29 114.114.114.114'\n"
         files["etc/hotplug.d/net/99-zte-wifi-fw4"] = b"case \"$INTERFACE\" in phy*-ap*|zte-mld[0-9]*) ;; esac\nzx279133-pon g100s-lowlat\n"
         files["etc/uci-defaults/95-g100s-17n3-defaults"] = (
-            b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.2.0/packages.adb\n"
+            b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.2.1/packages.adb\n"
             b"g100s-lowlat zwrt-ttyd-reload ucitrack ksmbd smartd g100s_dns_init\n"
         )
         files["etc/apk/repositories.d/distfeeds.list"] = (
             b"https://downloads.openwrt.org/releases/25.12.6/packages/aarch64_cortex-a53/base/packages.adb\n"
         )
-        files["etc/zwrt_version"] = b"2.2.0\n"
+        files["etc/zwrt_version"] = b"2.2.1\n"
         files["usr/share/luci/menu.d/luci-app-zte-home.json"] = b'{"admin/zwrt-home":{"action":{"type":"view","path":"zte-home/index"}}}\n'
         files["www/luci-static/resources/view/network/zte-sqm.js"] = b"range(1,500) range(1,1000)"
         files["etc/modules.d/mt7996e"] = b"mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1 zte_mru=1\n"
@@ -391,24 +391,24 @@ class ReleaseTests(unittest.TestCase):
 
     def test_lan1_manifest(self):
         _, packages = self.companion_fixture()
-        packages["kernel"] = "7.3.8~" + "a" * 32 + "-r16"
-        packages["kmod-zte-zx279201"] = "7.3.8-r16"
+        packages["kernel"] = "7.3.8~" + "a" * 32 + "-r17"
+        packages["kmod-zte-zx279201"] = "7.3.8-r17"
         for name, ver in (
-            ("kmod-mt7996e", "7.3.8.2026.03.19~39c960c3-r18"),
-            ("kmod-zte-npu", "7.3.8-r16"),
-            ("kmod-zte-npu-pon", "7.3.8-r16"),
-            ("kmod-nf-flow", "7.3.8-r16"),
-            ("kmod-nft-offload", "7.3.8-r16"),
-            ("kmod-mac80211", "7.3.8.6.18.55-r10"),
-            ("wpad-openssl", "2025.08.26-r9"),
+            ("kmod-mt7996e", "7.3.8.2026.03.19~39c960c3-r19"),
+            ("kmod-zte-npu", "7.3.8-r17"),
+            ("kmod-zte-npu-pon", "7.3.8-r17"),
+            ("kmod-nf-flow", "7.3.8-r17"),
+            ("kmod-nft-offload", "7.3.8-r17"),
+            ("kmod-mac80211", "7.3.8.6.18.55-r11"),
+            ("wpad-openssl", "2025.08.26-r10"),
             ("usteer", "2025.10.04-r4"),
-            ("zte-core", "2.2.0-r26"),
+            ("zte-core", "2.2.1-r27"),
             ("zte-miniolt", "1.0.0-r4"),
-            ("kmod-npu-tun", "7.3.8-r16"),
-            ("luci-app-zte-home", "2.2.0-r2"),
-            ("luci-theme-zwrt", "2.2.0-r2"),
+            ("kmod-npu-tun", "7.3.8-r17"),
+            ("luci-app-zte-home", "2.2.1-r3"),
+            ("luci-theme-zwrt", "2.2.1-r3"),
             ("luci-app-zte-pon", "4.0.0-r10"),
-            ("luci-app-zte-sqm", "2.2.0-r14"),
+            ("luci-app-zte-sqm", "2.2.1-r15"),
             ("luci-app-zte-roam", "1.0.0-r5"),
             ("luci-app-zte-iptv", "2.0.0-r12"),
             ("zte-iptv-omcproxy", "1.0.0-r3"),
@@ -416,9 +416,9 @@ class ReleaseTests(unittest.TestCase):
             ("zte-pon-tools", "2.1-r14"),
             ("zte-iptv-msd", "1.0.0-r4"),
             ("luci-app-store", "1-r1"), ("usign", "1-r1"), ("curl", "8-r1"), ("ca-bundle", "1-r1"),
-            ("btrfs-progs", "1-r1"), ("kmod-fs-btrfs", "7.3.8-r16"),
+            ("btrfs-progs", "1-r1"), ("kmod-fs-btrfs", "7.3.8-r17"),
             ("ksmbd-server", "3.5.3-r1"),
-            ("kmod-fs-ksmbd", "7.3.8-r16"),
+            ("kmod-fs-ksmbd", "7.3.8-r17"),
             ("luci-app-ksmbd", "25.12-r1"),
             ("ttyd", "1.7.7-r1"),
             ("luci-app-ttyd", "25.12-r1"),
@@ -446,7 +446,7 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Stale package zte-miniolt"):
                 VERIFY["manifest"](path)
         with self.subTest(case="stale_mt7996e"):
-            stale = dict(packages, **{"kmod-mt7996e": "7.3.8.2026.03.19~39c960c3-r16"})
+            stale = dict(packages, **{"kmod-mt7996e": "7.3.8.2026.03.19~39c960c3-r18"})
             path.write_text("".join(f"{n} - {v}\n" for n, v in stale.items()))
             with self.assertRaisesRegex(ValueError, "Stale package kmod-mt7996e"):
                 VERIFY["manifest"](path)
