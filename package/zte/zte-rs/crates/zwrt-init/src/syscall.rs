@@ -24,6 +24,38 @@ use zte_sys::libc_ffi::{
 
 pub const ENOSYS: c_int = 38;
 
+/// Standard PID 1 `PATH` ensuring `/usr/sbin` (`nft`, `dropbear`, `hostapd`, `pppd`, `iw`)
+/// is always resolvable by one-shot hooks and supervised child processes.
+pub const DEFAULT_BOOT_PATH: &str = "/usr/sbin:/sbin:/usr/bin:/bin";
+
+/// Normalize `PATH` so `/usr/sbin:/sbin:/usr/bin:/bin` always appear first,
+/// preserving any extra non-empty directories without duplicates.
+pub fn normalize_boot_path(current: Option<&str>) -> String {
+    let mut parts: Vec<&str> = vec!["/usr/sbin", "/sbin", "/usr/bin", "/bin"];
+    if let Some(cur) = current {
+        for seg in cur.split(':') {
+            let trimmed = seg.trim();
+            if !trimmed.is_empty() && !parts.contains(&trimmed) {
+                parts.push(trimmed);
+            }
+        }
+    }
+    parts.join(":")
+}
+
+/// Return normalized `PATH` derived from the current process environment.
+pub fn boot_child_path() -> String {
+    let cur = std::env::var("PATH").ok();
+    normalize_boot_path(cur.as_deref())
+}
+
+/// Set `PATH` in the current process environment at the start of live PID 1 boot.
+pub fn ensure_boot_path_env() -> String {
+    let normalized = boot_child_path();
+    std::env::set_var("PATH", &normalized);
+    normalized
+}
+
 // Mount flags (linux/mount.h)
 pub const MS_RDONLY: c_ulong = 1;
 pub const MS_NOSUID: c_ulong = 2;
@@ -798,6 +830,7 @@ impl SysOps for LiveSysOps {
         }
         let status = std::process::Command::new(&p)
             .args(args)
+            .env("PATH", boot_child_path())
             .stdin(std::process::Stdio::null())
             .status()?;
         Ok(status.code().unwrap_or(1))
@@ -835,6 +868,7 @@ pub struct SimSysOps {
     root: PathBuf,
     pub fail_ubifs: bool,
     pub readonly_etc_dropbear: bool,
+    pub fail_caldata_primary: bool,
     events: Mutex<Vec<SimEvent>>,
 }
 
@@ -844,6 +878,7 @@ impl SimSysOps {
             root,
             fail_ubifs,
             readonly_etc_dropbear: false,
+            fail_caldata_primary: false,
             events: Mutex::new(Vec::new()),
         }
     }
@@ -977,6 +1012,13 @@ impl SysOps for SimSysOps {
 
     fn run_oneshot(&self, program: &str, args: &[&str]) -> io::Result<i32> {
         self.record("oneshot", format!("{program} {}", args.join(" ")));
+        if self.fail_caldata_primary
+            && args.len() >= 2
+            && args[0] == "zwrt-wifid"
+            && args[1] == "caldata-only"
+        {
+            return Ok(1);
+        }
         Ok(0)
     }
 

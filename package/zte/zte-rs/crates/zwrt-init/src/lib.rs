@@ -19,7 +19,10 @@ use phases::{
 use supervisor::{
     build_dropbear_args, default_service_specs, resolve_service_order, ServiceTier, Supervisor,
 };
-use syscall::{sys_prctl_set_name, sys_prctl_subreaper, LiveSysOps, SignalBus, SimSysOps, SysOps};
+use syscall::{
+    ensure_boot_path_env, sys_prctl_set_name, sys_prctl_subreaper, LiveSysOps, SignalBus,
+    SimSysOps, SysOps,
+};
 use timing::BootTimeline;
 
 pub const BOOT_TIMING_PATH: &str = "/run/zwrt/boot-timing.json";
@@ -106,11 +109,11 @@ pub fn execute_boot_sequence(
     supervisor.set_service_args("dropbear", dropbear_args);
 
     // 1. Emergency SSH + serial console first
-    supervisor.start_tier(ServiceTier::Emergency, timeline);
-    // 2. One-shot cgroup v2 fortress, initial network apply, and nftables firewall apply
+    supervisor.start_tier(ops, ServiceTier::Emergency, timeline);
+    // 2. One-shot cgroup v2 fortress, initial network apply, nftables firewall apply, and conditional PON init
     run_phase3_init_hooks(ops, timeline);
-    // 3. Core OS daemons
-    supervisor.start_tier(ServiceTier::CoreDaemon, timeline);
+    // 3. Core OS daemons (including conditional zte-pond & zte-miniolt)
+    supervisor.start_tier(ops, ServiceTier::CoreDaemon, timeline);
 
     let timing_path = ops.resolve(BOOT_TIMING_PATH);
     timeline.write_atomic(&timing_path)?;
@@ -250,6 +253,9 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 1;
     }
 
+    // Guarantee PATH includes /usr/sbin:/sbin:/usr/bin:/bin before spawning any hooks or daemons
+    let _ = ensure_boot_path_env();
+
     let _ = sys_prctl_set_name("zwrt-init");
     if pid != 1 {
         let _ = sys_prctl_subreaper(true);
@@ -301,14 +307,22 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Serialize tests that spawn real child processes and invoke `waitpid(-1)` via `reap_once`.
+    static REAL_CHILD_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     use phases::{
         load_module_with_deps, parse_elf_modinfo_depends, resolve_module_stages, select_zram_algo,
-        write_linux_swap_v1_header, OverlayMode, PHASE1_EARLY_MODULES, PHASE2_MODULES,
-        PIVOT_MOVE_MOUNTS,
+        write_linux_swap_v1_header, OverlayMode, MT7993_CALDATA_PATH, PHASE1_EARLY_MODULES,
+        PHASE2_CALDATA_STEP, PHASE2_MODULES, PIVOT_MOVE_MOUNTS,
     };
-    use supervisor::{build_dropbear_args, compute_backoff_ms, ServiceSpec, ServiceState, ServiceTier};
+    use supervisor::{
+        build_dropbear_args, compute_backoff_ms, ServiceSpec, ServiceState, ServiceTier,
+    };
+    use syscall::{normalize_boot_path, DEFAULT_BOOT_PATH};
+    use timing::StepStatus;
     use zte_sys::libc_ffi::monotonic_ms;
 
     fn temp_test_dir(tag: &str) -> PathBuf {
@@ -377,13 +391,20 @@ mod tests {
         let console_pos = names.iter().position(|&n| n == "serial-console").unwrap();
         let agentd_pos = names.iter().position(|&n| n == "zte-agentd").unwrap();
         let netd_pos = names.iter().position(|&n| n == "zwrt-netd").unwrap();
+        let pond_pos = names.iter().position(|&n| n == "zte-pond").unwrap();
         let dns_pos = names.iter().position(|&n| n == "zwrt-dnsdhcp").unwrap();
         let wifi_pos = names.iter().position(|&n| n == "zwrt-wifid").unwrap();
+        let miniolt_pos = names.iter().position(|&n| n == "zte-miniolt").unwrap();
         assert!(dropbear_pos < agentd_pos);
         assert!(dropbear_pos < netd_pos);
+        assert!(dropbear_pos < pond_pos);
         assert!(console_pos < agentd_pos);
         assert!(netd_pos < dns_pos);
         assert!(netd_pos < wifi_pos);
+        assert!(pond_pos < miniolt_pos);
+        // Single unified zte-pond entry (no duplicate zte-pon-omci alias daemon!)
+        assert_eq!(names.iter().filter(|&&n| n == "zte-pond").count(), 1);
+        assert!(!names.contains(&"zte-pon-omci"));
     }
 
     #[test]
@@ -457,6 +478,7 @@ mod tests {
 
     #[test]
     fn exponential_backoff_and_real_child_reap_restart_work() {
+        let _guard = REAL_CHILD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(compute_backoff_ms(500, 30_000, 0), 0);
         assert_eq!(compute_backoff_ms(500, 30_000, 1), 500);
         assert_eq!(compute_backoff_ms(500, 30_000, 2), 1_000);
@@ -635,7 +657,8 @@ mod tests {
             );
         }
 
-        // One-shot init hooks executed in exact order: sandbox -> netd -> fw
+        // One-shot hooks executed in exact order: Phase 2 caldata -> Phase 3 sandbox -> netd -> fw
+        // (PON hooks skipped cleanly here because /dev/zte-pon and /sys/class/net/pon are absent)
         let oneshots: Vec<&str> = events
             .iter()
             .filter(|e| e.op == "oneshot")
@@ -644,14 +667,27 @@ mod tests {
         assert_eq!(
             oneshots,
             vec![
+                "/sbin/zwrt-core zwrt-wifid caldata-only",
                 "/sbin/zwrt-core zwrt-sandbox init-fortress",
                 "/sbin/zwrt-core zwrt-netd apply",
                 "/sbin/zwrt-core zwrt-fw apply",
             ]
         );
 
-        // Verify timeline order: emergency dropbear -> init hooks -> core daemons
+        // Verify timeline order: pivot_root -> caldata:mt7993 -> mt7996e -> dropbear -> init hooks -> core daemons
         let steps = timeline.steps();
+        let pivot_i = steps
+            .iter()
+            .position(|s| s.name == "overlayfs-pivot-root")
+            .unwrap();
+        let caldata_i = steps
+            .iter()
+            .position(|s| s.name == PHASE2_CALDATA_STEP)
+            .unwrap();
+        let mt7996e_i = steps
+            .iter()
+            .position(|s| s.name.ends_with(":mt7996e"))
+            .unwrap();
         let dropbear_i = steps
             .iter()
             .position(|s| s.name == "svc:emergency:dropbear")
@@ -665,6 +701,9 @@ mod tests {
             .iter()
             .position(|s| s.name == "svc:daemon:zte-agentd")
             .unwrap();
+        assert!(pivot_i < caldata_i);
+        assert!(caldata_i < mt7996e_i);
+        assert!(mt7996e_i < dropbear_i);
         assert!(dropbear_i < sandbox_i);
         assert!(sandbox_i < fw_i);
         assert!(fw_i < agentd_i);
@@ -752,5 +791,280 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caldata_fallback_ipsec_builtin_and_check_plan_order_work() {
+        let dir = temp_test_dir("caldata-ipsec");
+        // Seed built-in zx279133-ipsec debugfs marker (kernel =y)
+        fs::create_dir_all(dir.join("sys/kernel/debug/zx279133-ipsec")).unwrap();
+
+        let mut ops = SimSysOps::new(dir.clone(), false);
+        ops.fail_caldata_primary = true;
+        let timeline = BootTimeline::new("dry-run");
+        let mut sup = Supervisor::from_specs(default_service_specs(), true).unwrap();
+        let (report, mut wdt) = execute_boot_sequence(&ops, &timeline, &mut sup).unwrap();
+        if let Some(ctrl) = wdt.as_mut() {
+            ctrl.stop();
+        }
+
+        // Primary caldata-only failed -> fallback to zte-wlan-caldata -o <eeprom> succeeded
+        let oneshots: Vec<String> = ops
+            .events()
+            .into_iter()
+            .filter(|e| e.op == "oneshot")
+            .map(|e| e.detail)
+            .collect();
+        assert_eq!(oneshots[0], "/sbin/zwrt-core zwrt-wifid caldata-only");
+        assert_eq!(
+            oneshots[1],
+            format!("/sbin/zwrt-core zte-wlan-caldata -o {MT7993_CALDATA_PATH}")
+        );
+
+        let steps = timeline.steps();
+        let cal_step = steps
+            .iter()
+            .find(|s| s.name == PHASE2_CALDATA_STEP)
+            .expect("caldata:mt7993 step recorded");
+        assert_eq!(cal_step.status, StepStatus::Fallback);
+
+        // zx279133-ipsec detected as built-in =y (StepStatus::Ok, detail="built-in", no finit_module call)
+        let ipsec_step = steps
+            .iter()
+            .find(|s| s.name.ends_with(":zx279133-ipsec"))
+            .expect("zx279133-ipsec step recorded");
+        assert_eq!(ipsec_step.status, StepStatus::Ok);
+        assert_eq!(ipsec_step.detail, "built-in");
+        assert!(!ops
+            .events()
+            .iter()
+            .any(|e| e.op == "finit_module" && e.detail.starts_with("zx279133-ipsec ")));
+        assert_eq!(report.modules_loaded, PHASE2_MODULES.len());
+        assert_eq!(report.modules_missing, 0);
+
+        // --check-plan (both text & JSON) places caldata:mt7993 BEFORE mt7996e and includes zte-pond + zte-miniolt
+        let specs = default_service_specs();
+        let order = resolve_service_order(&specs).unwrap();
+        let names: Vec<&str> = order.iter().map(|&i| specs[i].name.as_str()).collect();
+        for as_json in [false, true] {
+            let plan = render_boot_plan(&names, as_json).unwrap();
+            let cal_pos = plan.find(PHASE2_CALDATA_STEP).expect("caldata:mt7993 in plan");
+            let mt_pos = plan.find("mt7996e").expect("mt7996e in plan");
+            assert!(cal_pos < mt_pos, "caldata must precede mt7996e in plan");
+            assert!(plan.contains("zte-pond"));
+            assert!(plan.contains("zte-miniolt"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pon_and_miniolt_daemons_gate_cleanly_on_hardware_presence() {
+        // Case 1: Pure-Ethernet host (no /dev/zte-pon, no /sys/class/net/pon, no zx279201)
+        let dir_no_pon = temp_test_dir("no-pon");
+        let ops_no = SimSysOps::new(dir_no_pon.clone(), false);
+        let tl_no = BootTimeline::new("dry-run");
+        let mut sup_no = Supervisor::from_specs(default_service_specs(), true).unwrap();
+        let (_, mut wdt_no) = execute_boot_sequence(&ops_no, &tl_no, &mut sup_no).unwrap();
+        if let Some(ctrl) = wdt_no.as_mut() {
+            ctrl.stop();
+        }
+        let pond_no = sup_no
+            .services
+            .iter()
+            .find(|s| s.spec.name == "zte-pond")
+            .unwrap();
+        let mini_no = sup_no
+            .services
+            .iter()
+            .find(|s| s.spec.name == "zte-miniolt")
+            .unwrap();
+        assert_eq!(pond_no.state, ServiceState::Unavailable);
+        assert_eq!(mini_no.state, ServiceState::Unavailable);
+        assert!(!ops_no
+            .events()
+            .iter()
+            .any(|e| e.op == "oneshot" && e.detail.contains("zte-pon")));
+
+        // Case 2: Full G100S/G100P PON + ZX279201 FTTR Mini-OLT hardware present
+        let dir_pon = temp_test_dir("with-pon");
+        fs::create_dir_all(dir_pon.join("dev")).unwrap();
+        fs::write(dir_pon.join("dev/zte-pon"), b"").unwrap();
+        fs::create_dir_all(dir_pon.join("sys/class/net/pon")).unwrap();
+        fs::create_dir_all(dir_pon.join("sys/bus/spi/drivers/zx279201")).unwrap();
+
+        let ops_yes = SimSysOps::new(dir_pon.clone(), false);
+        let tl_yes = BootTimeline::new("dry-run");
+        let mut sup_yes = Supervisor::from_specs(default_service_specs(), true).unwrap();
+        let (_, mut wdt_yes) = execute_boot_sequence(&ops_yes, &tl_yes, &mut sup_yes).unwrap();
+        if let Some(ctrl) = wdt_yes.as_mut() {
+            ctrl.stop();
+        }
+
+        let pond_yes = sup_yes
+            .services
+            .iter()
+            .find(|s| s.spec.name == "zte-pond")
+            .unwrap();
+        let mini_yes = sup_yes
+            .services
+            .iter()
+            .find(|s| s.spec.name == "zte-miniolt")
+            .unwrap();
+        assert_eq!(pond_yes.state, ServiceState::Running);
+        assert_eq!(mini_yes.state, ServiceState::Running);
+
+        let events = ops_yes.events();
+        assert!(events.iter().any(|e| e.op == "net_link_up" && e.detail == "pon"));
+        let oneshots: Vec<&str> = events
+            .iter()
+            .filter(|e| e.op == "oneshot")
+            .map(|e| e.detail.as_str())
+            .collect();
+        assert_eq!(
+            oneshots,
+            vec![
+                "/sbin/zwrt-core zwrt-wifid caldata-only",
+                "/sbin/zwrt-core zwrt-sandbox init-fortress",
+                "/sbin/zwrt-core zwrt-netd apply",
+                "/sbin/zwrt-core zwrt-fw apply",
+                "/sbin/zwrt-core zte-pon-calibrate",
+                "/sbin/zwrt-core zte-ponctl apply",
+            ]
+        );
+
+        let steps = tl_yes.steps();
+        let pon_cal_i = steps
+            .iter()
+            .position(|s| s.name == "init:pon-calibrate")
+            .unwrap();
+        let pon_apply_i = steps
+            .iter()
+            .position(|s| s.name == "init:pon-apply")
+            .unwrap();
+        let pond_i = steps
+            .iter()
+            .position(|s| s.name == "svc:daemon:zte-pond")
+            .unwrap();
+        let mini_i = steps
+            .iter()
+            .position(|s| s.name == "svc:daemon:zte-miniolt")
+            .unwrap();
+        assert!(pon_cal_i < pon_apply_i);
+        assert!(pon_apply_i < pond_i);
+        assert!(pond_i < mini_i);
+
+        let _ = fs::remove_dir_all(&dir_no_pon);
+        let _ = fs::remove_dir_all(&dir_pon);
+    }
+
+    #[test]
+    fn boot_path_normalization_includes_usr_sbin_and_is_inherited_by_children() {
+        let _guard = REAL_CHILD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(normalize_boot_path(None), DEFAULT_BOOT_PATH);
+        assert_eq!(normalize_boot_path(Some("")), DEFAULT_BOOT_PATH);
+        assert_eq!(
+            normalize_boot_path(Some("/sbin:/bin:/usr/bin")),
+            "/usr/sbin:/sbin:/usr/bin:/bin"
+        );
+        assert_eq!(
+            normalize_boot_path(Some("/opt/custom/bin:/bin")),
+            "/usr/sbin:/sbin:/usr/bin:/bin:/opt/custom/bin"
+        );
+
+        let dir = temp_test_dir("child-path");
+
+        // 1. Verify LiveSysOps::run_oneshot child inherits PATH starting with /usr/sbin:/sbin:/usr/bin:/bin
+        let oneshot_out = dir.join("oneshot_path.txt");
+        let oneshot_cmd = format!("printf '%s' \"$PATH\" > \"{}\"", oneshot_out.display());
+        let live_ops = LiveSysOps::new();
+        let rc = live_ops
+            .run_oneshot("/bin/sh", &["-c", &oneshot_cmd])
+            .expect("run_oneshot /bin/sh");
+        assert_eq!(rc, 0);
+        let oneshot_path = fs::read_to_string(&oneshot_out).expect("read oneshot PATH");
+        assert!(
+            oneshot_path.starts_with(DEFAULT_BOOT_PATH),
+            "unexpected oneshot PATH: {oneshot_path}"
+        );
+
+        // 2. Verify supervised child inherits PATH starting with /usr/sbin:/sbin:/usr/bin:/bin
+        let out_file = dir.join("child_path.txt");
+        let cmd_str = format!("printf '%s' \"$PATH\" > \"{}\"", out_file.display());
+        let mut spec = ServiceSpec::new(
+            "path-probe",
+            ServiceTier::CoreDaemon,
+            "/bin/sh",
+            &["-c", &cmd_str],
+            &[],
+        );
+        spec.respawn = false;
+        let mut sup = Supervisor::from_specs(vec![spec], false).unwrap();
+        sup.spawn_index(0, monotonic_ms()).expect("spawn path-probe");
+
+        let deadline = monotonic_ms() + 2_000;
+        while monotonic_ms() < deadline && sup.services[0].pid.is_some() {
+            sup.reap_once(monotonic_ms());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let child_path = fs::read_to_string(&out_file).expect("read child PATH");
+        assert!(
+            child_path.starts_with(DEFAULT_BOOT_PATH),
+            "unexpected child PATH: {child_path}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase1_sets_cpufreq_performance_governor_on_policy0_and_cpu0_fallback() {
+        // 1. Primary path: /sys/devices/system/cpu/cpufreq/policy0/scaling_governor
+        let dir_pol = temp_test_dir("cpufreq-pol0");
+        let pol_gov = dir_pol.join("sys/devices/system/cpu/cpufreq/policy0/scaling_governor");
+        fs::create_dir_all(pol_gov.parent().unwrap()).unwrap();
+        fs::write(&pol_gov, "userspace\n").unwrap();
+
+        let ops_pol = SimSysOps::new(dir_pol.clone(), false);
+        let tl_pol = BootTimeline::new("dry-run");
+        let mut sup_pol = Supervisor::from_specs(default_service_specs(), true).unwrap();
+        let (_, mut wdt_pol) = execute_boot_sequence(&ops_pol, &tl_pol, &mut sup_pol).unwrap();
+        if let Some(ctrl) = wdt_pol.as_mut() {
+            ctrl.stop();
+        }
+        assert_eq!(fs::read_to_string(&pol_gov).unwrap(), "performance\n");
+        let steps = tl_pol.steps();
+        let sysctl_i = steps
+            .iter()
+            .position(|s| s.name == "sysctl-tuning")
+            .unwrap();
+        let cpufreq_i = steps
+            .iter()
+            .position(|s| s.name == "cpufreq-performance")
+            .unwrap();
+        assert!(sysctl_i < cpufreq_i);
+        assert_eq!(steps[cpufreq_i].status, StepStatus::Ok);
+
+        // 2. Fallback path: /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
+        let dir_cpu0 = temp_test_dir("cpufreq-cpu0");
+        let cpu0_gov = dir_cpu0.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
+        fs::create_dir_all(cpu0_gov.parent().unwrap()).unwrap();
+        fs::write(&cpu0_gov, "userspace\n").unwrap();
+
+        let ops_cpu0 = SimSysOps::new(dir_cpu0.clone(), false);
+        let tl_cpu0 = BootTimeline::new("dry-run");
+        let mut sup_cpu0 = Supervisor::from_specs(default_service_specs(), true).unwrap();
+        let (_, mut wdt_cpu0) = execute_boot_sequence(&ops_cpu0, &tl_cpu0, &mut sup_cpu0).unwrap();
+        if let Some(ctrl) = wdt_cpu0.as_mut() {
+            ctrl.stop();
+        }
+        assert_eq!(fs::read_to_string(&cpu0_gov).unwrap(), "performance\n");
+        let step_cpu0 = tl_cpu0
+            .steps()
+            .into_iter()
+            .find(|s| s.name == "cpufreq-performance")
+            .unwrap();
+        assert_eq!(step_cpu0.status, StepStatus::Ok);
+
+        let _ = fs::remove_dir_all(&dir_pol);
+        let _ = fs::remove_dir_all(&dir_cpu0);
     }
 }

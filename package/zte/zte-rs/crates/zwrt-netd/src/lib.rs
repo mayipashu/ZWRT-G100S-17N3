@@ -9,32 +9,53 @@ pub mod multiwan;
 pub mod netlink;
 pub mod turbo;
 
-use crate::client::{PppoeSessionSpec, PppoeSupervisor};
-use crate::config::{load_config, NetConfig, WanProto, DEFAULT_STATE_PATH};
-use crate::multiwan::{flush_wanid_zcam, probe_target, MultiWanController};
-use crate::netlink::{format_mac, ioctl_ifindex, ipv4_broadcast, RtNetlinkSocket};
+use crate::client::{
+    sync_resolv_conf, PppoeSessionSpec, PppoeSupervisor, ALT_PPP_RESOLV_PATH,
+    DEFAULT_PPP_RESOLV_PATH, DEFAULT_SYS_RESOLV_PATH,
+};
+use crate::config::{
+    load_config, BridgeCfg, ConfigWatcher, NetConfig, WanCfg, WanProto, DEFAULT_CONFIG_PATH,
+    DEFAULT_STATE_PATH,
+};
+use crate::multiwan::{flush_wanid_zcam, probe_target, MultiWanController, WanHealthState};
+use crate::netlink::{
+    format_mac, ioctl_bridge_del_if, ioctl_ifindex, ipv4_broadcast, RtNetlinkSocket,
+};
 use crate::turbo::collect_turbo_snapshot;
+use std::collections::BTreeSet;
+use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 use zte_sys::json::JsonWriter;
-use zte_sys::libc_ffi::{signal, AF_INET, AF_INET6, SIGINT, SIGTERM};
+use zte_sys::libc_ffi::{signal, AF_INET, AF_INET6, SIGHUP, SIGINT, SIGTERM};
 use zte_sys::sysfs::resolve_path;
 
+pub const DEFAULT_ZWRT_CORE_BIN: &str = "/sbin/zwrt-core";
+
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
+static RELOAD_FLAG: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_stop_signal(_sig: std::os::raw::c_int) {
     STOP_FLAG.store(true, Ordering::SeqCst);
 }
 
+extern "C" fn handle_reload_signal(_sig: std::os::raw::c_int) {
+    RELOAD_FLAG.store(true, Ordering::SeqCst);
+}
+
 fn install_signal_handlers() {
     STOP_FLAG.store(false, Ordering::SeqCst);
-    let handler = handle_stop_signal as *const () as usize;
+    RELOAD_FLAG.store(false, Ordering::SeqCst);
+    let stop_handler = handle_stop_signal as *const () as usize;
+    let reload_handler = handle_reload_signal as *const () as usize;
     unsafe {
-        signal(SIGTERM, handler);
-        signal(SIGINT, handler);
+        signal(SIGTERM, stop_handler);
+        signal(SIGINT, stop_handler);
+        signal(SIGHUP, reload_handler);
     }
 }
 
@@ -90,7 +111,99 @@ impl ApplyReport {
     }
 }
 
-/// Apply declared topology (bridges, port enslavement, 802.1Q VLANs, links, IPs, routes, rules, turbo).
+/// A planned bridge port removal needed before configuring a WAN or VLAN on that port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeRemovalOp {
+    pub bridge: String,
+    pub device: String,
+}
+
+/// Collect unique base physical device names claimed by enabled `[wan.*]` sections
+/// (e.g. `lan1.41` -> `lan1`, `pon` -> `pon`).
+pub fn enabled_wan_base_devices(wans: &[WanCfg]) -> Vec<String> {
+    let mut out = Vec::new();
+    for wan in wans {
+        if !wan.enabled {
+            continue;
+        }
+        let base = wan.base_device();
+        if !base.is_empty() && !out.iter().any(|x| x == base) {
+            out.push(base.to_string());
+        }
+    }
+    out
+}
+
+/// Filter bridge ports to exclude any physical port currently claimed by an enabled `[wan.*]`.
+pub fn effective_bridge_ports(br: &BridgeCfg, wans: &[WanCfg]) -> Vec<String> {
+    let claimed: BTreeSet<String> = enabled_wan_base_devices(wans).into_iter().collect();
+    br.ports
+        .iter()
+        .filter(|p| !claimed.contains(p.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Plan explicit bridge port removals for every enabled `[wan.*]` base physical device
+/// (`lan1`..`lan5`, `pon`, etc.) that is present in declared bridges or live sysfs `brif/`.
+pub fn plan_wan_bridge_removals(
+    cfg: &NetConfig,
+    sys_root: Option<&Path>,
+) -> Vec<BridgeRemovalOp> {
+    let wan_bases = enabled_wan_base_devices(&cfg.wans);
+    if wan_bases.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ops: Vec<BridgeRemovalOp> = Vec::new();
+    let mut push_unique = |bridge: String, device: String| {
+        let op = BridgeRemovalOp { bridge, device };
+        if !ops.contains(&op) {
+            ops.push(op);
+        }
+    };
+
+    // 1. Any enabled WAN base device still listed in declared `[lan]` / bridge ports
+    for br in &cfg.bridges {
+        for base in &wan_bases {
+            if br.ports.iter().any(|p| p == base) {
+                push_unique(br.name.clone(), base.clone());
+            }
+        }
+    }
+
+    // 2. Any enabled WAN base device currently enslaved in live sysfs (`/sys/class/net/<br>/brif/<dev>`)
+    if let Some(root) = sys_root {
+        let net_dir = root.join("class/net");
+        if let Ok(entries) = fs::read_dir(&net_dir) {
+            let mut bridge_names: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let path = e.path();
+                    if path.join("brif").is_dir() {
+                        e.file_name().to_str().map(|s| s.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            bridge_names.sort();
+            for br_name in bridge_names {
+                let brif = net_dir.join(&br_name).join("brif");
+                for base in &wan_bases {
+                    if brif.join(base).exists() {
+                        push_unique(br_name.clone(), base.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    ops
+}
+
+/// Apply declared topology (WAN un-bridging, 802.1Q VLANs, bridges, port enslavement,
+/// links, IPs, routes, rules, turbo).
 pub fn apply_network_config(cfg: &NetConfig, dry_run: bool) -> ApplyReport {
     let mut report = ApplyReport {
         dry_run,
@@ -110,6 +223,62 @@ pub fn apply_network_config(cfg: &NetConfig, dry_run: bool) -> ApplyReport {
         }
     };
 
+    // 0. Un-bridge any enabled WAN base physical devices (`lan1`..`lan5`, `pon`, etc.)
+    //    BEFORE creating VLAN subinterfaces or bringing up WAN / PPPoE!
+    let sys_root = resolve_path("/sys");
+    let mut removals = plan_wan_bridge_removals(cfg, Some(&sys_root));
+    let wan_bases = enabled_wan_base_devices(&cfg.wans);
+
+    if let Some(ref mut sock) = nl {
+        if let Ok(links) = sock.dump_links() {
+            for base in &wan_bases {
+                if let Some(link) = links.iter().find(|l| &l.name == base) {
+                    if let Some(master_idx) = link.master_ifindex.filter(|&m| m > 0) {
+                        let master_name = links
+                            .iter()
+                            .find(|l| l.ifindex == master_idx)
+                            .map(|l| l.name.clone())
+                            .unwrap_or_else(|| "br-lan".to_string());
+                        let op = BridgeRemovalOp {
+                            bridge: master_name,
+                            device: base.clone(),
+                        };
+                        if !removals.contains(&op) {
+                            removals.push(op);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for op in &removals {
+        report
+            .actions
+            .push(format!("bridge delif {} dev {}", op.bridge, op.device));
+        if let Some(ref mut sock) = nl {
+            if let Ok(pidx) = ioctl_ifindex(&op.device) {
+                if let Err(nl_err) = sock.unslave_port(pidx as i32) {
+                    if let Err(io_err) = ioctl_bridge_del_if(&op.bridge, &op.device) {
+                        report.errors.push(format!(
+                            "delif {} from {}: netlink={nl_err}, ioctl={io_err}",
+                            op.device, op.bridge
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Ensure base physical WAN devices are administratively UP before VLAN creation / PPPoE dial
+    if let Some(ref mut sock) = nl {
+        for base in &wan_bases {
+            if let Ok(pidx) = ioctl_ifindex(base) {
+                let _ = sock.set_link(pidx as i32, Some(true), None, None);
+            }
+        }
+    }
+
     // 1. Create 802.1Q VLAN subinterfaces
     for vlan in &cfg.vlans {
         report.actions.push(format!(
@@ -119,6 +288,7 @@ pub fn apply_network_config(cfg: &NetConfig, dry_run: bool) -> ApplyReport {
         if let Some(ref mut sock) = nl {
             match ioctl_ifindex(&vlan.parent) {
                 Ok(pidx) => {
+                    let _ = sock.set_link(pidx as i32, Some(true), None, None);
                     if let Err(e) = sock.create_vlan(&vlan.name, pidx as i32, vlan.vlan_id) {
                         report
                             .errors
@@ -136,13 +306,14 @@ pub fn apply_network_config(cfg: &NetConfig, dry_run: bool) -> ApplyReport {
         }
     }
 
-    // 2. Create bridges, enslave ports, bring UP, assign IPv4/IPv6
+    // 2. Create bridges, enslave non-WAN ports, bring UP, assign IPv4/IPv6
     for br in &cfg.bridges {
+        let active_ports = effective_bridge_ports(br, &cfg.wans);
         report.actions.push(format!(
             "bridge create {} stp={} ports=[{}]",
             br.name,
             br.stp,
-            br.ports.join(",")
+            active_ports.join(",")
         ));
         if let Some(ref mut sock) = nl {
             if let Err(e) = sock.create_bridge(&br.name, br.stp) {
@@ -155,7 +326,7 @@ pub fn apply_network_config(cfg: &NetConfig, dry_run: bool) -> ApplyReport {
                     .push(format!("bridge {} ifindex lookup failed", br.name));
                 continue;
             };
-            for port in &br.ports {
+            for port in &active_ports {
                 match ioctl_ifindex(port) {
                     Ok(pidx) => {
                         if let Err(e) = sock.enslave_port(pidx as i32, br_idx as i32) {
@@ -509,8 +680,78 @@ fn cmd_flush_wan(
     0
 }
 
+fn spawn_pppoe_supervisors(cfg: &NetConfig) -> Vec<PppoeSupervisor> {
+    let mut sups = Vec::new();
+    for wan in &cfg.wans {
+        if wan.enabled && wan.proto == WanProto::Pppoe {
+            if let Some(ref user) = wan.pppoe_user {
+                if user.is_empty() {
+                    continue;
+                }
+                let pass = wan.pppoe_pass.clone().unwrap_or_default();
+                let mut sup = PppoeSupervisor::new(PppoeSessionSpec {
+                    wan_name: wan.name.clone(),
+                    ifname: wan.ifname.clone(),
+                    ppp_ifname: Some(wan.ppp_ifname()),
+                    unit: wan.wan_id,
+                    username: user.clone(),
+                    password: pass,
+                    service: wan.pppoe_service.clone(),
+                    mtu: wan.mtu.unwrap_or(1492),
+                });
+                let _ = sup.start();
+                sups.push(sup);
+            }
+        }
+    }
+    sups
+}
+
+fn sync_system_resolv_from_config(cfg: &NetConfig) {
+    let mut fallback_dns: Vec<String> = Vec::new();
+    for wan in &cfg.wans {
+        if !wan.enabled {
+            continue;
+        }
+        for d in &wan.dns {
+            if !fallback_dns.contains(d) {
+                fallback_dns.push(d.clone());
+            }
+        }
+    }
+    let ppp_paths = [
+        resolve_path(DEFAULT_PPP_RESOLV_PATH),
+        resolve_path(ALT_PPP_RESOLV_PATH),
+    ];
+    let target = resolve_path(DEFAULT_SYS_RESOLV_PATH);
+    let _ = sync_resolv_conf(&ppp_paths, &fallback_dns, &target);
+}
+
+fn trigger_fw_apply() {
+    let core_bin = resolve_path(DEFAULT_ZWRT_CORE_BIN);
+    if !core_bin.exists() {
+        return;
+    }
+    let _ = Command::new(&core_bin)
+        .args(["zwrt-fw", "apply"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn build_multiwan_controller(cfg: &NetConfig, override_interval_ms: Option<u64>) -> MultiWanController {
+    let mut mw_cfg = cfg.multiwan.clone();
+    if let Some(ms) = override_interval_ms {
+        mw_cfg.probe_interval_ms = ms.clamp(25, 10_000);
+    }
+    MultiWanController::new(mw_cfg, cfg.wans.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cmd_daemon(
-    cfg: &NetConfig,
+    initial_cfg: &NetConfig,
+    config_path: Option<&str>,
     state_path: &PathBuf,
     override_interval_ms: Option<u64>,
     once: bool,
@@ -519,50 +760,94 @@ fn cmd_daemon(
 ) -> i32 {
     install_signal_handlers();
 
-    let mut mw_cfg = cfg.multiwan.clone();
-    if let Some(ms) = override_interval_ms {
-        mw_cfg.probe_interval_ms = ms.clamp(25, 10_000);
-    }
-    let mut mw = MultiWanController::new(mw_cfg, cfg.wans.clone());
+    let mut cfg = initial_cfg.clone();
+    let watched_cfg_path = match config_path {
+        Some(p) => PathBuf::from(p),
+        None => resolve_path(DEFAULT_CONFIG_PATH),
+    };
+    let mut cfg_watcher = ConfigWatcher::new(watched_cfg_path, Duration::from_secs(1));
+    let mut ppp_resolv_watcher = ConfigWatcher::new(
+        resolve_path(DEFAULT_PPP_RESOLV_PATH),
+        Duration::from_secs(1),
+    );
+
+    let mut mw = build_multiwan_controller(&cfg, override_interval_ms);
     let mut pppoe_sups: Vec<PppoeSupervisor> = Vec::new();
+    let mut wan_was_up: Vec<bool> = vec![false; mw.wans.len()];
 
     if !once {
-        let _ = apply_network_config(cfg, false);
-        for (idx, wan) in cfg.wans.iter().enumerate() {
-            if wan.enabled && wan.proto == WanProto::Pppoe {
-                if let (Some(ref u), Some(ref p)) = (&wan.pppoe_user, &wan.pppoe_pass) {
-                    let mut sup = PppoeSupervisor::new(PppoeSessionSpec {
-                        ifname: wan.ifname.clone(),
-                        unit: idx as u32,
-                        username: u.clone(),
-                        password: p.clone(),
-                        service: wan.pppoe_service.clone(),
-                        mtu: wan.mtu.unwrap_or(1492),
-                    });
-                    let _ = sup.start();
-                    pppoe_sups.push(sup);
-                }
-            }
-        }
+        let _ = apply_network_config(&cfg, false);
+        pppoe_sups = spawn_pppoe_supervisors(&cfg);
+        sync_system_resolv_from_config(&cfg);
     }
 
-    let sleep_dur = Duration::from_millis(mw.cfg.probe_interval_ms);
     let mut cycle = 0u64;
     loop {
+        // Live reload on SIGHUP OR `/etc/zwrt/config.toml` mtime/content change (polled every 1s)
+        let sig_reload = RELOAD_FLAG.swap(false, Ordering::SeqCst);
+        let file_changed = !once && cfg_watcher.poll_changed();
+        if !once && (sig_reload || file_changed) {
+            if sig_reload {
+                let _ = cfg_watcher.check_now();
+            }
+            eprintln!(
+                "zwrt-netd: reloading configuration from {} (sighup={}, file_changed={})",
+                cfg_watcher.path().display(),
+                sig_reload,
+                file_changed
+            );
+            for sup in &mut pppoe_sups {
+                sup.stop();
+            }
+            pppoe_sups.clear();
+
+            cfg = load_config(config_path);
+            let _ = apply_network_config(&cfg, false);
+            mw = build_multiwan_controller(&cfg, override_interval_ms);
+            wan_was_up = vec![false; mw.wans.len()];
+            pppoe_sups = spawn_pppoe_supervisors(&cfg);
+            sync_system_resolv_from_config(&cfg);
+            trigger_fw_apply();
+        }
+
+        let mut wan_transitioned_up = false;
+        if let Ok(mut nl) = RtNetlinkSocket::open() {
+            let newly_ip = mw.sync_live_wan_addrs(&mut nl);
+            if !newly_ip.is_empty() {
+                wan_transitioned_up = true;
+            }
+        }
+
         let _ = mw.probe_all_once(!once);
+
+        for (idx, w) in mw.wans.iter().enumerate() {
+            let is_up = w.cfg.enabled && (w.state == WanHealthState::Up || w.ipv4.is_some());
+            if let Some(prev) = wan_was_up.get_mut(idx) {
+                if is_up && !*prev {
+                    wan_transitioned_up = true;
+                }
+                *prev = is_up;
+            }
+        }
+
         if let Ok(mut nl) = RtNetlinkSocket::open() {
             let _ = mw.apply_routes(&mut nl);
         }
         let _ = mw.write_state_atomic(state_path);
+
+        if !once && (wan_transitioned_up || ppp_resolv_watcher.poll_changed()) {
+            sync_system_resolv_from_config(&cfg);
+        }
+        if !once && wan_transitioned_up {
+            trigger_fw_apply();
+        }
 
         // Refresh TUN-XDP turbo alignment every ~10 seconds (or on single-shot cycle)
         if cycle % 64 == 0 {
             let _ = collect_turbo_snapshot(&cfg.turbo, !once);
         }
         for sup in &mut pppoe_sups {
-            if !sup.is_running() {
-                let _ = sup.start();
-            }
+            let _ = sup.poll();
         }
 
         if once {
@@ -581,7 +866,7 @@ fn cmd_daemon(
         if STOP_FLAG.load(Ordering::SeqCst) {
             break;
         }
-        thread::sleep(sleep_dur);
+        thread::sleep(Duration::from_millis(mw.cfg.probe_interval_ms));
     }
 
     for sup in &mut pppoe_sups {
@@ -662,7 +947,15 @@ pub fn run_cli_with_io(args: &[String], out: &mut dyn Write, err: &mut dyn Write
     };
 
     match sub {
-        "daemon" => cmd_daemon(&cfg, &resolved_state, interval_ms, once, json_mode, out),
+        "daemon" => cmd_daemon(
+            &cfg,
+            config_path.as_deref(),
+            &resolved_state,
+            interval_ms,
+            once,
+            json_mode,
+            out,
+        ),
         "apply" => {
             let report = apply_network_config(&cfg, dry_run);
             if json_mode {
@@ -1046,7 +1339,9 @@ mod tests {
         assert_eq!(pads_dec.session_id, 0x042a);
 
         let spec = PppoeSessionSpec {
+            wan_name: "wan0".to_string(),
             ifname: "pon.41".to_string(),
+            ppp_ifname: Some("pppoe-wan".to_string()),
             unit: 0,
             username: "user@isp".to_string(),
             password: "secret".to_string(),
@@ -1056,7 +1351,16 @@ mod tests {
         let args = spec.build_pppd_args();
         assert!(args.contains(&"nic-pon.41".to_string()));
         assert!(args.contains(&"1492".to_string()));
+        assert!(args.contains(&"defaultroute".to_string()));
+        assert!(args.contains(&"usepeerdns".to_string()));
+        assert!(args.contains(&"persist".to_string()));
+        assert!(args.contains(&"maxfail".to_string()));
+        assert!(args.contains(&"lcp-echo-interval".to_string()));
+        assert!(args.contains(&"10".to_string()));
+        assert!(args.contains(&"lcp-echo-failure".to_string()));
+        assert!(args.contains(&"3".to_string()));
         assert!(args.contains(&"rp_pppoe_service".to_string()));
+        assert!(!args.contains(&"nodefaultroute".to_string()));
     }
 
     #[test]
@@ -1522,5 +1826,308 @@ failover_threshold = 2
         let cfg2 = parse_toml_config(no_cidr);
         assert_eq!(cfg2.bridges[0].ipv4, Some(Ipv4Addr::new(10, 10, 0, 1)));
         assert_eq!(cfg2.bridges[0].prefix_v4, 16);
+    }
+
+    #[test]
+    fn pppoe_config_parsing_username_password_vlan_id_service_and_device() {
+        let toml = r#"
+[lan]
+bridge = "br-lan"
+ports = ["lan1", "lan2", "lan3", "lan4", "lan5"]
+cidr = "192.168.1.1/24"
+
+[wan.wan0]
+enabled = true
+device = "lan1"
+proto = "pppoe"
+vlan_id = 41
+username = "02188886666@163.gd"
+password = "P@ss#\"word\\1"
+service = "chinanet"
+mtu = 1492
+wanid = 0
+
+[wan.wan1]
+enabled = true
+device = "lan5"
+proto = "pppoe"
+vlan_id = "100"
+username = "cu_broadband"
+password = 'raw#pass\literal'
+service = "unicom"
+wanid = 1
+"#;
+        let cfg = parse_toml_config(toml);
+        assert_eq!(cfg.wans.len(), 2);
+
+        let w0 = &cfg.wans[0];
+        assert_eq!(w0.name, "wan0");
+        assert_eq!(w0.proto, WanProto::Pppoe);
+        assert_eq!(w0.ifname, "lan1.41");
+        assert_eq!(w0.base_device(), "lan1");
+        assert_eq!(w0.vlan_id, Some(41));
+        assert_eq!(w0.ppp_ifname(), "pppoe-wan");
+        assert_eq!(w0.l3_ifname(), "pppoe-wan");
+        assert_eq!(w0.pppoe_user.as_deref(), Some("02188886666@163.gd"));
+        assert_eq!(w0.pppoe_pass.as_deref(), Some("P@ss#\"word\\1"));
+        assert_eq!(w0.pppoe_service.as_deref(), Some("chinanet"));
+        assert_eq!(w0.mtu, Some(1492));
+
+        let w1 = &cfg.wans[1];
+        assert_eq!(w1.name, "wan1");
+        assert_eq!(w1.proto, WanProto::Pppoe);
+        assert_eq!(w1.ifname, "lan5.100");
+        assert_eq!(w1.base_device(), "lan5");
+        assert_eq!(w1.vlan_id, Some(100));
+        assert_eq!(w1.ppp_ifname(), "pppoe-wan1");
+        assert_eq!(w1.pppoe_user.as_deref(), Some("cu_broadband"));
+        assert_eq!(w1.pppoe_pass.as_deref(), Some("raw#pass\\literal"));
+        assert_eq!(w1.pppoe_service.as_deref(), Some("unicom"));
+
+        assert_eq!(cfg.vlans.len(), 2);
+        assert_eq!(cfg.vlans[0].parent, "lan1");
+        assert_eq!(cfg.vlans[0].vlan_id, 41);
+        assert_eq!(cfg.vlans[1].parent, "lan5");
+        assert_eq!(cfg.vlans[1].vlan_id, 100);
+
+        // vlan_id = 0 must mean untagged base device with no VLAN subinterface
+        let untagged = "[wan.wan0]\nenabled = true\ndevice = \"lan1\"\nproto = \"pppoe\"\nvlan_id = 0\nusername = \"u\"\npassword = \"p\"\n";
+        let cfg_u = parse_toml_config(untagged);
+        assert_eq!(cfg_u.wans[0].ifname, "lan1");
+        assert_eq!(cfg_u.wans[0].vlan_id, None);
+        assert!(cfg_u.vlans.is_empty());
+    }
+
+    #[test]
+    fn wan_bridge_removal_planning_apply_order_and_netlink_unslave() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let root = make_temp_sysroot("br_delif");
+        // Simulate live br-lan having lan1 (enabled WAN) + lan2 (LAN) + lan5 (disabled WAN) enslaved
+        fs::create_dir_all(root.join("sys/class/net/br-lan/brif/lan1")).unwrap();
+        fs::create_dir_all(root.join("sys/class/net/br-lan/brif/lan2")).unwrap();
+        fs::create_dir_all(root.join("sys/class/net/br-lan/brif/lan5")).unwrap();
+        std::env::set_var("ZTE_SYSROOT", &root);
+
+        let toml = r#"
+[lan]
+bridge = "br-lan"
+ports = ["lan1", "lan2", "lan3", "lan4", "lan5"]
+cidr = "192.168.1.1/24"
+
+[wan.wan0]
+enabled = true
+device = "lan1"
+vlan_id = 41
+proto = "pppoe"
+username = "test@isp"
+password = "secret"
+
+[wan.wan1]
+enabled = false
+device = "lan5"
+proto = "dhcp"
+"#;
+        let cfg = parse_toml_config(toml);
+
+        // 1. Bridge removal planner MUST remove enabled lan1, NOT disabled lan5 or LAN port lan2
+        let ops = plan_wan_bridge_removals(&cfg, Some(&root.join("sys")));
+        assert_eq!(
+            ops,
+            vec![BridgeRemovalOp {
+                bridge: "br-lan".to_string(),
+                device: "lan1".to_string(),
+            }]
+        );
+
+        // 2. Effective br-lan ports MUST exclude lan1 so bridge apply never re-enslaves it
+        let eff_ports = effective_bridge_ports(&cfg.bridges[0], &cfg.wans);
+        assert_eq!(eff_ports, vec!["lan2", "lan3", "lan4", "lan5"]);
+
+        // 3. Dry-run apply MUST execute `bridge delif br-lan dev lan1` BEFORE `vlan create lan1.41` and `wan wan0`
+        let rep = apply_network_config(&cfg, true);
+        let delif_pos = rep
+            .actions
+            .iter()
+            .position(|a| a == "bridge delif br-lan dev lan1")
+            .expect("must plan bridge delif br-lan dev lan1");
+        let vlan_pos = rep
+            .actions
+            .iter()
+            .position(|a| a.starts_with("vlan create lan1.41"))
+            .expect("must plan vlan create lan1.41");
+        let bridge_pos = rep
+            .actions
+            .iter()
+            .position(|a| a.starts_with("bridge create br-lan"))
+            .expect("must plan bridge create br-lan");
+        let wan_pos = rep
+            .actions
+            .iter()
+            .position(|a| a.starts_with("wan wan0 dev=lan1.41"))
+            .expect("must plan wan wan0");
+        assert!(delif_pos < vlan_pos, "delif must precede VLAN creation");
+        assert!(delif_pos < wan_pos, "delif must precede WAN activation");
+        assert!(
+            rep.actions[bridge_pos].contains("ports=[lan2,lan3,lan4,lan5]"),
+            "br-lan must exclude WAN port lan1: {}",
+            rep.actions[bridge_pos]
+        );
+
+        // 4. Verify RTNETLINK build_unslave_port encodes RTM_SETLINK with IFLA_MASTER=0
+        let msg = crate::netlink::build_unslave_port(42, 7);
+        let (hdr, payload) = NlMsgIter::new(&msg).next().unwrap();
+        assert_eq!(hdr.nlmsg_type, RTM_SETLINK);
+        let master = NlAttrIter::new(&payload[16..])
+            .find(|(t, _)| *t == IFLA_MASTER)
+            .unwrap()
+            .1;
+        assert_eq!(i32::from_ne_bytes([master[0], master[1], master[2], master[3]]), 0);
+
+        std::env::remove_var("ZTE_SYSROOT");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pppd_supervisor_dev_ppp_check_mock_launch_and_resolv_conf_sync() {
+        let root = make_temp_sysroot("pppd_sup");
+        let spec = PppoeSessionSpec {
+            wan_name: "wan0".to_string(),
+            ifname: "lan1.41".to_string(),
+            ppp_ifname: Some("pppoe-wan".to_string()),
+            unit: 0,
+            username: "fiber@isp".to_string(),
+            password: "pw".to_string(),
+            service: None,
+            mtu: 1492,
+        };
+
+        // 1. Missing /dev/ppp check returns NotFound and logs clear diagnostic
+        let missing_log = root.join("ppp-missing.log");
+        let mut missing_sup = PppoeSupervisor::new(spec.clone())
+            .with_log_path(missing_log.clone())
+            .with_dev_ppp_path(root.join("no-such-dev-ppp"));
+        let err = missing_sup.start().expect_err("missing /dev/ppp must error");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let missing_txt = fs::read_to_string(&missing_log).unwrap();
+        assert!(missing_txt.contains("missing"));
+
+        // 2. Mock pppd script verifies full CLI args, log capture, and graceful SIGTERM stop
+        let fake_dev_ppp = root.join("dev-ppp");
+        fs::write(&fake_dev_ppp, "").unwrap();
+        let argv_dump = root.join("pppd-argv.txt");
+        let mock_pppd = root.join("mock-pppd.sh");
+        let ppp_log = root.join("ppp-wan0.log");
+        fs::write(
+            &mock_pppd,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\necho \"pppd-started-ok\"\ntrap 'echo pppd-padt-sigterm; exit 0' TERM\nwhile true; do sleep 1; done\n",
+                argv_dump.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&mock_pppd, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut sup = PppoeSupervisor::new(spec)
+            .with_pppd_bin(mock_pppd)
+            .with_dev_ppp_path(fake_dev_ppp)
+            .with_log_path(ppp_log.clone())
+            .with_backoff_bounds(20, 100);
+        assert!(sup.start().is_ok());
+        assert!(sup.is_running());
+
+        // Wait for mock pppd to write argv & stdout
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(25));
+            if argv_dump.exists() {
+                break;
+            }
+        }
+        let argv_txt = fs::read_to_string(&argv_dump).unwrap();
+        assert!(argv_txt.contains("nic-lan1.41"));
+        assert!(argv_txt.contains("defaultroute"));
+        assert!(argv_txt.contains("usepeerdns"));
+        assert!(argv_txt.contains("persist"));
+        assert!(argv_txt.contains("lcp-echo-interval\n10"));
+        assert!(argv_txt.contains("lcp-echo-failure\n3"));
+        assert!(argv_txt.contains(&ppp_log.to_string_lossy().into_owned()));
+
+        sup.stop();
+        assert!(!sup.is_running());
+        let log_txt = fs::read_to_string(&ppp_log).unwrap();
+        assert!(log_txt.contains("pppd-started-ok"));
+        assert!(log_txt.contains("pppd-padt-sigterm"));
+
+        // 3. DNS sync merges /etc/ppp/resolv.conf + WAN fallback DNS into /etc/resolv.conf idempotently
+        let ppp_resolv = root.join("etc/ppp/resolv.conf");
+        fs::create_dir_all(ppp_resolv.parent().unwrap()).unwrap();
+        fs::write(
+            &ppp_resolv,
+            "nameserver 202.96.209.133\nnameserver 202.96.209.5\n",
+        )
+        .unwrap();
+        let sys_resolv = root.join("etc/resolv.conf");
+        let (changed1, servers1) = sync_resolv_conf(
+            &[ppp_resolv.clone()],
+            &["223.5.5.5".to_string(), "202.96.209.5".to_string()],
+            &sys_resolv,
+        )
+        .unwrap();
+        assert!(changed1);
+        assert_eq!(servers1, vec!["202.96.209.133", "202.96.209.5", "223.5.5.5"]);
+        let resolv_txt = fs::read_to_string(&sys_resolv).unwrap();
+        assert!(resolv_txt.contains("nameserver 202.96.209.133\n"));
+        assert!(resolv_txt.contains("nameserver 223.5.5.5\n"));
+
+        // Second sync with identical inputs MUST be a no-op (`changed == false`)
+        let (changed2, _) = sync_resolv_conf(
+            &[ppp_resolv],
+            &["223.5.5.5".to_string()],
+            &sys_resolv,
+        )
+        .unwrap();
+        assert!(!changed2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_watcher_detects_mtime_and_content_reload_and_sighup() {
+        let root = make_temp_sysroot("watcher");
+        let cfg_file = root.join("config.toml");
+        fs::write(
+            &cfg_file,
+            "[wan.wan0]\nenabled = true\ndevice = \"pon\"\nproto = \"dhcp\"\n",
+        )
+        .unwrap();
+
+        let mut watcher = ConfigWatcher::new(cfg_file.clone(), Duration::from_millis(25));
+        assert!(!watcher.check_now());
+        assert!(!watcher.poll_changed());
+
+        // Modify config.toml (simulating Cockpit PPPoE save)
+        thread::sleep(Duration::from_millis(30));
+        fs::write(
+            &cfg_file,
+            "[wan.wan0]\nenabled = true\ndevice = \"lan1\"\nproto = \"pppoe\"\nvlan_id = 41\nusername = \"a@b\"\npassword = \"pw\"\n",
+        )
+        .unwrap();
+
+        assert!(
+            watcher.poll_changed(),
+            "ConfigWatcher must detect updated config.toml after poll interval"
+        );
+        // Immediate re-poll without further changes returns false
+        assert!(!watcher.check_now());
+
+        // Verify SIGHUP signal handler sets RELOAD_FLAG
+        RELOAD_FLAG.store(false, Ordering::SeqCst);
+        handle_reload_signal(SIGHUP);
+        assert!(RELOAD_FLAG.swap(false, Ordering::SeqCst));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

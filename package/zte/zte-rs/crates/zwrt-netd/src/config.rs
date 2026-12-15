@@ -7,6 +7,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 use zte_sys::sysfs::resolve_path;
 use zte_sys::uci::UciPackage;
 
@@ -66,7 +68,7 @@ impl WanProto {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BridgeCfg {
     pub name: String,
     pub ports: Vec<String>,
@@ -78,7 +80,7 @@ pub struct BridgeCfg {
     pub stp: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VlanCfg {
     pub name: String,
     pub parent: String,
@@ -86,10 +88,24 @@ pub struct VlanCfg {
     pub mtu: Option<u32>,
 }
 
-#[derive(Clone, Debug)]
+/// Extract the base physical netdev name from a WAN interface name
+/// (e.g. `"lan1.41"` -> `"lan1"`, `"pon.41"` -> `"pon"`, `"eth0.100"` -> `"eth0"`, `"lan5"` -> `"lan5"`).
+pub fn wan_base_device(ifname: &str) -> &str {
+    if !ifname.contains('-') {
+        if let Some((base, vid)) = ifname.rsplit_once('.') {
+            if !base.is_empty() && !vid.is_empty() && vid.bytes().all(|b| b.is_ascii_digit()) {
+                return base;
+            }
+        }
+    }
+    ifname
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WanCfg {
     pub name: String,
     pub ifname: String,
+    pub vlan_id: Option<u16>,
     pub wan_id: u32,
     pub proto: WanProto,
     pub table_id: u32,
@@ -112,10 +128,40 @@ pub struct WanCfg {
 }
 
 impl WanCfg {
+    /// Base physical netdev (`lan1.41` -> `lan1`, `pon` -> `pon`).
+    pub fn base_device(&self) -> &str {
+        wan_base_device(&self.ifname)
+    }
+
+    /// Logical PPP interface name created by `pppd` for this WAN (`pppoe-wan` for unit 0,
+    /// `pppoe-<name>` or `ppp<wan_id>` for additional WANs).
+    pub fn ppp_ifname(&self) -> String {
+        if self.wan_id == 0 {
+            "pppoe-wan".to_string()
+        } else {
+            let cand = format!("pppoe-{}", self.name);
+            if cand.len() <= 15 {
+                cand
+            } else {
+                format!("ppp{}", self.wan_id)
+            }
+        }
+    }
+
+    /// Effective L3 interface for routing & probing (`ppp_ifname()` for PPPoE, `ifname` otherwise).
+    pub fn l3_ifname(&self) -> String {
+        if self.proto == WanProto::Pppoe {
+            self.ppp_ifname()
+        } else {
+            self.ifname.clone()
+        }
+    }
+
     pub fn default_primary() -> Self {
         Self {
             name: "wan0".to_string(),
             ifname: "pon".to_string(),
+            vlan_id: None,
             wan_id: 0,
             proto: WanProto::Dhcp,
             table_id: 100,
@@ -142,6 +188,7 @@ impl WanCfg {
         Self {
             name: "wan1".to_string(),
             ifname: "lan1".to_string(),
+            vlan_id: None,
             wan_id: 1,
             proto: WanProto::Dhcp,
             table_id: 101,
@@ -165,7 +212,7 @@ impl WanCfg {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MultiWanCfg {
     pub mode: MultiWanMode,
     pub probe_interval_ms: u64,
@@ -187,7 +234,7 @@ impl Default for MultiWanCfg {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurboCfg {
     pub enabled: bool,
     pub auto_discover: bool,
@@ -216,7 +263,7 @@ impl Default for TurboCfg {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetConfig {
     pub bridges: Vec<BridgeCfg>,
     pub vlans: Vec<VlanCfg>,
@@ -401,25 +448,25 @@ pub fn parse_toml_config(text: &str) -> NetConfig {
             let wan_id = kv
                 .get("wan_id")
                 .or_else(|| kv.get("wanid"))
-                .and_then(|v| v.parse::<u32>().ok())
+                .and_then(|v| unquote(v).parse::<u32>().ok())
                 .unwrap_or(idx);
             let table_id = kv
                 .get("table")
                 .or_else(|| kv.get("table_id"))
-                .and_then(|v| v.parse::<u32>().ok())
+                .and_then(|v| unquote(v).parse::<u32>().ok())
                 .unwrap_or(100 + idx);
             let metric = kv
                 .get("metric")
-                .and_then(|v| v.parse::<u32>().ok())
+                .and_then(|v| unquote(v).parse::<u32>().ok())
                 .unwrap_or(10 + idx * 10);
             let weight = kv
                 .get("weight")
-                .and_then(|v| v.parse::<u8>().ok())
+                .and_then(|v| unquote(v).parse::<u8>().ok())
                 .unwrap_or(10)
                 .max(1);
             let priority = kv
                 .get("priority")
-                .and_then(|v| v.parse::<u32>().ok())
+                .and_then(|v| unquote(v).parse::<u32>().ok())
                 .unwrap_or(100 + idx);
             let wan_mask_pfx = kv
                 .get("netmask")
@@ -455,20 +502,23 @@ pub fn parse_toml_config(text: &str) -> NetConfig {
                 .map(|v| parse_str_array(v))
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| vec!["223.5.5.5:53".to_string(), "119.29.29.29:53".to_string()]);
-            let mtu = kv.get("mtu").and_then(|v| v.parse::<u32>().ok());
+            let mtu = kv.get("mtu").and_then(|v| unquote(v).parse::<u32>().ok());
             let fwmark = kv.get("fwmark").and_then(|v| parse_u32_hex_or_dec(v));
             let enabled = kv
                 .get("enabled")
                 .and_then(|v| parse_bool(v))
                 .unwrap_or(true);
 
-            // Honor explicit `[wan.*] vlan_id` or dotted `<parent>.<vid>` subinterface
+            // Honor explicit `[wan.*] vlan_id` (int or quoted string; 0/empty = untagged)
+            // or dotted `<parent>.<vid>` subinterface
             let mut ifname = raw_ifname;
+            let mut resolved_vlan_id: Option<u16> = None;
             if let Some(vid) = kv
                 .get("vlan_id")
-                .and_then(|v| v.parse::<u16>().ok())
+                .and_then(|v| unquote(v).parse::<u16>().ok())
                 .filter(|&v| (1..=4094).contains(&v))
             {
+                resolved_vlan_id = Some(vid);
                 let expected_suffix = format!(".{vid}");
                 let (parent, subif) = if ifname.ends_with(&expected_suffix) {
                     let p = ifname
@@ -492,15 +542,16 @@ pub fn parse_toml_config(text: &str) -> NetConfig {
                 ifname = subif;
             } else if let Some((parent, vid_str)) = ifname.split_once('.') {
                 if let Ok(vid) = vid_str.parse::<u16>() {
-                    if (1..=4094).contains(&vid)
-                        && !cfg.vlans.iter().any(|v| v.name == ifname)
-                    {
-                        cfg.vlans.push(VlanCfg {
-                            name: ifname.clone(),
-                            parent: parent.to_string(),
-                            vlan_id: vid,
-                            mtu,
-                        });
+                    if (1..=4094).contains(&vid) {
+                        resolved_vlan_id = Some(vid);
+                        if !cfg.vlans.iter().any(|v| v.name == ifname) {
+                            cfg.vlans.push(VlanCfg {
+                                name: ifname.clone(),
+                                parent: parent.to_string(),
+                                vlan_id: vid,
+                                mtu,
+                            });
+                        }
                     }
                 }
             }
@@ -539,6 +590,7 @@ pub fn parse_toml_config(text: &str) -> NetConfig {
             parsed_wans.push(WanCfg {
                 name: wname.to_string(),
                 ifname,
+                vlan_id: resolved_vlan_id,
                 wan_id,
                 proto,
                 table_id,
@@ -686,9 +738,14 @@ pub fn from_uci_network(pkg: &UciPackage) -> NetConfig {
             .and_then(|m| m.parse::<Ipv4Addr>().ok())
             .map(|m| u32::from(m).count_ones() as u8)
             .unwrap_or(24);
+        let uci_vlan_id = ifname
+            .split_once('.')
+            .and_then(|(_, vid)| vid.parse::<u16>().ok())
+            .filter(|&v| (1..=4094).contains(&v));
         wans.push(WanCfg {
             name: name.to_string(),
             ifname,
+            vlan_id: uci_vlan_id,
             wan_id: idx,
             proto,
             table_id: 100 + idx,
@@ -719,9 +776,15 @@ pub fn from_uci_network(pkg: &UciPackage) -> NetConfig {
 fn strip_toml_comment(line: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
+    let mut escaped = false;
     let bytes = line.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match b {
+            b'\\' if in_double => escaped = true,
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single => in_double = !in_double,
             b'#' if !in_single && !in_double => return &line[..i],
@@ -733,10 +796,35 @@ fn strip_toml_comment(line: &str) -> &str {
 
 fn unquote(s: &str) -> String {
     let t = s.trim();
-    if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
-        if t.len() >= 2 {
-            return t[1..t.len() - 1].to_string();
+    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        return t[1..t.len() - 1].to_string();
+    }
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        let inner = &t[1..t.len() - 1];
+        if !inner.contains('\\') {
+            return inner.to_string();
         }
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
     }
     t.to_string()
 }
@@ -809,5 +897,86 @@ pub fn parse_cidr_v6(s: &str, default_pfx: u8) -> Option<(Ipv6Addr, u8)> {
     } else {
         let ip = s.trim().parse::<Ipv6Addr>().ok()?;
         Some((ip, default_pfx))
+    }
+}
+
+// ============================================================================
+// Live `/etc/zwrt/config.toml` mtime + content watcher (1s poll in daemon)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub modified: Option<SystemTime>,
+    pub len: u64,
+    pub content_hash: u64,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+pub fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok();
+    let len = meta.len();
+    let content_hash = fs::read(path).map(|b| fnv1a_64(&b)).unwrap_or(0);
+    Some(FileStamp {
+        modified,
+        len,
+        content_hash,
+    })
+}
+
+/// Polls `/etc/zwrt/config.toml` mtime, length, and content hash at a bounded interval (default 1s)
+/// so edits committed from Cockpit trigger immediate live reload in `zwrt-netd daemon`.
+pub struct ConfigWatcher {
+    path: PathBuf,
+    last_stamp: Option<FileStamp>,
+    last_checked: Instant,
+    poll_interval: Duration,
+}
+
+impl ConfigWatcher {
+    pub fn new(path: PathBuf, poll_interval: Duration) -> Self {
+        let last_stamp = read_file_stamp(&path);
+        Self {
+            path,
+            last_stamp,
+            last_checked: Instant::now(),
+            poll_interval,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn last_stamp(&self) -> Option<&FileStamp> {
+        self.last_stamp.as_ref()
+    }
+
+    /// Check immediately without waiting for `poll_interval`; returns `true` iff file changed.
+    pub fn check_now(&mut self) -> bool {
+        self.last_checked = Instant::now();
+        let current = read_file_stamp(&self.path);
+        if current != self.last_stamp {
+            self.last_stamp = current;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Throttled check respecting `poll_interval` (e.g. 1 second in the 150ms daemon loop).
+    pub fn poll_changed(&mut self) -> bool {
+        if self.last_checked.elapsed() < self.poll_interval {
+            return false;
+        }
+        self.check_now()
     }
 }

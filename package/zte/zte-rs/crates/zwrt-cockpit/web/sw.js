@@ -1,7 +1,7 @@
 /* ZWRT-OS 2.0 Cockpit Service Worker (Zero-Dep Offline Shell) */
 'use strict';
 
-const CACHE_NAME = 'zwrt-cockpit-v2.0.0';
+const CACHE_NAME = 'zwrt-cockpit-v2.0.2';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -57,17 +57,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static shell assets: stale-while-revalidate for instant launch + ETag freshness
+  // Static shell assets: network-first so firmware upgrades show immediately
   event.respondWith(
-    caches.match(req).then((cached) => {
-      const net = fetch(req).then((res) => {
-        if (res && res.ok && res.type === 'basic') {
-          const clone = res.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});
-        }
-        return res;
-      }).catch(() => cached);
-      return cached || net;
-    })
+    fetch(req).then((res) => {
+      if (res && res.ok && res.type === 'basic') {
+        const clone = res.clone();
+        caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});
+      }
+      return res;
+    }).catch(() => caches.match(req))
   );
 });

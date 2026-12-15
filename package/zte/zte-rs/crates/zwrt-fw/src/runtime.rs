@@ -54,9 +54,30 @@ impl ApplyReport {
     }
 }
 
+/// Candidate absolute paths searched before falling back to `"nft"` in `PATH`.
+pub const NFT_CANDIDATE_PATHS: &[&str] = &["/usr/sbin/nft", "/sbin/nft"];
+
+/// Resolve the `nft` executable path, preferring `/usr/sbin/nft`, then `/sbin/nft`,
+/// and finally falling back to `"nft"` via `PATH` lookup.
+pub fn resolve_nft_binary() -> std::path::PathBuf {
+    resolve_nft_binary_from_candidates(NFT_CANDIDATE_PATHS)
+}
+
+/// Testable helper resolving the first existing file from `candidates`, or `"nft"`.
+pub fn resolve_nft_binary_from_candidates(candidates: &[&str]) -> std::path::PathBuf {
+    for &cand in candidates {
+        let p = Path::new(cand);
+        if p.is_file() {
+            return p.to_path_buf();
+        }
+    }
+    std::path::PathBuf::from("nft")
+}
+
 /// Run `nft` with given args and optional stdin payload.
 pub fn run_nft(args: &[&str], stdin_payload: Option<&str>) -> Result<String, String> {
-    let mut cmd = Command::new("nft");
+    let nft_bin = resolve_nft_binary();
+    let mut cmd = Command::new(&nft_bin);
     cmd.args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -68,7 +89,7 @@ pub fn run_nft(args: &[&str], stdin_payload: Option<&str>) -> Result<String, Str
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("failed to spawn nft: {e}"))?;
+        .map_err(|e| format!("failed to spawn {}: {e}", nft_bin.display()))?;
 
     if let Some(data) = stdin_payload {
         if let Some(mut stdin) = child.stdin.take() {

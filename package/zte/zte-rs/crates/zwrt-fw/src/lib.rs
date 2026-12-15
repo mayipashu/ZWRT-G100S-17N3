@@ -22,7 +22,8 @@ pub use discover::{
 };
 pub use parser::{parse_nft_table_list, FlowtableStatus, LiveQuarantineItem, LiveTableStatus};
 pub use runtime::{
-    apply_firewall, quarantine_addr, query_live_status, unquarantine_addr, ApplyReport,
+    apply_firewall, quarantine_addr, query_live_status, resolve_nft_binary,
+    resolve_nft_binary_from_candidates, unquarantine_addr, ApplyReport, NFT_CANDIDATE_PATHS,
 };
 
 #[cfg(test)]
@@ -593,5 +594,63 @@ dmz_host = "192.168.1.188"
         let bad_dmz = "[firewall]\ndmz_host = \"not-an-ip\"\n";
         let cfg_bad = FirewallConfig::from_toml(bad_dmz).unwrap();
         assert!(cfg_bad.validate().is_err());
+    }
+
+    #[test]
+    fn resolves_nft_binary_preferring_usr_sbin_then_sbin_then_path() {
+        assert_eq!(NFT_CANDIDATE_PATHS, &["/usr/sbin/nft", "/sbin/nft"]);
+
+        let tmp = temp_dir("nft-bin");
+        let usr_sbin_nft = tmp.join("usr/sbin/nft");
+        let sbin_nft = tmp.join("sbin/nft");
+        fs::create_dir_all(usr_sbin_nft.parent().unwrap()).unwrap();
+        fs::create_dir_all(sbin_nft.parent().unwrap()).unwrap();
+
+        let usr_str = usr_sbin_nft.to_string_lossy().into_owned();
+        let sbin_str = sbin_nft.to_string_lossy().into_owned();
+
+        // Neither exists -> fallback to "nft" in PATH
+        assert_eq!(
+            resolve_nft_binary_from_candidates(&[usr_str.as_str(), sbin_str.as_str()]),
+            PathBuf::from("nft")
+        );
+
+        // Only /sbin/nft exists -> picks /sbin/nft
+        fs::write(&sbin_nft, b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_nft_binary_from_candidates(&[usr_str.as_str(), sbin_str.as_str()]),
+            sbin_nft
+        );
+
+        // Both exist -> prefers /usr/sbin/nft first
+        fs::write(&usr_sbin_nft, b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_nft_binary_from_candidates(&[usr_str.as_str(), sbin_str.as_str()]),
+            usr_sbin_nft
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn default_wan_zone_covers_single_and_dual_pppoe_ifaces_while_excluding_from_hw_flowtable() {
+        let cfg = FirewallConfig::default();
+        let wan_ifaces = cfg.wan_interfaces();
+        for expected in ["pon", "pppoe-wan", "pppoe-wan0", "pppoe-wan1", "ppp0", "ppp1"] {
+            assert!(
+                wan_ifaces.contains(&expected.to_string()),
+                "missing WAN interface '{expected}' in {wan_ifaces:?}"
+            );
+        }
+        let opts = CompileOptions::from_config(&cfg, vec!["lan1".into(), "pon".into()]);
+        let rules = compile_ruleset(&cfg, &opts).unwrap();
+        assert!(rules.contains("\"pppoe-wan0\""));
+        assert!(rules.contains("\"pppoe-wan1\""));
+        assert!(rules.contains("\"ppp0\""));
+        assert!(rules.contains("\"ppp1\""));
+        assert!(discover::is_software_excluded_dev("pppoe-wan0"));
+        assert!(discover::is_software_excluded_dev("pppoe-wan1"));
+        assert!(discover::is_software_excluded_dev("ppp0"));
+        assert!(discover::is_software_excluded_dev("ppp1"));
     }
 }

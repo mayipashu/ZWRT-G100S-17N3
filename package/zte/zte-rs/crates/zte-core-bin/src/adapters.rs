@@ -3,11 +3,13 @@
 //! (`zwrt-cockpit`, `zte-mcp`, `zwrt-txcfg`, `zwrt-flight`, `zwrt-sysupgrade`,
 //! `zwrt-sandbox`, `zte-hal`, `zwrt-fw`, `zwrt-netd`) into `zte-agentd` and `zte-mcp`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zte_agentd::{
@@ -20,7 +22,7 @@ use zte_mcp::{
     WifiChannelOptParams, WriteApplyResult,
 };
 use zte_sys::json::JsonWriter;
-use zte_sys::libc_ffi::{monotonic_ms, monotonic_ns, realtime_sec};
+use zte_sys::libc_ffi::{kill, monotonic_ms, monotonic_ns, pid_t, realtime_sec, SIGHUP};
 use zte_sys::sysfs;
 use zwrt_flight::{
     export_diagnostic_bundle, sample_counters, EventKind, FlightEvent, FlightRing, SamplerPaths,
@@ -32,7 +34,8 @@ use zwrt_sandbox::apps::SandboxManager;
 use zwrt_sysupgrade::inspect::{inspect_image, InspectOptions};
 use zwrt_txcfg::{
     begin_confirmed_for_path, check_expired, compile_intent, confirm, diff_configs,
-    parse_ipv4_cidr, preflight_check_for_board, rollback, tx_status, TxStatus, ZwrtConfig,
+    parse_ipv4_cidr, preflight_check_for_board, rollback, tx_status, TxStatus, WanConfig,
+    ZwrtConfig,
 };
 
 // ---------------------------------------------------------------------------
@@ -202,6 +205,7 @@ impl McpBackend for IntegratedMcpBackend {
         }
         let diff = diff_configs(&current, &candidate);
         candidate.save_atomic(&self.config_path)?;
+        let _ = trigger_live_reload_async(self.sysroot.as_deref(), &self.config_path);
 
         let mut w = JsonWriter::with_capacity(512);
         w.begin_obj();
@@ -234,6 +238,7 @@ impl McpBackend for IntegratedMcpBackend {
             return Err(format!("Preflight validation failed: {}", report.to_text()));
         }
         candidate.save_atomic(&self.config_path)?;
+        let _ = trigger_live_reload_async(self.sysroot.as_deref(), &self.config_path);
 
         let target = params
             .mac
@@ -289,6 +294,7 @@ impl McpBackend for IntegratedMcpBackend {
             return Err(format!("Preflight validation failed: {}", report.to_text()));
         }
         candidate.save_atomic(&self.config_path)?;
+        let _ = trigger_live_reload_async(self.sysroot.as_deref(), &self.config_path);
 
         let mut flushed_wanid: Option<u32> = None;
         let mut flush_msg = String::new();
@@ -377,6 +383,7 @@ impl McpBackend for IntegratedMcpBackend {
             return Err(format!("Preflight validation failed: {}", report.to_text()));
         }
         candidate.save_atomic(&self.config_path)?;
+        let _ = trigger_live_reload_async(self.sysroot.as_deref(), &self.config_path);
 
         let summary = format!(
             "staged Wi-Fi {target_band} optimization (channel={:?}, width_mhz={:?})",
@@ -476,6 +483,7 @@ impl McpBackend for IntegratedMcpBackend {
             let _guard = self.cfg_lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Ok(prev_cfg) = ZwrtConfig::from_toml(rollback_snapshot) {
                 prev_cfg.save_atomic(&self.config_path)?;
+                let _ = trigger_live_reload_async(self.sysroot.as_deref(), &self.config_path);
             }
         }
         self.record_flight(
@@ -769,6 +777,7 @@ impl IntegratedSubsystemHooks {
         let timeout = timeout_secs.clamp(5, 300);
         let diff = diff_configs(&prev_cfg, candidate);
         let state = begin_confirmed_for_path(&self.tx_dir, &self.config_path, candidate, timeout)?;
+        let reload_triggered = trigger_live_reload_async(self.sysroot.as_deref(), &self.config_path);
         let now = realtime_sec();
 
         let mut w = JsonWriter::with_capacity(512);
@@ -782,6 +791,7 @@ impl IntegratedSubsystemHooks {
         w.kv_u64("deadline_epoch", state.deadline_sec);
         w.kv_u64("remaining_secs", state.remaining_secs(now));
         w.kv_bool("requires_confirm", true);
+        w.kv_bool("reload_triggered", reload_triggered);
         w.kv_raw("diff", &diff.to_json());
         w.end_obj();
         Ok(w.into_string())
@@ -866,13 +876,16 @@ impl SubsystemHooks for IntegratedSubsystemHooks {
                 }
             }
             let confirmed = confirm(&self.tx_dir)?;
+            let reload_triggered =
+                trigger_live_reload_async(self.sysroot.as_deref(), &self.config_path);
 
-            let mut w = JsonWriter::with_capacity(192);
+            let mut w = JsonWriter::with_capacity(224);
             w.begin_obj();
             w.kv_bool("ok", true);
             w.kv_str("status", "confirmed");
             w.kv_str("tx_id", &confirmed.tx_id);
             w.kv_str("message", &confirmed.message);
+            w.kv_bool("reload_triggered", reload_triggered);
             w.kv_u64("confirmed_epoch", realtime_sec());
             w.end_obj();
             return Ok(w.into_string());
@@ -907,6 +920,8 @@ impl SubsystemHooks for IntegratedSubsystemHooks {
                 }
             }
             let reverted = rollback(&self.tx_dir)?;
+            let reload_triggered =
+                trigger_live_reload_async(self.sysroot.as_deref(), &self.config_path);
             self.record_flight_event(
                 EventKind::TxRollback,
                 Severity::Warn,
@@ -914,12 +929,13 @@ impl SubsystemHooks for IntegratedSubsystemHooks {
                 &format!("transaction '{}' manually rolled back", reverted.tx_id),
             );
 
-            let mut w = JsonWriter::with_capacity(192);
+            let mut w = JsonWriter::with_capacity(224);
             w.begin_obj();
             w.kv_bool("ok", true);
             w.kv_str("status", "rolled_back");
             w.kv_str("tx_id", &reverted.tx_id);
             w.kv_str("message", &reverted.message);
+            w.kv_bool("reload_triggered", reload_triggered);
             w.kv_u64("rolled_back_epoch", realtime_sec());
             w.end_obj();
             return Ok(w.into_string());
@@ -995,6 +1011,7 @@ impl SubsystemHooks for IntegratedSubsystemHooks {
                         reverted.tx_id
                     ),
                 );
+                let _ = trigger_live_reload_async(self.sysroot.as_deref(), &self.config_path);
                 rolled_back = true;
             }
         }
@@ -1400,6 +1417,16 @@ fn compile_intent_with_aliases(
     }
 }
 
+fn reconcile_lan_wan_ports(cfg: &mut ZwrtConfig) {
+    let wan_base_devs: BTreeSet<String> = cfg
+        .wan
+        .values()
+        .filter(|w| w.enabled)
+        .map(|w| w.device.split('.').next().unwrap_or(w.device.as_str()).to_string())
+        .collect();
+    cfg.lan.ports.retain(|p| !wan_base_devs.contains(p));
+}
+
 fn apply_structured_patch(cfg: &mut ZwrtConfig, patch: &JsonValue) -> Result<(), String> {
     if let Some(host) = patch.get_str("hostname") {
         cfg.system.hostname = host.to_string();
@@ -1419,6 +1446,115 @@ fn apply_structured_patch(cfg: &mut ZwrtConfig, patch: &JsonValue) -> Result<(),
     if let Some(mode) = patch.get_str("wan_mode") {
         for wan in cfg.wan.values_mut() {
             wan.failover_mode = mode.to_string();
+        }
+    }
+    if let Some(wans) = patch.get("wans").and_then(|v| v.as_array()) {
+        let mode_override = patch.get_str("wan_mode").map(|s| s.to_string());
+        for (idx, item) in wans.iter().enumerate() {
+            if item.as_object().is_none() {
+                continue;
+            }
+            let id = item
+                .get_str("id")
+                .or_else(|| item.get_str("name"))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("wan{idx}"));
+            let entry = cfg.wan.entry(id.clone()).or_insert_with(|| {
+                let mut w = WanConfig::default();
+                w.wanid = idx as u8;
+                w.metric = if idx == 0 { 10 } else { 20 };
+                w.device = if idx == 0 {
+                    "pon".to_string()
+                } else {
+                    "lan5".to_string()
+                };
+                w
+            });
+            if let Some(en) = item.get_bool("enabled") {
+                entry.enabled = en;
+            }
+            if let Some(dev) = item.get_str("device").or_else(|| item.get_str("iface")) {
+                let mut parts = dev.splitn(2, '.');
+                entry.device = parts.next().unwrap_or(dev).to_string();
+                if let Some(vid_str) = parts.next() {
+                    if let Ok(vid) = vid_str.parse::<u16>() {
+                        entry.vlan_id = if vid > 0 { Some(vid) } else { None };
+                    }
+                }
+            }
+            if let Some(vid_val) = item.get("vlan_id") {
+                if let Some(vid) = vid_val.as_u64() {
+                    entry.vlan_id = if vid > 0 { Some(vid as u16) } else { None };
+                }
+            }
+            if let Some(proto) = item.get_str("proto") {
+                entry.proto = proto.to_string();
+                entry.mtu = if proto == "pppoe" { 1492 } else { 1500 };
+            }
+            if let Some(u) = item.get_str("username") {
+                entry.username = u.to_string();
+            }
+            if let Some(p) = item.get_str("password") {
+                entry.password = p.to_string();
+            }
+            if let Some(ip) = item.get_str("ipaddr") {
+                entry.ipaddr = ip.to_string();
+            }
+            if let Some(mask) = item.get_str("netmask") {
+                entry.netmask = mask.to_string();
+            }
+            if let Some(gw) = item.get_str("gateway") {
+                entry.gateway = gw.to_string();
+            }
+            if let Some(weight) = item.get("weight").and_then(|v| v.as_u64()) {
+                entry.weight = (weight as u16).clamp(1, 100);
+            }
+            if let Some(probe) = item.get_str("probe") {
+                if !probe.trim().is_empty() {
+                    entry.probe_targets = vec![probe.trim().to_string()];
+                }
+            }
+            if let Some(ref m) = mode_override {
+                entry.failover_mode = m.clone();
+            }
+        }
+        reconcile_lan_wan_ports(cfg);
+    }
+    if let Some(vid) = patch.get("pon_vlan").and_then(|v| v.as_u64()) {
+        if let Some(w0) = cfg.wan.get_mut("wan0") {
+            w0.vlan_id = if vid > 0 { Some(vid as u16) } else { None };
+        }
+    }
+    if let Some(wifi) = patch.get("wifi").filter(|v| v.as_object().is_some()) {
+        for radio in cfg.wifi.values_mut() {
+            if radio.band.eq_ignore_ascii_case("2g") {
+                if let Some(s) = wifi.get_str("ssid_24") {
+                    if !s.is_empty() {
+                        radio.ssid = s.to_string();
+                    }
+                }
+                if let Some(bw) = wifi.get("bw_24").and_then(|v| v.as_u64()) {
+                    radio.width_mhz = bw as u16;
+                }
+                if let Some(ch) = wifi.get_str("ch_24") {
+                    radio.channel = ch.to_string();
+                }
+            } else if radio.band.eq_ignore_ascii_case("5g") {
+                if let Some(s) = wifi.get_str("ssid_5") {
+                    if !s.is_empty() {
+                        radio.ssid = s.to_string();
+                    }
+                }
+                if let Some(bw) = wifi.get("bw_5").and_then(|v| v.as_u64()) {
+                    radio.width_mhz = bw as u16;
+                }
+                if let Some(ch) = wifi.get_str("ch_5") {
+                    radio.channel = ch.to_string();
+                }
+            }
+            if let Some(mlo) = wifi.get_bool("mlo") {
+                radio.mlo_enabled = mlo;
+            }
         }
     }
     if let Some(fc) = patch.get("fullcone") {
@@ -1442,6 +1578,194 @@ fn apply_structured_patch(cfg: &mut ZwrtConfig, patch: &JsonValue) -> Result<(),
         cfg.pon.loid = loid.to_string();
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 5b. Live Daemon Reload Hooks (Non-Blocking Best-Effort on Real Router Linux)
+// ---------------------------------------------------------------------------
+
+const LIVE_CONFIG_PATH: &str = "/etc/zwrt/config.toml";
+const ZWRT_CORE_BIN_PATH: &str = "/sbin/zwrt-core";
+const LIVE_RELOAD_PATH_ENV: &str = "/usr/sbin:/sbin:/usr/bin:/bin";
+
+static RELOAD_RUNNING: AtomicBool = AtomicBool::new(false);
+static RELOAD_PENDING: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReloadCommand {
+    program: PathBuf,
+    args: Vec<String>,
+}
+
+fn should_trigger_live_reload(
+    sysroot: Option<&Path>,
+    config_path: &Path,
+    zwrt_core_bin: &Path,
+) -> bool {
+    if cfg!(not(target_os = "linux")) {
+        return false;
+    }
+    if sysroot.is_some() {
+        return false;
+    }
+    if config_path != Path::new(LIVE_CONFIG_PATH) {
+        return false;
+    }
+    zwrt_core_bin.exists()
+}
+
+fn build_live_reload_commands(config_path: &Path, zwrt_core_bin: &Path) -> Vec<ReloadCommand> {
+    let cfg_s = config_path.to_string_lossy().into_owned();
+    vec![
+        ReloadCommand {
+            program: zwrt_core_bin.to_path_buf(),
+            args: vec![
+                "zwrt-netd".to_string(),
+                "apply".to_string(),
+                "--config".to_string(),
+                cfg_s.clone(),
+            ],
+        },
+        ReloadCommand {
+            program: zwrt_core_bin.to_path_buf(),
+            args: vec![
+                "zwrt-fw".to_string(),
+                "apply".to_string(),
+                "--config".to_string(),
+                cfg_s.clone(),
+            ],
+        },
+        ReloadCommand {
+            program: zwrt_core_bin.to_path_buf(),
+            args: vec![
+                "zwrt-wifid".to_string(),
+                "apply".to_string(),
+                "--config".to_string(),
+                cfg_s,
+            ],
+        },
+    ]
+}
+
+fn find_zwrt_netd_pids(proc_root: &Path, self_pid: u32) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let Ok(rd) = fs::read_dir(proc_root) else {
+        return pids;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Ok(pid) = s.parse::<u32>() else { continue };
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        let Ok(cmdline) = fs::read(ent.path().join("cmdline")) else {
+            continue;
+        };
+        let parts: Vec<String> = cmdline
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect();
+        let has_netd = parts.iter().any(|p| {
+            let base = p.rsplit('/').next().unwrap_or(p.as_str());
+            base == "zwrt-netd"
+        });
+        let has_daemon = parts.iter().any(|p| p == "daemon");
+        if has_netd && has_daemon {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids
+}
+
+fn signal_zwrt_netd_sighup() {
+    let pids = find_zwrt_netd_pids(Path::new("/proc"), std::process::id());
+    if !pids.is_empty() {
+        for pid in pids {
+            unsafe {
+                let _ = kill(pid as pid_t, SIGHUP);
+            }
+        }
+        return;
+    }
+    for bin in ["/usr/bin/pkill", "/bin/pkill", "pkill"] {
+        if let Ok(mut child) = Command::new(bin)
+            .args(["-HUP", "zwrt-netd"])
+            .env("PATH", LIVE_RELOAD_PATH_ENV)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let _ = child.wait();
+            break;
+        }
+    }
+}
+
+fn run_live_reload_pass(config_path: &Path, zwrt_core_bin: &Path) {
+    let cmds = build_live_reload_commands(config_path, zwrt_core_bin);
+    // 1. Apply network topology (unbridge WAN port, create VLANs, bring links UP)
+    if let Some(netd_apply) = cmds.first() {
+        let _ = Command::new(&netd_apply.program)
+            .args(&netd_apply.args)
+            .env("PATH", LIVE_RELOAD_PATH_ENV)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    // 2. Wake zwrt-netd daemon via SIGHUP so PPPoE dials out immediately with updated credentials
+    signal_zwrt_netd_sighup();
+    // 3. Reload firewall flowtable & Wi-Fi hostapd configs
+    for cmd in cmds.iter().skip(1) {
+        let _ = Command::new(&cmd.program)
+            .args(&cmd.args)
+            .env("PATH", LIVE_RELOAD_PATH_ENV)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Triggers non-blocking best-effort reload of live ZWRT-OS 2.0 daemons when
+/// `/etc/zwrt/config.toml` is written on real router hardware. Cleanly skipped
+/// during unit tests, sysroot simulations, or when `/sbin/zwrt-core` is absent.
+fn trigger_live_reload_async(sysroot: Option<&Path>, config_path: &Path) -> bool {
+    let bin = Path::new(ZWRT_CORE_BIN_PATH);
+    if !should_trigger_live_reload(sysroot, config_path, bin) {
+        return false;
+    }
+
+    RELOAD_PENDING.store(true, Ordering::SeqCst);
+    if RELOAD_RUNNING.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+
+    let cfg_owned = config_path.to_path_buf();
+    let bin_owned = bin.to_path_buf();
+    let spawn_res = std::thread::Builder::new()
+        .name("zwrt-reload".to_string())
+        .spawn(move || {
+            while RELOAD_PENDING.swap(false, Ordering::AcqRel) {
+                run_live_reload_pass(&cfg_owned, &bin_owned);
+            }
+            RELOAD_RUNNING.store(false, Ordering::Release);
+            if RELOAD_PENDING.swap(false, Ordering::AcqRel)
+                && !RELOAD_RUNNING.swap(true, Ordering::AcqRel)
+            {
+                run_live_reload_pass(&cfg_owned, &bin_owned);
+                RELOAD_RUNNING.store(false, Ordering::Release);
+            }
+        });
+    if spawn_res.is_err() {
+        RELOAD_RUNNING.store(false, Ordering::Release);
+        return false;
+    }
+    true
 }
 
 fn extract_timeout_secs(body: &str) -> Option<u64> {
@@ -1819,5 +2143,149 @@ mod tests {
         let extracted = extract_multipart_first_file(payload.as_bytes(), ct)
             .expect("must find firmware file part");
         assert_eq!(extracted, b"FIRMWARE_BINARY_PAYLOAD_BYTES");
+    }
+
+    #[test]
+    fn live_reload_hooks_plan_exact_commands_and_skip_in_tests_and_sysroot() {
+        let dir = temp_dir("reload_plan");
+        let fake_bin = dir.join("zwrt-core");
+        fs::write(&fake_bin, b"elf").unwrap();
+        let fake_cfg = dir.join("config.toml");
+
+        // Sysroot and non-live paths MUST cleanly skip live reload
+        assert!(!should_trigger_live_reload(
+            Some(&dir),
+            Path::new(LIVE_CONFIG_PATH),
+            &fake_bin
+        ));
+        assert!(!should_trigger_live_reload(None, &fake_cfg, &fake_bin));
+        assert!(!should_trigger_live_reload(
+            None,
+            Path::new(LIVE_CONFIG_PATH),
+            &dir.join("missing-bin")
+        ));
+
+        // On Linux with real /etc/zwrt/config.toml path and existing binary, gate passes
+        assert_eq!(
+            should_trigger_live_reload(None, Path::new(LIVE_CONFIG_PATH), &fake_bin),
+            cfg!(target_os = "linux")
+        );
+
+        let cmds = build_live_reload_commands(Path::new(LIVE_CONFIG_PATH), Path::new(ZWRT_CORE_BIN_PATH));
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(cmds[0].program, PathBuf::from("/sbin/zwrt-core"));
+        assert_eq!(
+            cmds[0].args,
+            vec!["zwrt-netd", "apply", "--config", "/etc/zwrt/config.toml"]
+        );
+        assert_eq!(
+            cmds[1].args,
+            vec!["zwrt-fw", "apply", "--config", "/etc/zwrt/config.toml"]
+        );
+        assert_eq!(
+            cmds[2].args,
+            vec!["zwrt-wifid", "apply", "--config", "/etc/zwrt/config.toml"]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_zwrt_netd_pids_matches_only_daemon_excluding_self() {
+        let dir = temp_dir("proc_scan");
+        let self_pid = 4242u32;
+
+        // Matching daemon invoked via /sbin/zwrt-core zwrt-netd daemon
+        fs::create_dir_all(dir.join("1001")).unwrap();
+        fs::write(
+            dir.join("1001/cmdline"),
+            b"/sbin/zwrt-core\0zwrt-netd\0daemon\0--config\0/etc/zwrt/config.toml\0",
+        )
+        .unwrap();
+
+        // Matching daemon invoked via symlink /sbin/zwrt-netd daemon
+        fs::create_dir_all(dir.join("1002")).unwrap();
+        fs::write(dir.join("1002/cmdline"), b"/sbin/zwrt-netd\0daemon\0").unwrap();
+
+        // Non-matching one-shot apply process
+        fs::create_dir_all(dir.join("1003")).unwrap();
+        fs::write(dir.join("1003/cmdline"), b"/sbin/zwrt-core\0zwrt-netd\0apply\0").unwrap();
+
+        // Self PID must be ignored even if cmdline matches
+        fs::create_dir_all(dir.join("4242")).unwrap();
+        fs::write(dir.join("4242/cmdline"), b"/sbin/zwrt-netd\0daemon\0").unwrap();
+
+        let found = find_zwrt_netd_pids(&dir, self_pid);
+        assert_eq!(found, vec![1001, 1002]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pppoe_dual_wan_toml_commit_and_structured_lan_reconcile() {
+        let dir = temp_dir("pppoe_commit");
+        let cfg_path = dir.join("config.toml");
+        let run_dir = dir.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        ZwrtConfig::default().save_atomic(&cfg_path).unwrap();
+
+        let mut mcp_policy = McpSecurityPolicy::default();
+        mcp_policy.state_dir = run_dir.join("mcp");
+        let mcp_backend =
+            IntegratedMcpBackend::new(Some(dir.clone()), cfg_path.clone(), run_dir.clone());
+        let mcp_server = Arc::new(McpServer::new(mcp_policy, Box::new(mcp_backend)));
+        let hooks =
+            IntegratedSubsystemHooks::new(Some(dir.clone()), cfg_path.clone(), run_dir.clone(), mcp_server);
+
+        // 1. Structured WAN patch moving wan1 onto lan5 auto-removes lan5 from lan.ports
+        let structured_body = r#"{
+            "summary": "PPPoE dual WAN",
+            "timeout_secs": 60,
+            "changes": {
+                "wan_mode": "balanced",
+                "wans": [
+                    {"id":"wan0","enabled":true,"device":"pon","vlan_id":41,"proto":"pppoe","username":"ct_user@163","password":"secret123"},
+                    {"id":"wan1","enabled":true,"device":"lan5","vlan_id":0,"proto":"dhcp"}
+                ]
+            }
+        }"#;
+        let resp = hooks
+            .commit_config(structured_body)
+            .expect("PPPoE dual-WAN commit must pass preflight");
+        assert!(resp.contains("\"pending_confirm\""));
+        assert!(resp.contains("\"reload_triggered\":false"));
+
+        let saved = ZwrtConfig::load_file(&cfg_path).unwrap();
+        assert!(!saved.lan.ports.contains(&"lan5".to_string()));
+        assert_eq!(saved.wan["wan0"].proto, "pppoe");
+        assert_eq!(saved.wan["wan0"].vlan_id, Some(41));
+        assert_eq!(saved.wan["wan0"].username, "ct_user@163");
+        assert_eq!(saved.wan["wan0"].password, "secret123");
+        assert!(saved.wan["wan1"].enabled);
+        assert_eq!(saved.wan["wan1"].device, "lan5");
+
+        let confirm_resp = hooks.confirm_config("{}").expect("confirm must succeed");
+        assert!(confirm_resp.contains("\"confirmed\""));
+        assert!(confirm_resp.contains("\"reload_triggered\":false"));
+
+        // 2. Direct TOML commit from Cockpit `[保存并立即拨号]`
+        let mut next = saved.clone();
+        next.wan.get_mut("wan0").unwrap().username = "new_broadband_id".to_string();
+        let next_toml = next.to_toml();
+        let mut w = JsonWriter::with_capacity(next_toml.len() + 128);
+        w.begin_obj();
+        w.kv_str("toml", &next_toml);
+        w.kv_str("summary", "PPPoE dial update");
+        w.kv_u64("timeout_secs", 60);
+        w.end_obj();
+        let toml_resp = hooks.commit_config(w.as_str()).expect("TOML commit must succeed");
+        assert!(toml_resp.contains("\"pending_confirm\""));
+        assert_eq!(
+            ZwrtConfig::load_file(&cfg_path).unwrap().wan["wan0"].username,
+            "new_broadband_id"
+        );
+        let _ = hooks.confirm_config("{}").expect("confirm #2");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

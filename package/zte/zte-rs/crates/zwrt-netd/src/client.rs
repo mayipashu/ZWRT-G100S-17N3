@@ -4,15 +4,20 @@
 
 #![allow(dead_code)]
 
-use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::os::raw::{c_int, c_void};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 use zte_sys::libc_ffi::{
-    bind, close, ifname_to_index, monotonic_ms, recvfrom, sendto, setsockopt, socket, sockaddr_ll,
-    socklen_t, timeval, AF_PACKET, SOCK_CLOEXEC, SOCK_RAW, SOL_SOCKET, SO_RCVTIMEO,
+    bind, close, ifname_to_index, kill, monotonic_ms, pid_t, recvfrom, sendto, setsockopt, socket,
+    sockaddr_ll, socklen_t, timeval, AF_PACKET, SIGTERM, SOCK_CLOEXEC, SOCK_RAW, SOL_SOCKET,
+    SO_RCVTIMEO,
 };
+use zte_sys::sysfs::resolve_path;
 
 // ============================================================================
 // RFC 2131 DHCPv4 Packet Codec & Client State Machine
@@ -832,9 +837,25 @@ impl PppoeDiscoveryFrame {
     }
 }
 
-#[derive(Clone, Debug)]
+pub const DEFAULT_PPPD_BIN: &str = "/usr/sbin/pppd";
+pub const DEFAULT_PPP_DEV_PATH: &str = "/dev/ppp";
+pub const DEFAULT_PPP_LOG_DIR: &str = "/run/zwrt";
+pub const DEFAULT_PPP_RESOLV_PATH: &str = "/etc/ppp/resolv.conf";
+pub const ALT_PPP_RESOLV_PATH: &str = "/tmp/resolv.conf.ppp";
+pub const DEFAULT_SYS_RESOLV_PATH: &str = "/etc/resolv.conf";
+
+const PPPD_BASE_BACKOFF_MS: u64 = 2000;
+const PPPD_MAX_BACKOFF_MS: u64 = 15_000;
+const PPPD_HEALTHY_UPTIME_SECS: u64 = 30;
+const PPPD_STOP_GRACE_MS: u64 = 1500;
+const MAX_PPP_LOG_BYTES: u64 = 128 * 1024;
+const KEEP_PPP_LOG_TAIL_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PppoeSessionSpec {
+    pub wan_name: String,
     pub ifname: String,
+    pub ppp_ifname: Option<String>,
     pub unit: u32,
     pub username: String,
     pub password: String,
@@ -842,9 +863,28 @@ pub struct PppoeSessionSpec {
     pub mtu: u32,
 }
 
+fn sanitize_wan_log_tag(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if clean.is_empty() {
+        "wan0".to_string()
+    } else {
+        clean
+    }
+}
+
 impl PppoeSessionSpec {
-    /// Generates exact CLI arguments for minimal kernel-PPPoE `pppd`.
+    /// Default per-WAN `pppd` log path (`/run/zwrt/ppp-<wan>.log`).
+    pub fn default_log_path(&self) -> PathBuf {
+        let tag = sanitize_wan_log_tag(&self.wan_name);
+        resolve_path(&format!("{DEFAULT_PPP_LOG_DIR}/ppp-{tag}.log"))
+    }
+
+    /// Generates exact CLI arguments for minimal kernel-PPPoE `/usr/sbin/pppd`.
     pub fn build_pppd_args(&self) -> Vec<String> {
+        let mtu = self.mtu.clamp(576, 1492);
         let mut args = vec![
             "nodetach".to_string(),
             "plugin".to_string(),
@@ -852,26 +892,35 @@ impl PppoeSessionSpec {
             format!("nic-{}", self.ifname),
             "unit".to_string(),
             self.unit.to_string(),
+        ];
+        if let Some(ref ppp_if) = self.ppp_ifname {
+            if !ppp_if.is_empty() {
+                args.push("ifname".to_string());
+                args.push(ppp_if.clone());
+            }
+        }
+        args.extend([
             "user".to_string(),
             self.username.clone(),
             "password".to_string(),
             self.password.clone(),
+            "hide-password".to_string(),
             "mtu".to_string(),
-            self.mtu.min(1492).to_string(),
+            mtu.to_string(),
             "mru".to_string(),
-            self.mtu.min(1492).to_string(),
+            mtu.to_string(),
             "noipdefault".to_string(),
+            "defaultroute".to_string(),
             "usepeerdns".to_string(),
-            "nodefaultroute".to_string(),
             "persist".to_string(),
             "maxfail".to_string(),
             "0".to_string(),
             "lcp-echo-interval".to_string(),
-            "5".to_string(),
+            "10".to_string(),
             "lcp-echo-failure".to_string(),
             "3".to_string(),
             "noauth".to_string(),
-        ];
+        ]);
         if let Some(ref svc) = self.service {
             if !svc.is_empty() {
                 args.push("rp_pppoe_service".to_string());
@@ -882,14 +931,130 @@ impl PppoeSessionSpec {
     }
 }
 
+fn resolve_pppd_bin() -> PathBuf {
+    let default = Path::new(DEFAULT_PPPD_BIN);
+    if default.exists() {
+        default.to_path_buf()
+    } else {
+        PathBuf::from("pppd")
+    }
+}
+
+fn open_capped_ppp_log(
+    log_path: &Path,
+    is_respawn: bool,
+    attempt: u64,
+    spec: &PppoeSessionSpec,
+) -> Option<(File, File)> {
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    let mut file = if !is_respawn {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(log_path)
+            .ok()?
+    } else {
+        if let Ok(meta) = fs::metadata(log_path) {
+            if meta.len() > MAX_PPP_LOG_BYTES {
+                let tail = fs::read(log_path)
+                    .map(|b| {
+                        let start = b.len().saturating_sub(KEEP_PPP_LOG_TAIL_BYTES);
+                        b[start..].to_vec()
+                    })
+                    .unwrap_or_default();
+                let _ = fs::write(log_path, &tail);
+            }
+        }
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .ok()?
+    };
+
+    let _ = writeln!(
+        file,
+        "=== zwrt-netd: spawning pppd for {} (nic={}, unit={}, ppp_if={}, attempt #{}) ===",
+        spec.wan_name,
+        spec.ifname,
+        spec.unit,
+        spec.ppp_ifname.as_deref().unwrap_or("ppp*"),
+        attempt
+    );
+    let _ = file.flush();
+
+    let err_file = file.try_clone().ok()?;
+    Some((file, err_file))
+}
+
 pub struct PppoeSupervisor {
     pub spec: PppoeSessionSpec,
+    pppd_bin: PathBuf,
+    log_path: PathBuf,
+    dev_ppp_path: PathBuf,
+    require_dev_ppp: bool,
     child: Option<Child>,
+    started_at: Option<Instant>,
+    next_spawn_at: Option<Instant>,
+    base_backoff_ms: u64,
+    max_backoff_ms: u64,
+    cur_backoff_ms: u64,
+    restart_count: u64,
 }
 
 impl PppoeSupervisor {
     pub fn new(spec: PppoeSessionSpec) -> Self {
-        Self { spec, child: None }
+        let log_path = spec.default_log_path();
+        Self {
+            spec,
+            pppd_bin: resolve_pppd_bin(),
+            log_path,
+            dev_ppp_path: resolve_path(DEFAULT_PPP_DEV_PATH),
+            require_dev_ppp: true,
+            child: None,
+            started_at: None,
+            next_spawn_at: None,
+            base_backoff_ms: PPPD_BASE_BACKOFF_MS,
+            max_backoff_ms: PPPD_MAX_BACKOFF_MS,
+            cur_backoff_ms: PPPD_BASE_BACKOFF_MS,
+            restart_count: 0,
+        }
+    }
+
+    pub fn with_pppd_bin(mut self, bin: PathBuf) -> Self {
+        self.pppd_bin = bin;
+        self.require_dev_ppp = false;
+        self
+    }
+
+    pub fn with_log_path(mut self, path: PathBuf) -> Self {
+        self.log_path = path;
+        self
+    }
+
+    pub fn with_dev_ppp_path(mut self, path: PathBuf) -> Self {
+        self.dev_ppp_path = path;
+        self.require_dev_ppp = true;
+        self
+    }
+
+    pub fn with_backoff_bounds(mut self, base_ms: u64, max_ms: u64) -> Self {
+        self.base_backoff_ms = base_ms.max(10);
+        self.max_backoff_ms = max_ms.max(self.base_backoff_ms);
+        self.cur_backoff_ms = self.base_backoff_ms;
+        self
+    }
+
+    pub fn log_path(&self) -> &Path {
+        &self.log_path
+    }
+
+    pub fn restart_count(&self) -> u64 {
+        self.restart_count
     }
 
     pub fn start(&mut self) -> io::Result<u32> {
@@ -897,17 +1062,136 @@ impl PppoeSupervisor {
             if ch.try_wait()?.is_none() {
                 return Ok(ch.id());
             }
+            self.child = None;
         }
-        let args = self.spec.build_pppd_args();
-        let child = Command::new("pppd")
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let pid = child.id();
-        self.child = Some(child);
-        Ok(pid)
+        if let Some(when) = self.next_spawn_at {
+            if Instant::now() < when {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "pppd respawn backoff active",
+                ));
+            }
+        }
+        if self.require_dev_ppp && !self.dev_ppp_path.exists() {
+            if let Some(parent) = self.log_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.log_path)
+            {
+                let _ = writeln!(
+                    f,
+                    "[zwrt-netd] error: '{}' missing (ppp_generic module not loaded?); retrying in {} ms",
+                    self.dev_ppp_path.display(),
+                    self.cur_backoff_ms
+                );
+            }
+            self.schedule_backoff();
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} missing", self.dev_ppp_path.display()),
+            ));
+        }
+
+        let mut args = self.spec.build_pppd_args();
+        args.push("logfile".to_string());
+        args.push(self.log_path.to_string_lossy().into_owned());
+
+        let is_respawn = self.restart_count > 0;
+        let attempt = self.restart_count.saturating_add(1);
+        let mut cmd = Command::new(&self.pppd_bin);
+        cmd.args(&args).stdin(Stdio::null());
+
+        if let Some((out_f, err_f)) =
+            open_capped_ppp_log(&self.log_path, is_respawn, attempt, &self.spec)
+        {
+            cmd.stdout(Stdio::from(out_f)).stderr(Stdio::from(err_f));
+        } else {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+
+        match cmd.spawn() {
+            Ok(child) => {
+                let pid = child.id();
+                self.child = Some(child);
+                self.started_at = Some(Instant::now());
+                self.next_spawn_at = None;
+                Ok(pid)
+            }
+            Err(e) => {
+                if let Ok(mut f) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.log_path)
+                {
+                    let _ = writeln!(
+                        f,
+                        "[zwrt-netd] failed spawning '{}': {e} (retrying in {} ms)",
+                        self.pppd_bin.display(),
+                        self.cur_backoff_ms
+                    );
+                }
+                self.schedule_backoff();
+                Err(e)
+            }
+        }
+    }
+
+    /// Poll `pppd` child health, reaping exits and respawning with exponential backoff.
+    pub fn poll(&mut self) -> bool {
+        let exited = if let Some(ref mut ch) = self.child {
+            match ch.try_wait() {
+                Ok(Some(status)) => Some(Ok(status)),
+                Ok(None) => None,
+                Err(e) => Some(Err(e)),
+            }
+        } else {
+            None
+        };
+
+        if let Some(res) = exited {
+            self.child = None;
+            let ran_healthy = self
+                .started_at
+                .take()
+                .map(|t| t.elapsed() >= Duration::from_secs(PPPD_HEALTHY_UPTIME_SECS))
+                .unwrap_or(false);
+            if ran_healthy {
+                self.cur_backoff_ms = self.base_backoff_ms;
+            }
+            self.restart_count = self.restart_count.saturating_add(1);
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.log_path)
+            {
+                match res {
+                    Ok(status) => {
+                        let _ = writeln!(
+                            f,
+                            "[zwrt-netd] pppd ({}) exited ({status}); respawning in {} ms (restart #{})",
+                            self.spec.wan_name, self.cur_backoff_ms, self.restart_count
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(
+                            f,
+                            "[zwrt-netd] pppd ({}) wait failed ({e}); respawning in {} ms (restart #{})",
+                            self.spec.wan_name, self.cur_backoff_ms, self.restart_count
+                        );
+                    }
+                }
+            }
+            self.schedule_backoff();
+        }
+
+        if self.child.is_none() {
+            self.start().is_ok()
+        } else {
+            true
+        }
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -918,11 +1202,42 @@ impl PppoeSupervisor {
         }
     }
 
+    /// Gracefully terminate `pppd` via `SIGTERM` (allows clean PPPoE PADT disconnect before redial),
+    /// escalating to `SIGKILL` after grace period if needed.
     pub fn stop(&mut self) {
-        if let Some(mut ch) = self.child.take() {
-            let _ = ch.kill();
-            let _ = ch.wait();
+        let Some(mut ch) = self.child.take() else {
+            return;
+        };
+        self.started_at = None;
+        self.next_spawn_at = None;
+
+        let pid = ch.id() as pid_t;
+        if pid > 0 {
+            unsafe {
+                let _ = kill(pid, SIGTERM);
+            }
         }
+
+        let deadline = Instant::now() + Duration::from_millis(PPPD_STOP_GRACE_MS);
+        while Instant::now() < deadline {
+            match ch.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(25)),
+                Err(_) => break,
+            }
+        }
+
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+
+    fn schedule_backoff(&mut self) {
+        let delay = self.cur_backoff_ms;
+        self.next_spawn_at = Some(Instant::now() + Duration::from_millis(delay));
+        self.cur_backoff_ms = self
+            .cur_backoff_ms
+            .saturating_mul(2)
+            .min(self.max_backoff_ms);
     }
 }
 
@@ -930,6 +1245,78 @@ impl Drop for PppoeSupervisor {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Extract valid IPv4/IPv6 `nameserver` entries from a `resolv.conf`-formatted file.
+pub fn parse_resolv_nameservers(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in content.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let mut parts = line.split_ascii_whitespace();
+        if parts.next() == Some("nameserver") {
+            if let Some(ip_str) = parts.next() {
+                if ip_str.parse::<IpAddr>().is_ok() && !out.iter().any(|x| x == ip_str) {
+                    out.push(ip_str.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Merge ISP peer DNS from `pppd` (`usepeerdns` -> `/etc/ppp/resolv.conf` / `/tmp/resolv.conf.ppp`)
+/// with configured WAN fallback DNS and atomically sync into `/etc/resolv.conf` if changed.
+pub fn sync_resolv_conf(
+    ppp_resolv_paths: &[PathBuf],
+    fallback_dns: &[String],
+    target_resolv: &Path,
+) -> io::Result<(bool, Vec<String>)> {
+    let mut servers: Vec<String> = Vec::new();
+    for p in ppp_resolv_paths {
+        if let Ok(text) = fs::read_to_string(p) {
+            for ns in parse_resolv_nameservers(&text) {
+                if !servers.contains(&ns) {
+                    servers.push(ns);
+                }
+            }
+        }
+    }
+    for fb in fallback_dns {
+        let trimmed = fb.trim();
+        if trimmed.parse::<IpAddr>().is_ok() && !servers.iter().any(|s| s == trimmed) {
+            servers.push(trimmed.to_string());
+        }
+    }
+
+    if servers.is_empty() {
+        return Ok((false, servers));
+    }
+
+    let mut rendered = String::from("# Generated by zwrt-netd (PPPoE peer + configured WAN DNS)\n");
+    for ns in &servers {
+        rendered.push_str("nameserver ");
+        rendered.push_str(ns);
+        rendered.push('\n');
+    }
+
+    if let Ok(existing) = fs::read_to_string(target_resolv) {
+        if existing == rendered {
+            return Ok((false, servers));
+        }
+    }
+
+    if let Some(parent) = target_resolv.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = target_resolv.with_extension(format!("conf.tmp.{}", std::process::id()));
+    fs::write(&tmp, &rendered)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+    }
+    fs::rename(&tmp, target_resolv)?;
+    Ok((true, servers))
 }
 
 /// Active native RFC 2516 PPPoE Access Concentrator discovery check (`PADI` -> `PADO`)

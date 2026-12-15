@@ -15,11 +15,11 @@ use std::process::{Command, Stdio};
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{monotonic_ms, pid_t, SIGTERM};
 
-use crate::phases::OverlayMode;
+use crate::phases::{has_miniolt_hardware, has_pon_hardware, OverlayMode};
 use crate::syscall::{
-    sys_kill, sys_setsid, sys_waitpid, wexitstatus, wifexited, wifsignaled, wtermsig,
-    ShutdownAction, SignalBus, SysOps, LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_CMD_RESTART,
-    MNT_DETACH, SIGKILL, WNOHANG,
+    boot_child_path, sys_kill, sys_setsid, sys_waitpid, wexitstatus, wifexited, wifsignaled,
+    wtermsig, ShutdownAction, SignalBus, SysOps, LINUX_REBOOT_CMD_POWER_OFF,
+    LINUX_REBOOT_CMD_RESTART, MNT_DETACH, SIGKILL, WNOHANG,
 };
 use crate::timing::{BootTimeline, StepStatus};
 use crate::watchdog::WatchdogController;
@@ -32,6 +32,36 @@ pub enum ServiceTier {
     CoreDaemon,
 }
 
+/// Hardware presence condition gating runtime launch of optional board-specific daemons.
+/// Every service remains in `default_service_specs()` so `--check-plan` always validates the full DAG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceCondition {
+    /// Always launch on every board.
+    Always,
+    /// Launch only when upstream PON hardware (`/dev/zte-pon` or `/sys/class/net/pon`) exists.
+    PonHardware,
+    /// Launch only when ZX279201 FTTR Mini-OLT SPI companion driver (`/sys/bus/spi/drivers/zx279201`) exists.
+    MiniOltHardware,
+}
+
+impl ServiceCondition {
+    pub fn is_met(self, ops: &dyn SysOps) -> bool {
+        match self {
+            Self::Always => true,
+            Self::PonHardware => has_pon_hardware(ops),
+            Self::MiniOltHardware => has_miniolt_hardware(ops),
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::PonHardware => "/dev/zte-pon or /sys/class/net/pon",
+            Self::MiniOltHardware => "/sys/bus/spi/drivers/zx279201",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServiceSpec {
     pub name: String,
@@ -39,6 +69,7 @@ pub struct ServiceSpec {
     pub binary: String,
     pub args: Vec<String>,
     pub deps: Vec<String>,
+    pub condition: ServiceCondition,
     pub respawn: bool,
     pub base_backoff_ms: u64,
     pub max_backoff_ms: u64,
@@ -54,6 +85,7 @@ impl ServiceSpec {
             binary: binary.to_string(),
             args: args.iter().map(|s| (*s).to_string()).collect(),
             deps: deps.iter().map(|s| (*s).to_string()).collect(),
+            condition: ServiceCondition::Always,
             respawn: true,
             base_backoff_ms: 500,
             max_backoff_ms: 30_000,
@@ -107,7 +139,8 @@ pub fn build_dropbear_args(ops: &dyn SysOps, overlay_mode: &OverlayMode) -> Vec<
 }
 
 /// Default ZWRT-OS 2.0 service graph (Emergency LAN/SSH + Serial Console first,
-/// followed by `zte-agentd`, `zwrt-netd`, `zwrt-dnsdhcp`, `zwrt-wifid`).
+/// followed by `zte-agentd`, `zwrt-netd`, `zte-pond` [unified PON+OMCI+EPON-OAM+SHM],
+/// `zwrt-dnsdhcp`, `zwrt-wifid`, and conditional `zte-miniolt`).
 pub fn default_service_specs() -> Vec<ServiceSpec> {
     default_service_specs_with_dropbear_args(&["-F", "-R", "-p", "22"])
 }
@@ -123,6 +156,27 @@ pub fn default_service_specs_with_dropbear_args(dropbear_args: &[&str]) -> Vec<S
     );
     console.new_session = true;
     console.base_backoff_ms = 1_000;
+
+    // Single unified PON + OMCI + EPON-OAM + SeqLock-SHM daemon (`zte-pon-omci` is an alias
+    // to `zte-pond` in `zte-core-bin`, so ONLY one instance must be supervised!).
+    let mut pond = ServiceSpec::new(
+        "zte-pond",
+        ServiceTier::CoreDaemon,
+        "/sbin/zwrt-core",
+        &["zte-pond"],
+        &["dropbear"],
+    );
+    pond.condition = ServiceCondition::PonHardware;
+
+    // FTTR Mini-OLT supervisor (launched only when ZX279201 SPI driver is present).
+    let mut miniolt = ServiceSpec::new(
+        "zte-miniolt",
+        ServiceTier::CoreDaemon,
+        "/sbin/zwrt-core",
+        &["zte-miniolt", "daemon"],
+        &["zte-pond"],
+    );
+    miniolt.condition = ServiceCondition::MiniOltHardware;
 
     vec![
         ServiceSpec::new(
@@ -147,6 +201,7 @@ pub fn default_service_specs_with_dropbear_args(dropbear_args: &[&str]) -> Vec<S
             &["zwrt-netd", "daemon"],
             &["dropbear"],
         ),
+        pond,
         ServiceSpec::new(
             "zwrt-dnsdhcp",
             ServiceTier::CoreDaemon,
@@ -161,6 +216,7 @@ pub fn default_service_specs_with_dropbear_args(dropbear_args: &[&str]) -> Vec<S
             &["zwrt-wifid", "daemon"],
             &["zwrt-netd"],
         ),
+        miniolt,
     ]
 }
 
@@ -308,8 +364,14 @@ impl Supervisor {
         }
     }
 
-    /// Launch services belonging to a specific tier in topological order.
-    pub fn start_tier(&mut self, target_tier: ServiceTier, timeline: &BootTimeline) {
+    /// Launch services belonging to a specific tier in topological order, checking each
+    /// service's hardware-presence condition against `ops`.
+    pub fn start_tier(
+        &mut self,
+        ops: &dyn SysOps,
+        target_tier: ServiceTier,
+        timeline: &BootTimeline,
+    ) {
         let now = monotonic_ms();
         for idx in 0..self.services.len() {
             if self.services[idx].spec.tier != target_tier {
@@ -318,11 +380,23 @@ impl Supervisor {
             let name = self.services[idx].spec.name.clone();
             let binary = self.services[idx].spec.binary.clone();
             let args_preview = self.services[idx].spec.args.join(" ");
+            let condition = self.services[idx].spec.condition;
             let step_label = match target_tier {
                 ServiceTier::Emergency => format!("svc:emergency:{name}"),
                 ServiceTier::CoreDaemon => format!("svc:daemon:{name}"),
             };
             timeline.record_step(3, &step_label, || {
+                if !condition.is_met(ops) {
+                    self.services[idx].state = ServiceState::Unavailable;
+                    return (
+                        StepStatus::Skipped,
+                        format!(
+                            "hardware condition unmet ({}) for {name}",
+                            condition.description()
+                        ),
+                        (),
+                    );
+                }
                 if self.dry_run {
                     self.services[idx].state = ServiceState::Running;
                     self.services[idx].started_at_ms = now;
@@ -352,9 +426,9 @@ impl Supervisor {
     }
 
     /// Launch all services in topological order (Emergency tier first, then CoreDaemon tier).
-    pub fn start_all(&mut self, timeline: &BootTimeline) {
-        self.start_tier(ServiceTier::Emergency, timeline);
-        self.start_tier(ServiceTier::CoreDaemon, timeline);
+    pub fn start_all(&mut self, ops: &dyn SysOps, timeline: &BootTimeline) {
+        self.start_tier(ops, ServiceTier::Emergency, timeline);
+        self.start_tier(ops, ServiceTier::CoreDaemon, timeline);
     }
 
     pub fn spawn_index(&mut self, idx: usize, now_ms: u64) -> io::Result<pid_t> {
@@ -367,7 +441,7 @@ impl Supervisor {
         }
 
         let mut cmd = Command::new(&spec.binary);
-        cmd.args(&spec.args);
+        cmd.args(&spec.args).env("PATH", boot_child_path());
         if spec.new_session {
             // Attach to serial console if available, else /dev/null
             cmd.stdin(Stdio::inherit())

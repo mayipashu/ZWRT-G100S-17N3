@@ -211,6 +211,13 @@ where
     None
 }
 
+/// Convenience entrypoint for `zwrt-init` Phase 2 (`zwrt-wifid caldata-only`):
+/// ensures MT7993 EEPROM caldata is extracted to `/lib/firmware/mediatek/mt7996/g100s-17n3-eeprom.bin`
+/// before `mt7996e.ko` loads, without touching `hostapd` or debugfs.
+pub fn ensure_mt7993_caldata() -> CaldataReport {
+    ensure_caldata(None, None, None)
+}
+
 /// Bootstrap radio caldata before bringing up MT7993 Wi-Fi interfaces.
 /// Uses `ZTE_SYSROOT` when set, or explicit `target_path`/`fallback_path`/`mtd_file_override`.
 pub fn ensure_caldata(
@@ -268,6 +275,12 @@ pub fn ensure_caldata(
     // Step 3: Safe ROM fallback (`mt7990_eeprom_2i5i.bin`) matching `11-mt76-caldata`.
     if let Ok(rom) = fs::read(&fallback_path) {
         if rom.len() >= 4096 && is_supported_mtk_eeprom(&rom) {
+            if target_path != fallback_path && !target_path.exists() {
+                if let Some(parent) = target_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = write_atomic(&target_path.to_string_lossy(), &rom);
+            }
             return report_from_bytes(
                 CaldataStatus::RomFallback,
                 &fallback_path,

@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use zte_sys::json::JsonWriter;
 
 use crate::syscall::{
-    SysOps, MS_MOVE, MS_NOATIME, MS_NODEV, MS_NOEXEC, MS_NOSUID,
+    boot_child_path, SysOps, MS_MOVE, MS_NOATIME, MS_NODEV, MS_NOEXEC, MS_NOSUID,
 };
 use crate::timing::{BootTimeline, StepStatus};
 use crate::watchdog::{WatchdogController, DEFAULT_WDT_TIMEOUT_SECS};
@@ -466,6 +466,12 @@ pub const PHASE2_MODULES: &[ModuleSpec] = &[
     },
 ];
 
+/// Phase 2 pre-kmod caldata bootstrap step executed immediately after `overlayfs-pivot-root`
+/// so `/lib/firmware/mediatek/mt7996/g100s-17n3-eeprom.bin` exists BEFORE `mt7996e.ko` loads
+/// (eliminating the 64-second firmware request timeout `-110` on cold boot).
+pub const PHASE2_CALDATA_STEP: &str = "caldata:mt7993";
+pub const MT7993_CALDATA_PATH: &str = "/lib/firmware/mediatek/mt7996/g100s-17n3-eeprom.bin";
+
 /// One-shot Phase 3 OS initialization hooks executed after Emergency LAN/SSH
 /// and BEFORE core user daemons start.
 #[derive(Debug, Clone, Copy)]
@@ -492,6 +498,31 @@ pub const PHASE3_INIT_HOOKS: &[InitHookSpec] = &[
         args: &["zwrt-fw", "apply"],
     },
 ];
+
+/// Conditional Phase 3 PON initialization hooks executed ONLY when PON hardware
+/// (`/dev/zte-pon` or `/sys/class/net/pon`) is present, BEFORE `zte-pond` starts.
+pub const PHASE3_PON_INIT_HOOKS: &[InitHookSpec] = &[
+    InitHookSpec {
+        step_name: "init:pon-calibrate",
+        program: "/sbin/zwrt-core",
+        args: &["zte-pon-calibrate"],
+    },
+    InitHookSpec {
+        step_name: "init:pon-apply",
+        program: "/sbin/zwrt-core",
+        args: &["zte-ponctl", "apply"],
+    },
+];
+
+/// Detect whether upstream PON hardware (`/dev/zte-pon` or `/sys/class/net/pon`) is present.
+pub fn has_pon_hardware(ops: &dyn SysOps) -> bool {
+    ops.path_exists("/dev/zte-pon") || ops.path_exists("/sys/class/net/pon")
+}
+
+/// Detect whether ZX279201 FTTR Mini-OLT SPI companion hardware is present.
+pub fn has_miniolt_hardware(ops: &dyn SysOps) -> bool {
+    ops.path_exists("/sys/bus/spi/drivers/zx279201")
+}
 
 /// Compute parallelizable topological stages from `ModuleSpec` DAG.
 /// Returns `Err` if a dependency is unknown or a cycle exists.
@@ -869,6 +900,81 @@ fn load_phase1_early_kmods(ops: &dyn SysOps, timeline: &BootTimeline) {
     });
 }
 
+/// Candidate cpufreq scaling_governor sysfs nodes locked to `performance` in Phase 1
+/// (safe fixed-rail 1200 MHz on ZX279133 instead of 1000 MHz `userspace` default).
+pub const PHASE1_CPUFREQ_GOVERNOR_PATHS: &[&str] = &[
+    "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor",
+    "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
+];
+
+/// Set CPU frequency scaling governor to `performance` immediately after sysctl tuning
+/// whenever cpufreq sysfs nodes are present.
+fn setup_cpufreq_performance(ops: &dyn SysOps, timeline: &BootTimeline) {
+    timeline.record_step(1, "cpufreq-performance", || {
+        let mut targets: Vec<String> = Vec::new();
+        let cpufreq_dir = ops.resolve("/sys/devices/system/cpu/cpufreq");
+        if let Ok(entries) = fs::read_dir(&cpufreq_dir) {
+            let mut policies: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(String::from))
+                .filter(|n| n.starts_with("policy"))
+                .collect();
+            policies.sort();
+            for pol in policies {
+                let p = format!("/sys/devices/system/cpu/cpufreq/{pol}/scaling_governor");
+                if ops.path_exists(&p) && !targets.contains(&p) {
+                    targets.push(p);
+                }
+            }
+        }
+        if targets.is_empty() {
+            for &cand in PHASE1_CPUFREQ_GOVERNOR_PATHS {
+                if ops.path_exists(cand) {
+                    targets.push(cand.to_string());
+                    break;
+                }
+            }
+        }
+
+        if targets.is_empty() {
+            return (
+                StepStatus::Skipped,
+                "cpufreq scaling_governor sysfs not present".to_string(),
+                (),
+            );
+        }
+
+        let mut updated = Vec::new();
+        let mut last_err = None;
+        for path in &targets {
+            match ops.write_file(path, "performance\n") {
+                Ok(()) => updated.push(path.as_str()),
+                Err(e) => last_err = Some((path.as_str(), e)),
+            }
+        }
+
+        if !updated.is_empty() {
+            (
+                StepStatus::Ok,
+                format!("governor=performance applied to {}", updated.join(", ")),
+                (),
+            )
+        } else if let Some((path, e)) = last_err {
+            (
+                StepStatus::Failed,
+                format!("write performance to {path} failed: {e}"),
+                (),
+            )
+        } else {
+            (
+                StepStatus::Skipped,
+                "cpufreq scaling_governor sysfs not present".to_string(),
+                (),
+            )
+        }
+    });
+}
+
 /// Setup ZRAM swap on `/sys/block/zram0` (preferred zstd -> lz4).
 fn setup_zram(ops: &dyn SysOps, timeline: &BootTimeline) -> (String, u64) {
     timeline.record_step(1, "zram0-setup", || {
@@ -916,6 +1022,7 @@ fn setup_zram(ops: &dyn SysOps, timeline: &BootTimeline) -> (String, u64) {
 
         let mkswap_ok = Command::new("mkswap")
             .arg("/dev/zram0")
+            .env("PATH", boot_child_path())
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -1039,6 +1146,8 @@ pub fn run_phase1(
             )
         });
 
+        setup_cpufreq_performance(ops, timeline);
+
         let (zram_algo, zram_size) = setup_zram(ops, timeline);
         (wdt, hostname, zram_algo, zram_size)
     })
@@ -1060,6 +1169,13 @@ fn probe_ubifs_source(ops: &dyn SysOps) -> String {
         }
     }
     "ubi0:rootfs_data".to_string()
+}
+
+/// Check whether a Phase 2 module is compiled built-in (`=y`) in `vmlinux`.
+fn is_builtin_kernel_module(ops: &dyn SysOps, mod_name: &str) -> bool {
+    mod_name == "zx279133-ipsec"
+        && (ops.path_exists("/sys/kernel/debug/zx279133-ipsec")
+            || ops.path_exists("/sys/module/zx279133_ipsec"))
 }
 
 /// Phase 2: Mount UBIFS `rootfs_data` + `overlayfs` onto pre-created `/mnt`,
@@ -1177,6 +1293,41 @@ pub fn run_phase2(ops: &dyn SysOps, timeline: &BootTimeline) -> (OverlayMode, us
             }
         });
 
+        // Step 2b+: Extract MT7993 factory EEPROM caldata onto writable overlay BEFORE mt7996e.ko loads.
+        timeline.record_step(2, PHASE2_CALDATA_STEP, || {
+            match ops.run_oneshot("/sbin/zwrt-core", &["zwrt-wifid", "caldata-only"]) {
+                Ok(0) => (
+                    StepStatus::Ok,
+                    "/sbin/zwrt-core zwrt-wifid caldata-only".to_string(),
+                    (),
+                ),
+                primary_res => match ops.run_oneshot(
+                    "/sbin/zwrt-core",
+                    &["zte-wlan-caldata", "-o", MT7993_CALDATA_PATH],
+                ) {
+                    Ok(0) => (
+                        StepStatus::Fallback,
+                        format!(
+                            "/sbin/zwrt-core zte-wlan-caldata -o {MT7993_CALDATA_PATH} (fallback)"
+                        ),
+                        (),
+                    ),
+                    Ok(rc) => (
+                        StepStatus::Fallback,
+                        format!(
+                            "caldata extraction returned non-zero (primary={primary_res:?}, fallback rc={rc})"
+                        ),
+                        (),
+                    ),
+                    Err(e) => (
+                        StepStatus::Skipped,
+                        format!("caldata extractor unavailable: {e}"),
+                        (),
+                    ),
+                },
+            }
+        });
+
         // Step 2c: Parallel ordered kernel module loading across DAG stages + recursive .modinfo deps
         let stages = match resolve_module_stages(PHASE2_MODULES) {
             Ok(s) => s,
@@ -1198,6 +1349,15 @@ pub fn run_phase2(ops: &dyn SysOps, timeline: &BootTimeline) -> (OverlayMode, us
                     handles.push(scope.spawn(move || {
                         let step_name = format!("kmod:s{stage_idx}:{}", spec.name);
                         timeline.record_step(2, &step_name, || {
+                            if is_builtin_kernel_module(ops, spec.name) {
+                                if let Ok(mut g) = loaded_ref.lock() {
+                                    g.insert(normalize_mod_key(spec.name));
+                                    for &al in spec.aliases {
+                                        g.insert(normalize_mod_key(al));
+                                    }
+                                }
+                                return (StepStatus::Ok, "built-in".to_string(), (true, false));
+                            }
                             let mut visiting = HashSet::new();
                             match load_module_with_deps(
                                 ops,
@@ -1320,7 +1480,8 @@ pub fn run_phase3_emergency_lan(ops: &dyn SysOps, timeline: &BootTimeline) -> St
 }
 
 /// Phase 3 one-shot initialization hooks (`zwrt-sandbox init-fortress`, `zwrt-netd apply`,
-/// `zwrt-fw apply`) executed after Emergency LAN/SSH and BEFORE CoreDaemons.
+/// `zwrt-fw apply`, plus conditional PON BOSA calibration & `zte-ponctl apply` when PON
+/// hardware is present) executed after Emergency LAN/SSH and BEFORE CoreDaemons.
 pub fn run_phase3_init_hooks(ops: &dyn SysOps, timeline: &BootTimeline) {
     for hook in PHASE3_INIT_HOOKS {
         timeline.record_step(3, hook.step_name, || match ops.run_oneshot(hook.program, hook.args) {
@@ -1339,6 +1500,51 @@ pub fn run_phase3_init_hooks(ops: &dyn SysOps, timeline: &BootTimeline) {
                 format!("{} unavailable: {e}", hook.program),
                 (),
             ),
+        });
+    }
+
+    let pon_present = has_pon_hardware(ops);
+    if pon_present && ops.path_exists("/sys/class/net/pon") {
+        let _ = ops.net_link_up("pon");
+    }
+
+    for hook in PHASE3_PON_INIT_HOOKS {
+        timeline.record_step(3, hook.step_name, || {
+            if !pon_present {
+                return (
+                    StepStatus::Skipped,
+                    "PON hardware absent (/dev/zte-pon and /sys/class/net/pon not found)"
+                        .to_string(),
+                    (),
+                );
+            }
+            if hook.step_name == "init:pon-calibrate"
+                && ops.path_exists("/var/run/zte-pon-calib.state")
+            {
+                return (
+                    StepStatus::Ok,
+                    "BOSA calibration state already present (/var/run/zte-pon-calib.state)"
+                        .to_string(),
+                    (),
+                );
+            }
+            match ops.run_oneshot(hook.program, hook.args) {
+                Ok(0) => (
+                    StepStatus::Ok,
+                    format!("{} {}", hook.program, hook.args.join(" ")),
+                    (),
+                ),
+                Ok(rc) => (
+                    StepStatus::Fallback,
+                    format!("{} {} exited rc={rc}", hook.program, hook.args.join(" ")),
+                    (),
+                ),
+                Err(e) => (
+                    StepStatus::Skipped,
+                    format!("{} unavailable: {e}", hook.program),
+                    (),
+                ),
+            }
         });
     }
 }
@@ -1374,11 +1580,23 @@ pub fn render_boot_plan(service_order: &[&str], json: bool) -> Result<String, St
         jw.end_arr();
 
         jw.kv_u64("phase1_sysctl_count", PHASE1_SYSCTLS.len() as u64);
+        jw.kv_str("phase1_cpufreq_governor", "performance");
 
         jw.key_arr("phase2_pivot_move_mounts");
         for d in PIVOT_MOVE_MOUNTS {
             jw.val_str(d);
         }
+        jw.end_arr();
+
+        jw.key_arr("phase2_pre_kmod_hooks");
+        jw.begin_obj();
+        jw.kv_str("step", PHASE2_CALDATA_STEP);
+        jw.kv_str("command", "/sbin/zwrt-core zwrt-wifid caldata-only");
+        jw.kv_str(
+            "fallback",
+            "/sbin/zwrt-core zte-wlan-caldata -o /lib/firmware/mediatek/mt7996/g100s-17n3-eeprom.bin",
+        );
+        jw.end_obj();
         jw.end_arr();
 
         jw.key_arr("phase2_module_stages");
@@ -1406,6 +1624,12 @@ pub fn render_boot_plan(service_order: &[&str], json: bool) -> Result<String, St
         }
         jw.end_arr();
 
+        jw.key_arr("phase3_pon_init_hooks");
+        for h in PHASE3_PON_INIT_HOOKS {
+            jw.val_str(&format!("{} {}", h.program, h.args.join(" ")));
+        }
+        jw.end_arr();
+
         jw.key_arr("phase3_service_order");
         for svc in service_order {
             jw.val_str(svc);
@@ -1419,7 +1643,7 @@ pub fn render_boot_plan(service_order: &[&str], json: bool) -> Result<String, St
     let mut out = String::new();
     out.push_str("ZWRT-OS 2.0 Boot Plan (verified acyclic DAG)\n");
     out.push_str(&format!(
-        "Phase 1: {} mounts, watchdog0, {} early kmods (ZRAM/BBR), {} sysctls, ZRAM (zstd/lz4)\n",
+        "Phase 1: {} mounts, watchdog0, {} early kmods (ZRAM/BBR), {} sysctls, cpufreq=performance, ZRAM (zstd/lz4)\n",
         PHASE1_MOUNTS.len(),
         PHASE1_EARLY_MODULES.len(),
         PHASE1_SYSCTLS.len()
@@ -1427,6 +1651,9 @@ pub fn render_boot_plan(service_order: &[&str], json: bool) -> Result<String, St
     out.push_str(&format!(
         "Phase 2: UBIFS rootfs_data + overlayfs on /mnt -> pivot_root(/mnt, /mnt/rom) -> MS_MOVE [{}] (auto tmpfs rescue fallback)\n",
         PIVOT_MOVE_MOUNTS.join(",")
+    ));
+    out.push_str(&format!(
+        "  pre-kmod hook: {PHASE2_CALDATA_STEP} (/sbin/zwrt-core zwrt-wifid caldata-only; fallback zte-wlan-caldata)\n"
     ));
     for (idx, stage) in stages.iter().enumerate() {
         let names: Vec<&str> = stage.iter().map(|m| m.name).collect();
@@ -1438,6 +1665,14 @@ pub fn render_boot_plan(service_order: &[&str], json: bool) -> Result<String, St
         .map(|h| h.args.join(" "))
         .collect();
     out.push_str(&format!("  init hooks: {}\n", hook_names.join(" -> ")));
+    let pon_hook_names: Vec<String> = PHASE3_PON_INIT_HOOKS
+        .iter()
+        .map(|h| h.args.join(" "))
+        .collect();
+    out.push_str(&format!(
+        "  pon init hooks (when PON hw present): {}\n",
+        pon_hook_names.join(" -> ")
+    ));
     out.push_str(&format!("  service order: {}\n", service_order.join(" -> ")));
     Ok(out)
 }

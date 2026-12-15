@@ -508,6 +508,13 @@ mod tests {
 
         let css_raw = gunzip(APP_CSS.bytes).expect("gunzip app.css");
         let css = std::str::from_utf8(&css_raw).expect("css utf8");
+        // Default Bright Luminous Tech Glacier theme + opt-in pearl/mecha/night presets
+        assert!(css.contains("#eef4fc"));
+        assert!(css.contains("#0c172a"));
+        assert!(css.contains("body[data-theme=\"glacier\"]"));
+        assert!(css.contains("body[data-theme=\"pearl\"]"));
+        assert!(css.contains("body[data-theme=\"mecha\"]"));
+        assert!(css.contains("body[data-theme=\"night\"]"));
         assert!(css.contains("#070b14"));
         assert!(css.contains("#0d1424"));
         assert!(css.contains("tabular-nums"));
@@ -624,5 +631,85 @@ mod tests {
             !js.contains("dscp: 'EF'"),
             "stale string DSCP arg must not exist"
         );
+    }
+
+    #[test]
+    fn bright_glacier_default_cmdk_zero_demo_live_and_pppoe_form() {
+        let html_raw = gunzip(INDEX_HTML.bytes).expect("gunzip index.html");
+        let html = std::str::from_utf8(&html_raw).expect("html utf8");
+
+        // 1. Glacier Bright Luminous Tech default + 4-preset switcher + Cmd+K modal
+        assert!(html.contains("<body data-theme=\"glacier\">"));
+        for required in [
+            "id=\"theme-switcher\"",
+            "data-set-theme=\"glacier\"",
+            "data-set-theme=\"pearl\"",
+            "data-set-theme=\"mecha\"",
+            "data-set-theme=\"night\"",
+            "冰川蓝",
+            "珠光白",
+            "机甲紫",
+            "暗夜",
+            "id=\"btn-cmdk\"",
+            "id=\"modal-cmdk\"",
+            "id=\"cmdk-input\"",
+            "id=\"cmdk-list\"",
+        ] {
+            assert!(html.contains(required), "index.html missing theme/Cmd+K element: {required}");
+        }
+
+        // 2. No hardcoded fake demo numbers baked into static HTML
+        for forbidden in ["1.84 Gbps", "-18.4 dBm", "162.4 kpps", "18 Active", "116 / 384M"] {
+            assert!(
+                !html.contains(forbidden),
+                "index.html must not hardcode fake demo value: {forbidden}"
+            );
+        }
+
+        // 3. Full PPPoE / Multi-WAN form for wan0 & wan1
+        for required in [
+            "id=\"wan0-device\"",
+            "id=\"wan0-proto\"",
+            "id=\"wan0-vlan\"",
+            "id=\"wan0-user\"",
+            "id=\"wan0-pass\"",
+            "id=\"wan0-pass-eye\"",
+            "id=\"wan0-ip\"",
+            "id=\"wan0-mask\"",
+            "id=\"wan0-gw\"",
+            "id=\"wan1-device\"",
+            "id=\"wan1-proto\"",
+            "id=\"wan1-vlan\"",
+            "id=\"wan1-user\"",
+            "id=\"wan1-pass\"",
+            "id=\"wan1-pass-eye\"",
+            "id=\"wan1-ip\"",
+            "id=\"wan1-mask\"",
+            "id=\"wan1-gw\"",
+            "id=\"btn-wan-dial-save\"",
+            "保存并立即拨号",
+        ] {
+            assert!(html.contains(required), "index.html missing PPPoE/WAN form control: {required}");
+        }
+
+        // 4. Zero-demo LIVE mode purge, Cmd+K keyboard nav, theme persistence, and PPPoE TOML commit
+        let js_raw = gunzip(APP_JS.bytes).expect("gunzip app.js");
+        let js = std::str::from_utf8(&js_raw).expect("js utf8");
+        for required in [
+            "localStorage.getItem('zwrt_theme')",
+            "state.live = true",
+            "enterLiveMode()",
+            "probe.status === 0",
+            "未连接 / -- dBm",
+            "PD0 懒池待机 · 已省 5 MiB",
+            "bpool_state",
+            "ArrowDown",
+            "ArrowUp",
+            "buildUpdatedConfigToml",
+            "/api/v2/config",
+            "saveAndDialWan",
+        ] {
+            assert!(js.contains(required), "app.js missing required live/UI logic: {required}");
+        }
     }
 }

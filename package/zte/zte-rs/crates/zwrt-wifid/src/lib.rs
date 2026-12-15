@@ -12,8 +12,8 @@ pub mod supervisor;
 pub mod telemetry;
 
 pub use caldata::{
-    ensure_caldata, extract_mt799x_from_buffer, is_supported_mtk_eeprom, parse_mt7993_paramtag_macs,
-    CaldataReport, CaldataStatus,
+    ensure_caldata, ensure_mt7993_caldata, extract_mt799x_from_buffer, is_supported_mtk_eeprom,
+    parse_mt7993_paramtag_macs, CaldataReport, CaldataStatus,
 };
 pub use cli::run_cli;
 pub use config::{
@@ -30,7 +30,11 @@ pub use hw_tune::{
     apply_aql_budget, configure_woe, read_aql_status, read_woe_module_state,
     rewrite_mt7996e_modconf, tune_wifi_woe_irqs, AqlApplyReport, PhyAqlReport, WoeModuleState,
 };
-pub use supervisor::{radio_config_paths, HostapdSupervisor, DEFAULT_HOSTAPD_BIN};
+pub use supervisor::{
+    ensure_vaps_exist, extract_vap_ifaces_from_configs, plan_vap_creation, radio_config_paths,
+    HostapdSupervisor, IwCommand, VapEnsureReport, DEFAULT_HOSTAPD_BIN, DEFAULT_HOSTAPD_LOG,
+    DEFAULT_IW_BIN, DEFAULT_MT7993_PHY,
+};
 pub use telemetry::{
     collect_telemetry, merge_stations, parse_woe_tx_peers, parse_zx279133_wifi, parse_zx279133_woe,
     write_state_json, UnifiedStation, WifiStateSnapshot, WoePeerRecord, ZxWifiDebug,
@@ -898,6 +902,170 @@ mobility_domain = "4f57"
         // Verify clean SIGTERM stop
         sup.stop();
         assert!(!sup.is_running());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn caldata_only_subcommand_runs_fast_without_touching_hostapd() {
+        static CALDATA_ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = CALDATA_ENV_LOCK.lock().unwrap();
+
+        let tmp = temp_dir("caldata_only");
+        let fw_dir = tmp.join("lib/firmware/mediatek/mt7996");
+        fs::create_dir_all(&fw_dir).unwrap();
+
+        // Provide ROM fallback EEPROM under ZTE_SYSROOT; verify ensure_mt7993_caldata installs target
+        let mut rom = vec![0xffu8; 7680];
+        rom[0] = 0x93;
+        rom[1] = 0x79;
+        rom[0x04..0x0a].copy_from_slice(&[0xd4, 0x72, 0x26, 0x11, 0x22, 0x01]);
+        rom[0x0a..0x10].copy_from_slice(&[0xd4, 0x72, 0x26, 0x11, 0x22, 0x02]);
+        fs::write(fw_dir.join("mt7990_eeprom_2i5i.bin"), &rom).unwrap();
+
+        std::env::set_var("ZTE_SYSROOT", &tmp);
+
+        let t0 = std::time::Instant::now();
+        let rep1 = ensure_mt7993_caldata();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "caldata-only must complete rapidly"
+        );
+        assert_eq!(rep1.status, CaldataStatus::RomFallback);
+        assert_eq!(rep1.chip_id.as_deref(), Some("0x7993"));
+        assert!(
+            fw_dir.join("g100s-17n3-eeprom.bin").exists(),
+            "ROM fallback must populate g100s-17n3-eeprom.bin for mt7996e firmware loader"
+        );
+
+        // Second call sees g100s-17n3-eeprom.bin already present
+        let rep2 = ensure_mt7993_caldata();
+        assert_eq!(rep2.status, CaldataStatus::AlreadyPresent);
+
+        // CLI `zwrt-wifid caldata-only` (text + --json) must return 0 and NOT touch hostapd dir
+        assert_eq!(run_cli(&["zwrt-wifid".into(), "caldata-only".into()]), 0);
+        assert_eq!(
+            run_cli(&["zwrt-wifid".into(), "caldata-only".into(), "--json".into()]),
+            0
+        );
+        assert!(
+            !tmp.join("run/zwrt/hostapd").exists(),
+            "caldata-only must not generate hostapd configs or spawn hostapd"
+        );
+
+        std::env::remove_var("ZTE_SYSROOT");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vap_creation_command_planning_and_hostapd_log_capture() {
+        let tmp = temp_dir("vap_plan");
+        let sys_root = tmp.join("sys");
+        let ifaces = vec!["phy0.0-ap0".to_string(), "phy0.1-ap0".to_string()];
+
+        // 1. When phy0 is absent (test host / pre-kmod), plan MUST be empty
+        assert!(plan_vap_creation(&sys_root, "phy0", &ifaces).is_empty());
+
+        // 2. When phy0 exists + default wlan0 exists + both VAPs missing:
+        //    MUST delete wlan0 first, then add phy0.0-ap0 and phy0.1-ap0 with `type __ap`
+        fs::create_dir_all(sys_root.join("class/ieee80211/phy0")).unwrap();
+        fs::create_dir_all(sys_root.join("class/net/wlan0")).unwrap();
+        let plan = plan_vap_creation(&sys_root, "phy0", &ifaces);
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[0].args, vec!["dev", "wlan0", "del"]);
+        assert_eq!(
+            plan[1].args,
+            vec!["phy", "phy0", "interface", "add", "phy0.0-ap0", "type", "__ap"]
+        );
+        assert_eq!(
+            plan[2].args,
+            vec!["phy", "phy0", "interface", "add", "phy0.1-ap0", "type", "__ap"]
+        );
+
+        // 3. Partial existence: phy0.0-ap0 exists, wlan0 removed -> ONLY create phy0.1-ap0
+        fs::remove_dir_all(sys_root.join("class/net/wlan0")).unwrap();
+        fs::create_dir_all(sys_root.join("class/net/phy0.0-ap0")).unwrap();
+        let plan_partial = plan_vap_creation(&sys_root, "phy0", &ifaces);
+        assert_eq!(plan_partial.len(), 1);
+        assert_eq!(
+            plan_partial[0].args,
+            vec!["phy", "phy0", "interface", "add", "phy0.1-ap0", "type", "__ap"]
+        );
+
+        // 4. Both VAPs present -> idempotent empty plan (even if wlan0 existed)
+        fs::create_dir_all(sys_root.join("class/net/phy0.1-ap0")).unwrap();
+        fs::create_dir_all(sys_root.join("class/net/wlan0")).unwrap();
+        assert!(plan_vap_creation(&sys_root, "phy0", &ifaces).is_empty());
+
+        // 5. Missing `iw` binary degrades gracefully with warning
+        fs::remove_dir_all(sys_root.join("class/net/phy0.1-ap0")).unwrap();
+        let missing_iw_rep = ensure_vaps_exist(
+            &ifaces,
+            Some(&sys_root),
+            Some(&tmp.join("nonexistent-iw")),
+        );
+        assert!(missing_iw_rep.phy_present);
+        assert_eq!(missing_iw_rep.planned.len(), 2);
+        assert_eq!(missing_iw_rep.executed, 0);
+        assert!(!missing_iw_rep.warnings.is_empty());
+
+        // 6. Live HostapdSupervisor invokes mock `iw` before `hostapd` and captures stdout/stderr to hostapd.log
+        let iw_log = tmp.join("iw.log");
+        let mock_iw = tmp.join("mock-iw.sh");
+        fs::write(
+            &mock_iw,
+            format!("#!/bin/sh\necho \"$*\" >> \"{}\"\nexit 0\n", iw_log.display()),
+        )
+        .unwrap();
+        let mock_hostapd = tmp.join("mock-hostapd-log.sh");
+        fs::write(
+            &mock_hostapd,
+            "#!/bin/sh\necho \"hostapd-stdout-ready\"\necho \"hostapd-stderr-diag\" >&2\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&mock_iw, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&mock_hostapd, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let out_dir = tmp.join("hostapd_run");
+        let cfg = WifiConfig::default();
+        let bundle = generate_hostapd_configs(&cfg).unwrap();
+        let _ = write_hostapd_bundle(&out_dir, &bundle).unwrap();
+        let radio_cfgs = radio_config_paths(&out_dir, &bundle);
+        assert_eq!(
+            extract_vap_ifaces_from_configs(&radio_cfgs),
+            vec!["phy0.0-ap0".to_string(), "phy0.1-ap0".to_string()]
+        );
+
+        let log_file = out_dir.join("hostapd.log");
+        let mut sup = HostapdSupervisor::new(mock_hostapd, radio_cfgs, Some(tmp.join("ctrl")))
+            .with_sys_root(sys_root.clone())
+            .with_iw_bin(mock_iw)
+            .with_log_path(log_file.clone());
+        assert!(sup.spawn_if_needed());
+
+        // Wait briefly for mock hostapd to emit stdout/stderr into hostapd.log
+        let mut log_txt = String::new();
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(25));
+            if let Ok(s) = fs::read_to_string(&log_file) {
+                log_txt = s;
+                if log_txt.contains("hostapd-stdout-ready") && log_txt.contains("hostapd-stderr-diag") {
+                    break;
+                }
+            }
+        }
+        sup.stop();
+
+        let iw_recorded = fs::read_to_string(&iw_log).unwrap();
+        assert!(iw_recorded.contains("dev wlan0 del"));
+        assert!(iw_recorded.contains("phy phy0 interface add phy0.1-ap0 type __ap"));
+        assert!(log_txt.contains("hostapd-stdout-ready"));
+        assert!(log_txt.contains("hostapd-stderr-diag"));
+        assert!(log_txt.contains("vap-init: iw dev wlan0 del"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

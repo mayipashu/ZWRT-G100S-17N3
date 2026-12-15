@@ -344,6 +344,10 @@ impl Default for FirewallConfig {
                     interfaces: vec![
                         "pon".to_string(),
                         "pppoe-wan".to_string(),
+                        "pppoe-wan0".to_string(),
+                        "pppoe-wan1".to_string(),
+                        "ppp0".to_string(),
+                        "ppp1".to_string(),
                         "wan0".to_string(),
                         "wan1".to_string(),
                     ],
@@ -902,6 +906,10 @@ impl FirewallConfig {
                 } else if name == "wan" {
                     ifaces.push("pon".to_string());
                     ifaces.push("pppoe-wan".to_string());
+                    ifaces.push("pppoe-wan0".to_string());
+                    ifaces.push("pppoe-wan1".to_string());
+                    ifaces.push("ppp0".to_string());
+                    ifaces.push("ppp1".to_string());
                 } else {
                     ifaces.push(format!("br-{name}"));
                 }

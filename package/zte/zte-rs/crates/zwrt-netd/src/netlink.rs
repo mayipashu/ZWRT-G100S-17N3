@@ -157,6 +157,8 @@ pub const SIOCGIFMTU: c_ulong = 0x8921;
 pub const SIOCSIFMTU: c_ulong = 0x8922;
 pub const SIOCGIFHWADDR: c_ulong = 0x8927;
 pub const SIOCGIFINDEX: c_ulong = 0x8933;
+pub const SIOCBRADDIF: c_ulong = 0x89a2;
+pub const SIOCBRDELIF: c_ulong = 0x89a3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -549,6 +551,11 @@ pub fn build_enslave_port(seq: u32, port_ifindex: i32, master_ifindex: i32) -> V
     });
     b.put_attr_i32(IFLA_MASTER, master_ifindex);
     b.finish()
+}
+
+/// Build an `RTM_SETLINK` message with `IFLA_MASTER = 0` to detach `port_ifindex` from its bridge.
+pub fn build_unslave_port(seq: u32, port_ifindex: i32) -> Vec<u8> {
+    build_enslave_port(seq, port_ifindex, 0)
 }
 
 pub fn build_create_vlan(seq: u32, name: &str, parent_ifindex: i32, vlan_id: u16) -> Vec<u8> {
@@ -1283,6 +1290,13 @@ impl RtNetlinkSocket {
         self.send_and_ack(&msg, seq)
     }
 
+    /// Detach `port_ifindex` from its current bridge/master via RTNETLINK `IFLA_MASTER = 0`.
+    pub fn unslave_port(&mut self, port_ifindex: i32) -> io::Result<()> {
+        let seq = self.next_seq();
+        let msg = build_unslave_port(seq, port_ifindex);
+        self.send_and_ack(&msg, seq)
+    }
+
     pub fn create_vlan(&mut self, name: &str, parent_ifindex: i32, vlan_id: u16) -> io::Result<()> {
         let seq = self.next_seq();
         let msg = build_create_vlan(seq, name, parent_ifindex, vlan_id);
@@ -1612,6 +1626,26 @@ pub fn ioctl_get_mac(ifname: &str) -> io::Result<[u8; 6]> {
         let mut mac = [0u8; 6];
         mac.copy_from_slice(&req.sa_data[..6]);
         Ok(mac)
+    }
+}
+
+/// Remove `port` from `bridge` via legacy `SIOCBRDELIF` ioctl (fallback for RTNETLINK `IFLA_MASTER=0`).
+pub fn ioctl_bridge_del_if(bridge: &str, port: &str) -> io::Result<()> {
+    let port_idx = ioctl_ifindex(port)?;
+    let fd = open_inet_dgram()?;
+    let mut req = IfReqInt {
+        ifr_name: [0; 16],
+        ifr_val: port_idx as c_int,
+        _pad: [0; 20],
+    };
+    copy_str_to_buf(&mut req.ifr_name, bridge);
+    let rc = unsafe { ioctl(fd, SIOCBRDELIF, &mut req as *mut _ as *mut c_void) };
+    let err = io::Error::last_os_error();
+    unsafe { close(fd) };
+    if rc < 0 {
+        Err(err)
+    } else {
+        Ok(())
     }
 }
 

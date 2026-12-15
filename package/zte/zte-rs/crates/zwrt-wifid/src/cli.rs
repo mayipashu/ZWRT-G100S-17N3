@@ -10,12 +10,14 @@ use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{signal, SIGINT, SIGTERM};
 use zte_sys::sysfs::resolve_path;
 
-use crate::caldata::ensure_caldata;
+use crate::caldata::{ensure_caldata, ensure_mt7993_caldata};
 use crate::config::{AqlBudget, WifiConfig};
 use crate::ctrl_iface::{list_ctrl_sockets, ChanSwitchRequest, HostapdCtrlClient};
 use crate::hostapd_cfg::{generate_hostapd_configs, write_hostapd_bundle};
 use crate::hw_tune::{apply_aql_budget, configure_woe};
-use crate::supervisor::{radio_config_paths, HostapdSupervisor, DEFAULT_HOSTAPD_BIN};
+use crate::supervisor::{
+    ensure_vaps_exist, radio_config_paths, HostapdSupervisor, DEFAULT_HOSTAPD_BIN,
+};
 use crate::telemetry::{collect_telemetry, write_state_json};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -28,6 +30,7 @@ const USAGE: &str = "\
 Usage: zwrt-wifid <command> [options]
 
 Commands:
+  caldata-only    Extract/verify MT7993 factory EEPROM caldata immediately (<30ms, for Phase 2 before mt7996e.ko)
   daemon          Run caldata bootstrap, apply AQL/WOE, generate hostapd configs, and refresh /run/zwrt/wifi-state.json
   apply           Bootstrap caldata, generate hostapd configs, tune AQL/WOE, and RELOAD hostapd via ctrl_iface
   status          Show unified MT7993 radio, MLO, caldata, AQL, WOE, and station telemetry
@@ -193,6 +196,12 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 0;
     };
 
+    // Fast path for early Phase 2 boot: extract MT7993 caldata immediately (<30ms)
+    // without loading config.toml, touching debugfs, or launching hostapd.
+    if cmd == "caldata-only" {
+        return cmd_caldata_only(json_mode);
+    }
+
     let mut cfg = match WifiConfig::load(config_path.as_deref()) {
         Ok(c) => c,
         Err(e) => return print_error(json_mode, &e),
@@ -241,6 +250,43 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 }
 
+fn configured_vap_ifaces(cfg: &WifiConfig) -> Vec<String> {
+    let mut ifaces = Vec::with_capacity(2);
+    if cfg.radio_2g.enabled && !cfg.radio_2g.ifname.is_empty() {
+        ifaces.push(cfg.radio_2g.ifname.clone());
+    }
+    if cfg.radio_5g.enabled
+        && !cfg.radio_5g.ifname.is_empty()
+        && !ifaces.contains(&cfg.radio_5g.ifname)
+    {
+        ifaces.push(cfg.radio_5g.ifname.clone());
+    }
+    ifaces
+}
+
+fn cmd_caldata_only(json_mode: bool) -> i32 {
+    let caldata = ensure_mt7993_caldata();
+    if json_mode {
+        let mut w = JsonWriter::with_capacity(512);
+        w.begin_obj();
+        w.kv_bool("ok", true);
+        w.key("caldata");
+        caldata.write_json(&mut w);
+        w.end_obj();
+        println!("{}", w.as_str());
+    } else {
+        println!(
+            "zwrt-wifid: caldata status={} path={} size={} source={} chip={}",
+            caldata.status.as_str(),
+            caldata.path,
+            caldata.size_bytes,
+            caldata.source,
+            caldata.chip_id.as_deref().unwrap_or("unknown")
+        );
+    }
+    0
+}
+
 fn cmd_apply(
     cfg: &WifiConfig,
     debugfs_override: Option<&Path>,
@@ -261,6 +307,11 @@ fn cmd_apply(
         match write_hostapd_bundle(&resolve_path(&cfg.hostapd_out_dir), &bundle) {
             Ok(paths) => written_files = paths,
             Err(e) => return print_error(json_mode, &e),
+        }
+        let vap_ifaces = configured_vap_ifaces(cfg);
+        let vap_rep = ensure_vaps_exist(&vap_ifaces, None, None);
+        for w in &vap_rep.warnings {
+            eprintln!("zwrt-wifid: {w}");
         }
         let aql_rep = apply_aql_budget(debugfs_override, cfg.aql);
         aql_phys_count = aql_rep.phys.len();
@@ -348,11 +399,14 @@ fn cmd_daemon(
         // (`radio_2g` and `radio_5g`; standalone `mlo_group` lacks `hw_mode`/`channel`).
         if !run_once {
             let radio_cfgs = radio_config_paths(&out_dir, &bundle);
+            let vap_ifaces = configured_vap_ifaces(cfg);
             let mut sup = HostapdSupervisor::new(
                 hostapd_bin.to_path_buf(),
                 radio_cfgs,
                 Some(resolve_path(&cfg.ctrl_dir)),
-            );
+            )
+            .with_vap_ifaces(vap_ifaces)
+            .with_log_path(out_dir.join("hostapd.log"));
             sup.spawn_if_needed();
             supervisor = Some(sup);
         }

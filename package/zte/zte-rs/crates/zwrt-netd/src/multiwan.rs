@@ -4,8 +4,8 @@
 
 #![allow(dead_code)]
 
-use crate::config::{MultiWanCfg, MultiWanMode, WanCfg};
-use crate::netlink::{EcmpNextHop, RtNetlinkSocket, RT_TABLE_MAIN};
+use crate::config::{MultiWanCfg, MultiWanMode, WanCfg, WanProto};
+use crate::netlink::{EcmpNextHop, IpAddrKind, RtNetlinkSocket, RT_TABLE_MAIN};
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -91,6 +91,7 @@ pub struct WanRuntime {
     pub cfg: WanCfg,
     pub state: WanHealthState,
     pub link_up: bool,
+    pub active_l3_ifname: Option<String>,
     pub ipv4: Option<Ipv4Addr>,
     pub gateway_v4: Option<Ipv4Addr>,
     pub consecutive_ok: u32,
@@ -115,6 +116,7 @@ impl WanRuntime {
             cfg,
             state: WanHealthState::Unknown,
             link_up: true,
+            active_l3_ifname: None,
             ipv4,
             gateway_v4,
             consecutive_ok: 0,
@@ -184,6 +186,13 @@ impl WanRuntime {
             }
         }
         changed
+    }
+
+    pub fn effective_l3_ifname(&self) -> String {
+        if let Some(ref active) = self.active_l3_ifname {
+            return active.clone();
+        }
+        self.cfg.l3_ifname()
     }
 
     pub fn force_link_down(&mut self, now_ms: u64) -> bool {
@@ -267,7 +276,7 @@ impl MultiWanController {
                 let best = healthy[0];
                 DefaultRoutePlan::Single {
                     wan_name: best.cfg.name.clone(),
-                    ifname: best.cfg.ifname.clone(),
+                    ifname: best.effective_l3_ifname(),
                     gateway: best.gateway_v4,
                     table_id: best.cfg.table_id,
                     metric: best.cfg.metric,
@@ -278,7 +287,7 @@ impl MultiWanController {
                     let best = healthy[0];
                     DefaultRoutePlan::Single {
                         wan_name: best.cfg.name.clone(),
-                        ifname: best.cfg.ifname.clone(),
+                        ifname: best.effective_l3_ifname(),
                         gateway: best.gateway_v4,
                         table_id: best.cfg.table_id,
                         metric: best.cfg.metric,
@@ -290,7 +299,7 @@ impl MultiWanController {
                             .map(|w| {
                                 (
                                     w.cfg.name.clone(),
-                                    w.cfg.ifname.clone(),
+                                    w.effective_l3_ifname(),
                                     w.gateway_v4,
                                     w.cfg.weight.max(1),
                                 )
@@ -362,10 +371,13 @@ impl MultiWanController {
                 continue;
             }
             let name = self.wans[idx].cfg.name.clone();
-            let ifname = self.wans[idx].cfg.ifname.clone();
+            let l2_ifname = self.wans[idx].cfg.ifname.clone();
+            let l3_ifname = self.wans[idx].effective_l3_ifname();
 
             // Instant physical carrier-drop fast-path (0 ms latency!)
-            if Self::check_carrier(&ifname) == Some(false) {
+            let carrier = Self::check_carrier(&l2_ifname)
+                .or_else(|| Self::check_carrier(self.wans[idx].cfg.base_device()));
+            if carrier == Some(false) {
                 let changed = self.wans[idx].force_link_down(now);
                 if changed && allow_hw_flush {
                     let wan_id = self.wans[idx].cfg.wan_id;
@@ -385,13 +397,28 @@ impl MultiWanController {
                         reachable: false,
                         rtt_us: 0,
                         method: ProbeMethod::Tcp,
-                        target: ifname,
+                        target: l2_ifname,
                         error: Some("carrier down".to_string()),
+                    },
+                ));
+            } else if self.wans[idx].cfg.proto == WanProto::Pppoe
+                && crate::netlink::ioctl_ifindex(&l3_ifname).is_err()
+            {
+                self.wans[idx].link_up = false;
+                let _ = self.apply_probe_result(idx, false, 0, now, allow_hw_flush);
+                results.push((
+                    name,
+                    ProbeOutcome {
+                        reachable: false,
+                        rtt_us: 0,
+                        method: ProbeMethod::Tcp,
+                        target: l3_ifname,
+                        error: Some("ppp interface not up".to_string()),
                     },
                 ));
             } else {
                 self.wans[idx].link_up = true;
-                to_probe.push((idx, name, ifname, self.wans[idx].cfg.probe_targets.clone()));
+                to_probe.push((idx, name, l3_ifname, self.wans[idx].cfg.probe_targets.clone()));
             }
         }
 
@@ -435,6 +462,86 @@ impl MultiWanController {
         results
     }
 
+    /// Inspect kernel RTNETLINK links & IPv4 addresses to detect `ppp*` (and DHCP/static)
+    /// IP assignments. Returns WAN names that newly gained an IPv4 address (transitioned to UP).
+    pub fn sync_live_wan_addrs(&mut self, nl: &mut RtNetlinkSocket) -> Vec<String> {
+        let Ok(links) = nl.dump_links() else {
+            return Vec::new();
+        };
+        let Ok(addrs) = nl.dump_addrs(zte_sys::libc_ffi::AF_INET as u8) else {
+            return Vec::new();
+        };
+
+        let ppp_wan_count = self
+            .wans
+            .iter()
+            .filter(|w| w.cfg.enabled && w.cfg.proto == WanProto::Pppoe)
+            .count();
+
+        let mut newly_up = Vec::new();
+        for w in &mut self.wans {
+            if !w.cfg.enabled {
+                continue;
+            }
+            let prev_ip = w.ipv4;
+            if w.cfg.proto == WanProto::Pppoe {
+                let expected_ppp = w.cfg.ppp_ifname();
+                let alt_ppp = format!("ppp{}", w.cfg.wan_id);
+                let matched_link = links
+                    .iter()
+                    .find(|l| l.up && (l.name == expected_ppp || l.name == alt_ppp))
+                    .or_else(|| {
+                        if ppp_wan_count == 1 {
+                            links.iter().find(|l| l.up && l.name.starts_with("ppp"))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(link) = matched_link {
+                    w.active_l3_ifname = Some(link.name.clone());
+                    let ip4 = addrs.iter().find_map(|a| {
+                        if a.ifindex == link.ifindex as u32 {
+                            match a.addr {
+                                IpAddrKind::V4(ip) if !ip.is_unspecified() => Some(ip),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    w.ipv4 = ip4;
+                    if ip4.is_some() {
+                        w.link_up = true;
+                        if prev_ip.is_none() {
+                            newly_up.push(w.cfg.name.clone());
+                        }
+                    }
+                } else {
+                    w.active_l3_ifname = None;
+                    w.ipv4 = None;
+                }
+            } else if let Some(link) = links.iter().find(|l| l.name == w.cfg.ifname && l.up) {
+                let ip4 = addrs.iter().find_map(|a| {
+                    if a.ifindex == link.ifindex as u32 {
+                        match a.addr {
+                            IpAddrKind::V4(ip) if !ip.is_unspecified() => Some(ip),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                });
+                if let Some(ip) = ip4 {
+                    w.ipv4 = Some(ip);
+                    if prev_ip.is_none() {
+                        newly_up.push(w.cfg.name.clone());
+                    }
+                }
+            }
+        }
+        newly_up
+    }
+
     /// Apply computed default + per-WAN policy routes via RTNETLINK.
     pub fn apply_routes(&self, nl: &mut RtNetlinkSocket) -> io::Result<usize> {
         let mut applied = 0usize;
@@ -442,7 +549,8 @@ impl MultiWanController {
             if !w.cfg.enabled {
                 continue;
             }
-            let Ok(oif) = crate::netlink::ioctl_ifindex(&w.cfg.ifname) else {
+            let l3_if = w.effective_l3_ifname();
+            let Ok(oif) = crate::netlink::ioctl_ifindex(&l3_if) else {
                 continue;
             };
             // Per-WAN table default route (tables 100, 101, 102...)

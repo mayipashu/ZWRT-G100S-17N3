@@ -8,61 +8,61 @@ pub const INDEX_HTML: StaticAsset = StaticAsset {
     mime: "text/html; charset=utf-8",
     bytes: include_bytes!("../assets/index.html.gz"),
     gzipped: true,
-    etag: r#""zwrt2-1afe63fb1c4598c1""#,
+    etag: r#""zwrt2-b33dc2f289d6935f""#,
 };
 
 pub const APP_CSS: StaticAsset = StaticAsset {
     mime: "text/css; charset=utf-8",
     bytes: include_bytes!("../assets/app.css.gz"),
     gzipped: true,
-    etag: r#""zwrt2-a32276b2c8480d83""#,
+    etag: r#""zwrt2-2e420460d05ff1f1""#,
 };
 
 pub const APP_JS: StaticAsset = StaticAsset {
     mime: "application/javascript; charset=utf-8",
     bytes: include_bytes!("../assets/app.js.gz"),
     gzipped: true,
-    etag: r#""zwrt2-568bc5c4b024753a""#,
+    etag: r#""zwrt2-b2213672fc832dc1""#,
 };
 
 pub const MANIFEST_JSON: StaticAsset = StaticAsset {
     mime: "application/manifest+json; charset=utf-8",
     bytes: include_bytes!("../assets/manifest.json.gz"),
     gzipped: true,
-    etag: r#""zwrt2-63fc80fbc67c9968""#,
+    etag: r#""zwrt2-39f105be7fb1bbb0""#,
 };
 
 pub const SW_JS: StaticAsset = StaticAsset {
     mime: "application/javascript; charset=utf-8",
     bytes: include_bytes!("../assets/sw.js.gz"),
     gzipped: true,
-    etag: r#""zwrt2-c6bc91f9855980b1""#,
+    etag: r#""zwrt2-2fe7ae7ff9eb6e1b""#,
 };
 
 pub const ICON_SVG: StaticAsset = StaticAsset {
     mime: "image/svg+xml",
     bytes: include_bytes!("../assets/icon.svg.gz"),
     gzipped: true,
-    etag: r#""zwrt2-9fc0f1b03dbfca8b""#,
+    etag: r#""zwrt2-5934b068ec71a525""#,
 };
 
 pub const ALL_ASSETS: &[AssetEntry] = &[
     AssetEntry {
         route: "/index.html",
         source_file: "index.html",
-        raw_bytes: 46671,
+        raw_bytes: 59294,
         asset: INDEX_HTML,
     },
     AssetEntry {
         route: "/app.css",
         source_file: "app.css",
-        raw_bytes: 21985,
+        raw_bytes: 33628,
         asset: APP_CSS,
     },
     AssetEntry {
         route: "/app.js",
         source_file: "app.js",
-        raw_bytes: 77693,
+        raw_bytes: 125928,
         asset: APP_JS,
     },
     AssetEntry {
@@ -74,13 +74,13 @@ pub const ALL_ASSETS: &[AssetEntry] = &[
     AssetEntry {
         route: "/sw.js",
         source_file: "sw.js",
-        raw_bytes: 1946,
+        raw_bytes: 1847,
         asset: SW_JS,
     },
     AssetEntry {
         route: "/icon.svg",
         source_file: "icon.svg",
-        raw_bytes: 1628,
+        raw_bytes: 1288,
         asset: ICON_SVG,
     },
 ];

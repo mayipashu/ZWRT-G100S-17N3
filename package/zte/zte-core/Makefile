@@ -74,9 +74,7 @@ define Package/zte-core/install
 	$(INSTALL_DIR) $(1)/sbin $(1)/usr/sbin $(1)/usr/libexec
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/aarch64-unknown-linux-musl/release/zte-core $(1)/usr/sbin/zte-core
 	$(LN) /usr/sbin/zte-core $(1)/sbin/zwrt-core
-	for app in $(ZWRT_20_APPLETS); do \
-		$(LN) zwrt-core $(1)/sbin/$$app; \
-	done
+	$(foreach app,$(ZWRT_20_APPLETS),$(LN) zwrt-core $(1)/sbin/$(app);)
 	$(LN) ../sbin/zte-core $(1)/usr/libexec/zx279133-wan-ports
 	$(LN) zte-core $(1)/usr/sbin/cpupin
 	$(LN) zte-core $(1)/usr/sbin/client-limits
