@@ -28,7 +28,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 diff --git a/mt7996/main.c b/mt7996/main.c
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -1388,6 +1388,9 @@ mt7996_mac_sta_event(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+@@ -1392,6 +1392,9 @@ mt7996_mac_sta_event(struct mt7996_dev *dev, struct ieee80211_vif *vif,
  
  		switch (ev) {
  		case MT76_STA_EVENT_ASSOC:

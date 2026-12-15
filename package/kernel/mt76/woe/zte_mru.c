@@ -21,9 +21,20 @@ static bool zte_mru_supported(struct mt7996_dev *dev)
 		of_machine_is_compatible("zte,g100p-17n3-256m"));
 }
 
-static int zte_mru_apply(struct mt7996_dev *dev, bool enable)
+static bool zte_mru_ready(struct mt7996_dev *dev)
 {
 	struct mt7996_phy *phy = mt7996_band_phy(dev, NL80211_BAND_5GHZ);
+
+	return phy && phy->mt76->band_idx == MT_BAND1 &&
+	       phy->mt76->chandef.chan &&
+	       phy->mt76->chandef.chan->band == NL80211_BAND_5GHZ &&
+	       test_bit(MT76_STATE_RUNNING, &phy->mt76->state) &&
+	       !test_bit(MT76_MCU_RESET, &dev->mphy.state) &&
+	       !(READ_ONCE(dev->recovery.state) & MT_MCU_CMD_WDT_MASK);
+}
+
+static int zte_mru_apply(struct mt7996_dev *dev, bool enable)
+{
 	struct {
 		u8 reserved[4];
 		__le16 tag, len;
@@ -42,28 +53,47 @@ static int zte_mru_apply(struct mt7996_dev *dev, bool enable)
 	lockdep_assert_held(&dev->mt76.mutex);
 	if (!zte_mru_supported(dev))
 		return -EOPNOTSUPP;
-	if (!phy || !dev->zte_mru_bss || phy->mt76->band_idx != MT_BAND1 ||
-	    !phy->mt76->chandef.chan ||
-	    phy->mt76->chandef.chan->band != NL80211_BAND_5GHZ ||
-	    !test_bit(MT76_STATE_RUNNING, &phy->mt76->state) ||
-	    test_bit(MT76_MCU_RESET, &dev->mphy.state))
+	/* Only an ACK from this firmware instance may publish a mode. */
+	dev->zte_mru_ack = 0;
+	if (!dev->zte_mru_bss)
 		return -ENETDOWN;
+	/* A failed debugfs write must not become the next requested mode. */
+	if (!zte_mru_ready(dev)) {
+		dev->zte_mru_pending = true;
+		return -ENETDOWN;
+	}
 
+	dev->zte_mru_pending = false;
 	ret = mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(PP), &cmd,
 				sizeof(cmd), true);
-	if (ret) {
-		dev->zte_mru_ack = 0;
+	if (ret)
 		return ret < 0 ? ret : -EREMOTEIO;
-	}
+	/* Reset can be signalled by the IRQ while this thread waits for WM. */
+	if (!zte_mru_ready(dev))
+		return -ENETDOWN;
 	dev->zte_mru_ack = enable + 1;
 	dev->zte_mru_request = enable + 1;
 	return 0;
 }
 
+void mt7996_zte_mru_replay(struct mt7996_dev *dev)
+{
+	int mode, ret;
+
+	lockdep_assert_held(&dev->mt76.mutex);
+	dev->zte_mru_pending = false;
+	mode = dev->zte_mru_request ? dev->zte_mru_request - 1 : mru_boot;
+	if (!dev->zte_mru_bss || (mode != 0 && mode != 1))
+		return;
+
+	ret = zte_mru_apply(dev, mode);
+	if (ret && ret != -ENETDOWN)
+		dev_warn_ratelimited(dev->mt76.dev, "5 GHz MRU policy failed: %d\n", ret);
+}
+
 void mt7996_zte_mru_bss(struct mt7996_phy *phy, u8 idx, bool active)
 {
 	struct mt7996_dev *dev = phy->dev;
-	int mode, ret;
 
 	lockdep_assert_held(&dev->mt76.mutex);
 	if (!zte_mru_supported(dev) || phy->mt76->band_idx != MT_BAND1 ||
@@ -72,18 +102,15 @@ void mt7996_zte_mru_bss(struct mt7996_phy *phy, u8 idx, bool active)
 
 	if (!active) {
 		dev->zte_mru_bss &= ~BIT_ULL(idx);
-		if (!dev->zte_mru_bss)
+		if (!dev->zte_mru_bss) {
 			dev->zte_mru_ack = 0;
+			dev->zte_mru_pending = false;
+		}
 		return;
 	}
 
 	dev->zte_mru_bss |= BIT_ULL(idx);
-	mode = dev->zte_mru_request ? dev->zte_mru_request - 1 : mru_boot;
-	if (mode != 0 && mode != 1)
-		return;
-	ret = zte_mru_apply(dev, mode);
-	if (ret)
-		dev_warn_ratelimited(dev->mt76.dev, "5 GHz MRU policy failed: %d\n", ret);
+	mt7996_zte_mru_replay(dev);
 }
 
 static int zte_mru_get(void *data, u64 *val)
@@ -93,7 +120,7 @@ static int zte_mru_get(void *data, u64 *val)
 	mutex_lock(&dev->mt76.mutex);
 	/* 2: no policy acknowledgement, 3: no active 5 GHz EHT BSS. */
 	*val = !dev->zte_mru_bss ? 3 :
-		dev->zte_mru_ack ? dev->zte_mru_ack - 1 : 2;
+		dev->zte_mru_ack && zte_mru_ready(dev) ? dev->zte_mru_ack - 1 : 2;
 	mutex_unlock(&dev->mt76.mutex);
 	return 0;
 }

@@ -7,7 +7,7 @@ the driver return code for normal software forwarding.
 
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
-@@ -948,7 +948,8 @@
+@@ -950,7 +950,8 @@
  bool mt7996_debugfs_rx_log(struct mt7996_dev *dev, const void *data, int len);
  int mt7996_mcu_add_key(struct mt76_dev *dev, struct mt7996_vif_link *link,
  		       struct ieee80211_key_conf *key, int mcu_cmd,

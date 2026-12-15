@@ -27,7 +27,7 @@ Keep legacy and TWT behavior. Only record counters, never addresses or frame pay
  	u8 zte_mru_request;
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -1287,6 +1287,9 @@
+@@ -1291,6 +1291,9 @@
  	atomic_set(&msta_link->rx_pm_changes, 0);
  	atomic_set(&msta_link->woe_ps_sleep, 0);
  	atomic_set(&msta_link->woe_ps_wake, 0);

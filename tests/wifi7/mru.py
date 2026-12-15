@@ -10,6 +10,9 @@ ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / 'package/zte/luci-app-zte-sqm/root/usr/sbin/zte-mru'
 WIFI_MESH_96 = ROOT / 'target/linux/zte/zx279133/base-files/etc/uci-defaults/96-g100s-wifi-mesh'
 
+MRU_PREINIT = WIFI_MESH_96.parents[2] / 'lib/preinit/91_zte_mru'
+
+
 class MruTest(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
@@ -62,7 +65,8 @@ class MruTest(unittest.TestCase):
 class MruUpgradeMigrationTest(unittest.TestCase):
     """Verify one-time sysupgrade migration of /etc/modules.d/mt7996e in 96-g100s-wifi-mesh."""
 
-    def _run_96(self, modconf_text, uci_kv=None, board='g100s-17n3', symlink=False):
+    def _run_96(self, modconf_text, uci_kv=None, board='g100s-17n3', symlink=False,
+                restore=None):
         d = tempfile.TemporaryDirectory(prefix='mru-mig-')
         self.addCleanup(d.cleanup)
         root = Path(d.name)
@@ -82,6 +86,7 @@ class MruUpgradeMigrationTest(unittest.TestCase):
 
         state = root / 'uci_state.txt'
         kv = dict(uci_kv or {})
+        kv.setdefault('system.@system[0].g100s_wifi_mesh_init', '1')
         kv.setdefault('system.@system[0].g100s_wifi_lowlat_v213', '1')
         state.write_text(
             ''.join(f'{k}={v}\n' for k, v in kv.items()),
@@ -121,6 +126,18 @@ esac
             script = script.replace(prefix, './' + prefix[1:])
         env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}")
 
+        if restore is not None:
+            defaults = root / 'etc/uci-defaults' / WIFI_MESH_96.name
+            defaults.parent.mkdir()
+            defaults.write_text(script)
+            (root / 'tmp/zwrt-config-restored').write_text(restore + '\n')
+            hook = MRU_PREINIT.read_text().replace('/etc/', './etc/').replace('/tmp/', './tmp/')
+            # Run the registered hook before the regular uci-defaults pass.
+            hook = 'boot_hook_add() { [ "$1" = preinit_main ] && "$2"; }\n' + hook
+            subprocess.run(['sh', '-c', hook], cwd=root, env=env, check=True, timeout=8)
+            self.assertEqual(state.read_text().splitlines(), [f'{k}={v}' for k, v in kv.items()])
+            self.at_load = modconf.read_text()
+
         def execute():
             subprocess.run(['sh', '-c', script], cwd=root, env=env, check=True, timeout=8)
             out_kv = {}
@@ -133,6 +150,24 @@ esac
 
         first_content, first_kv = execute()
         return first_content, first_kv, execute, modconf
+
+    def test_module_policy_is_ready_before_kmodloader(self):
+        old = '# zte_mru=0\nmt7996e zte_woe_en=1 # zte_mru=0\n'
+        migrated = old.replace('en=1 #', 'en=1 zte_mru=1 #')
+        marker = 'system.@system[0].g100s_mt7996e_mru_init'
+        for board in ('g100s-17n3', 'g100p-17n3-256m'):
+            for original, prior, expected in (
+                (old, {}, migrated), (old, {marker: '1'}, old),
+                ('mt7996e zte_mru=0\n', {}, 'mt7996e zte_mru=0\n'),
+                ('mt7996e zte_mru=1\n', {}, 'mt7996e zte_mru=1\n'),
+            ):
+                with self.subTest(board=board, config=original, prior=prior):
+                    content, state, _, _ = self._run_96(original, prior, board, restore='ok')
+                    self.assertEqual(self.at_load, expected)
+                    self.assertEqual(content, expected)
+                    self.assertEqual(state.get(marker), '1')
+        self._run_96(old, restore='failed')
+        self.assertEqual(self.at_load, old)
 
     def test_sysupgrade_without_zte_mru_appends_mru_1_even_when_mesh_init_done(self):
         orig = 'mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1\n'

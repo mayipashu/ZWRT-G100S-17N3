@@ -34,7 +34,7 @@ pointer or retain a key across callbacks.
  	u64 zte_mru_bss;
  	u8 zte_mru_request;
  	u8 zte_mru_ack;
-@@ -896,6 +900,7 @@
+@@ -898,6 +902,7 @@
  void mt7996_mac_reset_work(struct work_struct *work);
  void mt7996_mac_dump_work(struct work_struct *work);
  void mt7996_mac_sta_rc_work(struct work_struct *work);
@@ -162,7 +162,7 @@ pointer or retain a key across callbacks.
  	return err;
  }
  
-@@ -1319,6 +1387,7 @@
+@@ -1323,6 +1391,7 @@
  	struct mt7996_sta *msta = (void *)sta->drv_priv;
  	int ret;
  
@@ -170,7 +170,7 @@ pointer or retain a key across callbacks.
  	if (ieee80211_vif_is_mld(vif) && msta->deflink.woe_vport) {
  		msta->deflink.woe_ptk_ready = false;
  		mt7996_zte_woe_sta_update(dev, vif, sta, false);
-@@ -1474,6 +1543,10 @@
+@@ -1478,6 +1547,10 @@
  	enum mt76_sta_event ev;
  	int err;
  
@@ -181,7 +181,7 @@ pointer or retain a key across callbacks.
  	if (old_state == IEEE80211_STA_NOTEXIST &&
  	    new_state == IEEE80211_STA_NONE)
  		return mt7996_mac_sta_add(dev, vif, sta);
-@@ -1512,8 +1585,14 @@
+@@ -1516,8 +1589,14 @@
  	 * an AP MLD must also pass the opt-in per-link gate in zte_woe.c.
  	 */
  	if (!err && ev == MT76_STA_EVENT_AUTHORIZE &&

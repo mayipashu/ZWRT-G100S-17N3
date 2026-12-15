@@ -256,7 +256,7 @@ limit, reset on WCID lifecycle/SER, and tighten woe_budget from 256 to 64.
  
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -1571,6 +1571,10 @@
+@@ -1575,6 +1575,10 @@
  		case MT76_STA_EVENT_ASSOC:
  			msta_link->wcid.sta = 1;
  			msta_link->wcid.sta_disabled = 0;
@@ -267,7 +267,7 @@ limit, reset on WCID lifecycle/SER, and tighten woe_budget from 256 to 64.
  
  			err = mt7996_mcu_add_sta(dev, link_conf, link_sta,
  						 link, msta_link,
-@@ -1610,6 +1614,10 @@
+@@ -1614,6 +1618,10 @@
  			msta_link->woe_pm_fallback = false;
  			msta_link->woe_rx_ps = false;
  			clear_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);

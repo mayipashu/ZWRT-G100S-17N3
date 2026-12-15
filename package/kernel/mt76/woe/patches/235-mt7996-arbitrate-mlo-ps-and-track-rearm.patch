@@ -34,7 +34,7 @@ synchronous and the retry budget on the association, not a reusable vport.
  	struct mt7996_ps_frame_stats woe_ps_frame;
  	struct mt7996_woe_rate_stats woe_rate;
  	struct wiphy_work woe_rekey_work;
-@@ -955,8 +963,18 @@
+@@ -957,8 +965,18 @@
  void mt7996_mac_dump_work(struct work_struct *work);
  void mt7996_woe_ps_binding(struct mt7996_dev *dev,
  			    struct mt7996_sta_link *link, bool bound);
@@ -130,7 +130,7 @@ synchronous and the retry budget on the association, not a reusable vport.
  		if (!sta->mlo && msta->woe_rekey_allowed && !key->keyidx &&
  		    key->link_id < 0 && !(key->flags & IEEE80211_KEY_FLAG_NO_AUTO_TX))
  			rekey = msta;
-@@ -1291,6 +1294,9 @@
+@@ -1295,6 +1298,9 @@
  	atomic_set(&msta_link->woe_ps_not_mlo, 0);
  	atomic_set(&msta_link->woe_ps_twt, 0);
  	spin_lock_init(&msta_link->woe_ps_lock);
@@ -140,7 +140,7 @@ synchronous and the retry budget on the association, not a reusable vport.
  	msta_link->woe_pm_fallback = false;
  	msta_link->woe_rx_ps = false;
  	clear_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
-@@ -1478,7 +1484,7 @@
+@@ -1482,7 +1488,7 @@
  	int ret;
  
  	msta->woe_rekey_allowed = false;
@@ -149,7 +149,7 @@ synchronous and the retry budget on the association, not a reusable vport.
  	if (rem)
  		msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
  	if ((sta->mlo || ieee80211_vif_is_mld(vif)) && msta->deflink.woe_vport) {
-@@ -1521,6 +1527,7 @@
+@@ -1525,6 +1531,7 @@
  	msta->deflink_id = IEEE80211_LINK_UNSPECIFIED;
  	msta->seclink_id = IEEE80211_LINK_UNSPECIFIED;
  	spin_lock_init(&msta->mlo_ps_lock);
@@ -157,7 +157,7 @@ synchronous and the retry budget on the association, not a reusable vport.
  	msta->vif = mvif;
  	msta->woe_mlo_pending = false;
  	msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
-@@ -1624,6 +1631,8 @@
+@@ -1628,6 +1635,8 @@
  			spin_lock_bh(&msta_link->woe_ps_lock);
  			msta_link->woe_pm_fallback = false;
  			msta_link->woe_rx_ps = false;
@@ -166,7 +166,7 @@ synchronous and the retry budget on the association, not a reusable vport.
  			clear_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
  			clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED,
  				  &msta_link->wcid.flags);
-@@ -1731,7 +1740,7 @@
+@@ -1735,7 +1744,7 @@
  	 * can arm rekey. Any other transition cancels queued restoration.
  	 */
  	msta->woe_rekey_allowed = false;

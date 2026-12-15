@@ -18,8 +18,8 @@
  #mld_ap=0
  
 +# Bias discovery towards an active 5 GHz partner. On a 2.4 GHz MLD BSS,
-+# skip one strong wildcard response per MLO peer, then admit retries
-+# until 120 seconds of inactivity. Never restrict directed discovery.
++# skip one strong broadcast probe (wildcard or matching SSID) per EHT
++# source, then admit retries until 120 seconds of inactivity.
 +#mlo_prefer_5ghz=1
 +
  # AP MLD MAC address
@@ -47,18 +47,13 @@
  	u8 mld_id;
 --- a/src/ap/hostapd.h
 +++ b/src/ap/hostapd.h
-@@ -204,6 +204,21 @@
+@@ -204,6 +204,16 @@
  		u64 bss_transition_response_rx;
  	} wnm;
  };
 +
 +#ifdef CONFIG_IEEE80211BE
 +struct mlo_probe_state {
-+	struct {
-+		struct os_reltime until;
-+		u8 addr[ETH_ALEN], link_addr[ETH_ALEN];
-+	} recent[16];
-+	unsigned int next;
 +	struct {
 +		struct os_reltime until;
 +		u8 addr[ETH_ALEN];
@@ -69,7 +64,7 @@
  
  /**
   * struct hostapd_data - hostapd per-BSS data structure
-@@ -519,6 +534,7 @@
+@@ -519,6 +529,7 @@
  	struct hostapd_mld *mld;
  	struct dl_list link;
  	u8 mld_link_id;
@@ -79,31 +74,10 @@
  	struct mld_link_info partner_links[MAX_NUM_MLD_LINKS];
 --- a/src/ap/beacon.c
 +++ b/src/ap/beacon.c
-@@ -1336,6 +1336,109 @@
+@@ -1336,6 +1336,76 @@
  
  
  #ifdef CONFIG_IEEE80211BE
-+/* Ordinary scans can carry EHT capabilities without an ML element. Only
-+ * trust a recent, previously authorized MLD for such a source address. */
-+void hostapd_mlo_probe_remember(struct hostapd_data *hapd, struct sta_info *sta)
-+{
-+	struct mlo_probe_state *state = &hapd->mlo_probe;
-+	struct os_reltime now;
-+	unsigned int i;
-+
-+	if (!hapd->conf->mlo_prefer_5ghz || !is_24ghz_freq(hapd->iface->freq) ||
-+	    hapd->mld_link_id >= MAX_NUM_MLD_LINKS || os_get_reltime(&now) < 0)
-+		return;
-+
-+	i = state->next++ % ARRAY_SIZE(state->recent);
-+	now.sec += 300;
-+	state->recent[i].until = now;
-+	os_memcpy(state->recent[i].addr, sta->addr, ETH_ALEN);
-+	os_memcpy(state->recent[i].link_addr,
-+		  sta->mld_info.links[hapd->mld_link_id].peer_addr, ETH_ALEN);
-+}
-+
-+
 +static bool mlo_5ghz_available(struct hostapd_data *hapd)
 +{
 +	struct hostapd_data *link;
@@ -166,18 +140,6 @@
 +	if (slot == ARRAY_SIZE(state->grace))
 +		return false;
 +
-+	if (!ml_discovery) {
-+		for (i = 0; i < ARRAY_SIZE(state->recent); i++) {
-+			if (os_reltime_before(&now, &state->recent[i].until) &&
-+			    (ether_addr_equal(addr, state->recent[i].addr) ||
-+			     ether_addr_equal(addr, state->recent[i].link_addr)))
-+				break;
-+		}
-+		if (i == ARRAY_SIZE(state->recent) ||
-+		    ap_get_sta(hapd, state->recent[i].addr))
-+			return false;
-+	}
-+
 +	now.sec += 120;
 +	state->grace[slot].until = now;
 +	os_memcpy(state->grace[slot].addr, addr, ETH_ALEN);
@@ -189,7 +151,7 @@
  static bool parse_ml_probe_req(const struct ieee80211_eht_ml *ml, size_t ml_len,
  			       int *mld_id, u16 *links)
  {
-@@ -1441,6 +1544,7 @@
+@@ -1441,6 +1511,7 @@
  #ifdef CONFIG_IEEE80211BE
  	int mld_id;
  	u16 links;
@@ -197,7 +159,7 @@
  #endif /* CONFIG_IEEE80211BE */
  	struct hostapd_ubus_request req = {
  		.type = HOSTAPD_UBUS_PROBE_REQ,
-@@ -1700,9 +1804,15 @@
+@@ -1700,9 +1771,15 @@
  	os_memset(&params, 0, sizeof(params));
  
  #ifdef CONFIG_IEEE80211BE
@@ -208,7 +170,7 @@
 +		parse_ml_probe_req((const struct ieee80211_eht_ml *)
 +				   elems.probe_req_mle, elems.probe_req_mle_len,
 +				   &mld_id, &links);
-+	if (res == WILDCARD_SSID_MATCH &&
++	if ((res == WILDCARD_SSID_MATCH || res == EXACT_SSID_MATCH) &&
 +	    mlo_defer_probe(hapd, mgmt, &elems, ssi_signal,
 +			    ml_probe && mld_id == -1 && links == 0xffff))
 +		return;
@@ -216,29 +178,3 @@
  		hostapd_fill_probe_resp_ml_params(hapd, &params, mgmt,
  						  mld_id, links);
  	}
---- a/src/ap/beacon.h
-+++ b/src/ap/beacon.h
-@@ -11,6 +11,10 @@
- #define BEACON_H
- 
- struct ieee80211_mgmt;
-+#if defined(CONFIG_IEEE80211BE) && defined(NEED_AP_MLME)
-+struct sta_info;
-+void hostapd_mlo_probe_remember(struct hostapd_data *hapd, struct sta_info *sta);
-+#endif
- 
- void handle_probe_req(struct hostapd_data *hapd,
- 		      const struct ieee80211_mgmt *mgmt, size_t len,
---- a/src/ap/sta_info.c
-+++ b/src/ap/sta_info.c
-@@ -1698,6 +1698,10 @@
- #endif /* CONFIG_IEEE80211BE */
- 		sta->flags |= WLAN_STA_AUTHORIZED;
- 	} else {
-+#if defined(CONFIG_IEEE80211BE) && defined(NEED_AP_MLME)
-+		if (ap_sta_is_mld(hapd, sta))
-+			hostapd_mlo_probe_remember(hapd, sta);
-+#endif
- 		sta->flags &= ~WLAN_STA_AUTHORIZED;
- 	}
- 

@@ -349,7 +349,35 @@
  
  	mt7996_dma_reset(dev, true);
  
-@@ -2625,10 +2728,13 @@
+@@ -2499,6 +2602,10 @@
+ 	mt76_abort_scan(&dev->mt76);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	/* mac80211 rebuilds AP links with fresh BSS indices after restart. */
++	dev->zte_mru_bss = 0;
++	dev->zte_mru_ack = 0;
++	dev->zte_mru_pending = false;
+ 	for (i = 0; i < 10; i++) {
+ 		if (!mt7996_mac_restart(dev))
+ 			break;
+@@ -2546,6 +2653,7 @@
+ 	struct ieee80211_hw *hw;
+ 	struct mt7996_dev *dev;
+ 	struct mt7996_phy *phy;
++	bool recovered = false;
+ 	int i;
+ 
+ 	dev = container_of(work, struct mt7996_dev, reset_work);
+@@ -2604,6 +2712,8 @@
+ 	}
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	dev->zte_mru_ack = 0;
++	dev->zte_mru_pending = false;
+ 
+ 	mt76_worker_disable(&dev->mt76.tx_worker);
+ 	mt76_for_each_q_rx(&dev->mt76, i) {
+@@ -2625,17 +2735,20 @@
  	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_STOPPED);
  
  	if (mt7996_wait_reset_state(dev, MT_MCU_CMD_RESET_DONE)) {
@@ -365,8 +393,37 @@
 +		}
  
  		mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_INIT);
- 		mt7996_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE);
-@@ -3009,10 +3115,11 @@
+-		mt7996_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE);
++		recovered = mt7996_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE);
+ 	}
+ 
+ 	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_RESET_DONE);
+-	mt7996_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
++	recovered &= mt7996_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
+ 
+ 	/* enable DMA Rx/Tx and interrupt */
+ 	mt7996_dma_start(dev, false, false);
+@@ -2695,6 +2808,9 @@
+ 
+ 	ieee80211_wake_queues(hw);
+ 	mt7996_update_beacons(dev);
++	/* L1 retains link indices and does not emit BEACON_ENABLED. */
++	if (recovered)
++		mt7996_zte_mru_replay(dev);
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+@@ -3002,6 +3118,9 @@
+ 
+ 	mutex_lock(&mphy->dev->mutex);
+ 
++	if (mphy->band_idx == MT_BAND1 && phy->dev->zte_mru_pending)
++		mt7996_zte_mru_replay(phy->dev);
++
+ 	mt76_update_survey(mphy);
+ 	if (++mphy->mac_work_count == 5) {
+ 		mphy->mac_work_count = 0;
+@@ -3009,10 +3128,11 @@
  		mt7996_mac_update_stats(phy);
  
  		mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_RATE);
@@ -429,7 +486,18 @@
  	}
  
  	if (changed & (BSS_CHANGED_UNSOL_BCAST_PROBE_RESP |
-@@ -1094,6 +1113,16 @@
+@@ -1033,6 +1052,10 @@
+ 	ieee80211_iterate_stations_mtx(hw, mt7996_mcu_update_sta_rec_bw, link);
+ 
+ 	ret = mt7996_mcu_rdd_resume_tx(phy);
++	/* A replaced link may receive only BEACON, not BEACON_ENABLED. */
++	if (!ret && vif->type == NL80211_IFTYPE_AP && !link->mt76.offchannel)
++		mt7996_zte_mru_bss(phy, link->mt76.idx,
++				   link_conf->enable_beacon && link_conf->eht_support);
+ 
+ out:
+ 	mutex_unlock(&dev->mt76.mutex);
+@@ -1094,6 +1117,16 @@
  	INIT_LIST_HEAD(&msta_link->rc_list);
  	INIT_LIST_HEAD(&msta_link->wcid.poll_list);
  	msta_link->sta = msta;
@@ -446,7 +514,7 @@
  	msta_link->wcid.sta = 1;
  	msta_link->wcid.idx = idx;
  	msta_link->wcid.link_id = link_id;
-@@ -1127,6 +1156,20 @@
+@@ -1127,6 +1160,20 @@
  
  	rcu_assign_pointer(dev->mt76.wcid[msta_link->wcid.idx], NULL);
  	mt76_wcid_cleanup(&dev->mt76, &msta_link->wcid);
@@ -467,7 +535,7 @@
  	mt76_wcid_mask_clear(dev->mt76.wcid_mask, msta_link->wcid.idx);
  }
  
-@@ -1385,70 +1428,33 @@
+@@ -1385,70 +1432,33 @@
  	ieee80211_set_active_links_async(vif, active_links);
  }
  
@@ -550,7 +618,7 @@
  	}
  
  	if (old_state == IEEE80211_STA_AUTH &&
-@@ -1458,9 +1464,6 @@
+@@ -1458,9 +1468,6 @@
  	} else if (old_state == IEEE80211_STA_ASSOC &&
  		   new_state == IEEE80211_STA_AUTHORIZED) {
  		ev = MT76_STA_EVENT_AUTHORIZE;
@@ -560,7 +628,7 @@
  	} else if (old_state == IEEE80211_STA_ASSOC &&
  		   new_state == IEEE80211_STA_AUTH) {
  		ev = MT76_STA_EVENT_DISASSOC;
-@@ -1468,7 +1471,13 @@
+@@ -1468,7 +1475,13 @@
  		return 0;
  	}
  
@@ -575,7 +643,7 @@
  }
  
  static void mt7996_tx(struct ieee80211_hw *hw,
-@@ -1877,15 +1886,25 @@
+@@ -1877,15 +1890,25 @@
  		-(s8)ewma_avg_signal_read(&msta_link->avg_ack_signal);
  	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_ACK_SIGNAL_AVG);
  
@@ -685,7 +753,7 @@
  
  	struct list_head rc_list;
  	u32 airtime_ac[8];
-@@ -417,6 +427,12 @@
+@@ -417,6 +427,13 @@
  	u8 q_id[MT7996_MAX_QUEUE];
  	u32 q_int_mask[MT7996_MAX_QUEUE];
  	u32 q_wfdma_mask;
@@ -695,14 +763,16 @@
 +	u64 zte_mru_bss;
 +	u8 zte_mru_request;
 +	u8 zte_mru_ack;
++	bool zte_mru_pending;
  
  	u64 mld_idx_mask;
  	u64 mld_remap_idx_mask;
-@@ -746,6 +762,8 @@
+@@ -746,6 +763,9 @@
  			     struct ieee80211_vif *vif, u8 link_id,
  			     bool changed);
  int mt7996_set_channel(struct mt76_phy *mphy);
 +void mt7996_zte_mru_bss(struct mt7996_phy *phy, u8 idx, bool active);
++void mt7996_zte_mru_replay(struct mt7996_dev *dev);
 +void mt7996_zte_mru_debugfs(struct mt7996_dev *dev, struct dentry *dir);
  int mt7996_mcu_set_chan_info(struct mt7996_phy *phy, u16 tag);
  int mt7996_mcu_set_tx(struct mt7996_dev *dev, struct ieee80211_vif *vif,

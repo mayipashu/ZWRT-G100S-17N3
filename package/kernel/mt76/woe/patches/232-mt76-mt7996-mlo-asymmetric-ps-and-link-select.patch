@@ -124,7 +124,7 @@ per-link RX PM fast gating and ALL_STA WOE data-rate refresh on bound
  	bool woe_rekey_allowed;
  	bool woe_rearm_tried;
  	u8 woe_auth_bssid[ETH_ALEN];
-@@ -956,6 +957,7 @@
+@@ -958,6 +959,7 @@
  			    struct mt7996_sta_link *link, bool bound);
  void mt7996_mac_ps_update(struct mt7996_dev *dev,
  			   struct mt7996_sta_link *link, bool asleep, bool from_mcu);
@@ -406,7 +406,7 @@ per-link RX PM fast gating and ALL_STA WOE data-rate refresh on bound
  }
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -1399,6 +1399,10 @@
+@@ -1403,6 +1403,10 @@
  		if (msta_link != &msta->deflink)
  			kfree_rcu(msta_link, rcu_head);
  	}
@@ -417,7 +417,7 @@ per-link RX PM fast gating and ALL_STA WOE data-rate refresh on bound
  }
  
  static int
-@@ -1450,6 +1454,10 @@
+@@ -1454,6 +1458,10 @@
  		mphy->num_sta++;
  	}
  
@@ -428,7 +428,7 @@ per-link RX PM fast gating and ALL_STA WOE data-rate refresh on bound
  	return 0;
  
  error_unlink:
-@@ -1512,6 +1520,7 @@
+@@ -1516,6 +1524,7 @@
  
  	msta->deflink_id = IEEE80211_LINK_UNSPECIFIED;
  	msta->seclink_id = IEEE80211_LINK_UNSPECIFIED;
@@ -436,7 +436,7 @@ per-link RX PM fast gating and ALL_STA WOE data-rate refresh on bound
  	msta->vif = mvif;
  	msta->woe_mlo_pending = false;
  	msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
-@@ -1575,6 +1584,8 @@
+@@ -1579,6 +1588,8 @@
  			WRITE_ONCE(msta_link->wcid.ps_inflight_limit, 0);
  			clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED,
  				  &msta_link->wcid.flags);
@@ -445,7 +445,7 @@ per-link RX PM fast gating and ALL_STA WOE data-rate refresh on bound
  
  			err = mt7996_mcu_add_sta(dev, link_conf, link_sta,
  						 link, msta_link,
-@@ -1616,6 +1627,8 @@
+@@ -1620,6 +1631,8 @@
  			clear_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
  			clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED,
  				  &msta_link->wcid.flags);
@@ -454,7 +454,7 @@ per-link RX PM fast gating and ALL_STA WOE data-rate refresh on bound
  			WRITE_ONCE(msta_link->wcid.ps_inflight_limit, 0);
  			atomic_set(&msta_link->wcid.host_inflight, 0);
  			WRITE_ONCE(msta_link->rx_pm, 0);
-@@ -1624,6 +1637,11 @@
+@@ -1628,6 +1641,11 @@
  			break;
  		}
  	}

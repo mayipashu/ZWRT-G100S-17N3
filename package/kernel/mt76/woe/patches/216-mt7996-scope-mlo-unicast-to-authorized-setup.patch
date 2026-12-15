@@ -15,7 +15,7 @@ binding to a secondary WCID when the association link disappears.
  	u32 woe_link_gen;
  };
  
-@@ -905,6 +907,14 @@
+@@ -907,6 +909,14 @@
  void mt7996_mac_dump_work(struct work_struct *work);
  void mt7996_mac_sta_rc_work(struct work_struct *work);
  void mt7996_woe_rekey_work(struct wiphy *wiphy, struct wiphy_work *work);
@@ -167,7 +167,7 @@ binding to a secondary WCID when the association link disappears.
  
  	mutex_lock(&dev->mt76.mutex);
  
-@@ -1389,7 +1443,10 @@
+@@ -1393,7 +1447,10 @@
  	int ret;
  
  	msta->woe_rekey_allowed = false;
@@ -179,7 +179,7 @@ binding to a secondary WCID when the association link disappears.
  		msta->deflink.woe_ptk_ready = false;
  		mt7996_zte_woe_sta_update(dev, vif, sta, false);
  		if (msta->deflink.woe_vport)
-@@ -1565,6 +1622,9 @@
+@@ -1569,6 +1626,9 @@
  	 * can arm rekey. Any other transition cancels queued restoration.
  	 */
  	msta->woe_rekey_allowed = false;
@@ -189,7 +189,7 @@ binding to a secondary WCID when the association link disappears.
  	if (old_state == IEEE80211_STA_NOTEXIST &&
  	    new_state == IEEE80211_STA_NONE)
  		return mt7996_mac_sta_add(dev, vif, sta);
-@@ -1599,9 +1659,19 @@
+@@ -1603,9 +1663,19 @@
  	}
  
  	err = mt7996_mac_sta_event(dev, vif, sta, ev);

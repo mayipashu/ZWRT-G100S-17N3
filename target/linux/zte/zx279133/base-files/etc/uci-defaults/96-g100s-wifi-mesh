@@ -21,9 +21,15 @@ _defer=0
 # an explicit zte_mru=0/1 or any post-migration user edit.
 if [ "$(uci -q get system.@system[0].g100s_mt7996e_mru_init)" != "1" ] && \
    [ -f /etc/modules.d/mt7996e ] && [ ! -L /etc/modules.d/mt7996e ]; then
-	if ! grep -q 'zte_mru=' /etc/modules.d/mt7996e 2>/dev/null; then
+	if ! awk '
+		$1 == "mt7996e" {
+			for (i = 2; i <= NF && $i !~ /^#/; i++)
+				if ($i ~ /^zte_mru=/) found = 1
+		}
+		END { exit !found }
+	' /etc/modules.d/mt7996e; then
 		_mru_tmp="/etc/modules.d/.mt7996e.mru.$$"
-		if awk '
+		awk '
 			$1 == "mt7996e" {
 				lines++
 				hash = index($0, "#")
@@ -41,24 +47,19 @@ if [ "$(uci -q get system.@system[0].g100s_mt7996e_mru_init)" != "1" ] && \
 			END { exit(lines == 1 ? 0 : 1) }
 		' /etc/modules.d/mt7996e > "$_mru_tmp" 2>/dev/null && \
 		   chmod 0644 "$_mru_tmp" && \
-		   mv -f "$_mru_tmp" /etc/modules.d/mt7996e; then
-			if ! { uci -q set system.@system[0].g100s_mt7996e_mru_init='1' && \
-			       uci -q commit system && \
-			       [ "$(uci -q get system.@system[0].g100s_mt7996e_mru_init)" = "1" ]; }; then
-				_defer=1
-			fi
-		else
+		   mv -f "$_mru_tmp" /etc/modules.d/mt7996e || {
 			rm -f "$_mru_tmp"
 			_defer=1
-		fi
-	else
-		if ! { uci -q set system.@system[0].g100s_mt7996e_mru_init='1' && \
-		       uci -q commit system && \
-		       [ "$(uci -q get system.@system[0].g100s_mt7996e_mru_init)" = "1" ]; }; then
-			_defer=1
-		fi
+		}
+	fi
+	# Preinit only prepares the module file. Commit the marker during normal boot.
+	if [ "${1:-}" != mru-preload ] && [ "$_defer" = 0 ]; then
+		uci -q set system.@system[0].g100s_mt7996e_mru_init='1' &&
+			uci -q commit system &&
+			[ "$(uci -q get system.@system[0].g100s_mt7996e_mru_init)" = 1 ] || _defer=1
 	fi
 fi
+[ "${1:-}" != mru-preload ] || exit "$_defer"
 
 has_ieee80211_phy() {
 	local _phy

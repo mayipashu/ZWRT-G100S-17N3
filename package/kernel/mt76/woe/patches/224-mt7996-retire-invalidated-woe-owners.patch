@@ -26,7 +26,7 @@ pointer across the NPU worker or admit a stale MLO authorization.
  	if (sta->mlo) {
  		/* This is the first authorization only. Any key operation,
  		 * link removal or state change invalidates the request.
-@@ -1742,6 +1744,14 @@
+@@ -1746,6 +1748,14 @@
  		mt7996_zte_woe_sta_update(dev, vif, sta, true);
  		if (ieee80211_vif_is_mld(vif) && msta->deflink.woe_vport &&
  		    msta->deflink.woe_ptk_ready && !msta->deflink.wcid.hw_key_idx) {
