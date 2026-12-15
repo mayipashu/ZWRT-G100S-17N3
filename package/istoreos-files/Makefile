@@ -17,7 +17,7 @@ define Package/$(PKG_NAME)
   MAINTAINER:=jjm2473 <jjm2473@gmail.com>
   DEFAULT:=y
   HIDDEN:=y
-  DEPENDS:=+luci-theme-argon
+  DEPENDS:=+luci-theme-zwrt
 endef
 
 define Package/$(PKG_NAME)/description
@@ -79,12 +79,14 @@ HOST_LN="$(subst ${STAGING_DIR_HOST},$${STAGING_DIR_HOST},$(LN))"
 	rm -f "$${IPKG_INSTROOT}/sbin/jffs2reset"
 	$${HOST_LN} /sbin/firstboot "$${IPKG_INSTROOT}/sbin/jffs2reset"
 
-	$${HOST_SED} '/<link rel="shortcut icon" href="<%=media%>\/favicon.ico">/a         <link rel="stylesheet" href="<%=resource%>/easepi/easeicon.css?t=1749538073338">' \
+	for h in \
 		"$${IPKG_INSTROOT}/usr/lib/lua/luci/view/themes/argon/header.htm" \
 		"$${IPKG_INSTROOT}/usr/lib/lua/luci/view/themes/argon_dark/header.htm" \
 		"$${IPKG_INSTROOT}/usr/lib/lua/luci/view/themes/argon_light/header.htm" \
 		"$${IPKG_INSTROOT}/usr/lib/lua/luci/view/themes/argon_dark_purple/header.htm" \
-		"$${IPKG_INSTROOT}/usr/lib/lua/luci/view/themes/argon_light_green/header.htm"
+		"$${IPKG_INSTROOT}/usr/lib/lua/luci/view/themes/argon_light_green/header.htm"; do
+		[ -f "$$h" ] && $${HOST_SED} '/<link rel="shortcut icon" href="<%=media%>\/favicon.ico">/a         <link rel="stylesheet" href="<%=resource%>/easepi/easeicon.css?t=1749538073338">' "$$h"
+	done
 
 	rm -f "$${IPKG_INSTROOT}/etc/uci-defaults/luci-argon-config"
 

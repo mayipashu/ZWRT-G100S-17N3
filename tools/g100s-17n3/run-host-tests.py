@@ -58,7 +58,8 @@ def main():
     else:
         print('SKIP tests/wifi7/mlo.py: no offline host UCI; run --build-uci in CI')
     for path in ('home/test_zte_home.js', 'accel/test_home_apps.js', 'accel/pon_runtime.js',
-                 'accel/test_view.js', 'pon/pages.cjs', 'pon/olt_ui.cjs', 'wifi7/ui.js', 'wifi7/roam_ui.js'):
+                 'accel/test_view.js', 'pon/pages.cjs', 'pon/olt_ui.cjs',
+                 'ui/test_global_theme.js', 'wifi7/ui.js', 'wifi7/roam_ui.js'):
         run('node', 'tests/' + path)
     run('clang', '-std=c11', '-fsyntax-only', '-x', 'c', 'package/zte/zte-pon-tools/src/zte_pon_shm.h')
     for rel in changed_paths():

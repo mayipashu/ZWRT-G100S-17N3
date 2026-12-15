@@ -117,11 +117,16 @@ class Contract(unittest.TestCase):
         self.assertEqual(workflow, (TOOLS / ('github-workflow-' + name)).read_bytes())
         self.assertIn(b'--check-source-key', workflow)
         self.assertIn(b'prepare-ksmbd.py', workflow)
+        self.assertIn(b'prepare-luci-theme.sh', workflow)
         self.assertIn(b'--require-ota-pubkey', (TOOLS / 'stage-dual-release.sh').read_bytes())
         for config in (ROOT / 'configs').glob('g100*-istoreos-25.12.defconfig'):
             text = config.read_text()
-            for pkg in ('btrfs-progs', 'kmod-fs-btrfs', 'luci-app-store'):
+            for pkg in ('btrfs-progs', 'kmod-fs-btrfs', 'luci-app-store', 'luci-theme-zwrt'):
                 self.assertIn(f'CONFIG_PACKAGE_{pkg}=y', text)
+            for forbidden_theme in ('luci-theme-argon', 'luci-theme-bootstrap',
+                                    'luci-theme-design', 'luci-app-argon-config',
+                                    'luci-i18n-argon-zh-cn', 'luci-i18n-argon-config-zh-cn'):
+                self.assertNotIn(f'CONFIG_PACKAGE_{forbidden_theme}=y', text)
             for compat in ('libxtables', 'libip4tc', 'libip6tc', 'libiptext', 'libiptext6',
                            'libiptext-nft', 'xtables-nft', 'iptables-nft', 'ip6tables-nft',
                            'iptables-mod-extra', 'iptables-mod-conntrack-extra',

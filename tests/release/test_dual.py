@@ -231,6 +231,8 @@ class ReleaseTests(unittest.TestCase):
         )
         files["usr/lib/lua/luci/controller/store.lua"] = b'entry({"admin", "store"})'
         files["www/luci-static/resources/view/zte-home/index.js"] = b"update_summary hw_flow_pct"
+        files["www/luci-static/zwrt/cascade.css"] = b".zwrt-sidebar { width: 222px; }"
+        files["www/luci-static/resources/menu-zwrt.js"] = b"/* zwrt menu */"
         files["www/luci-static/resources/view/status/apps.js"] = b"zte-app-icons"
         files["www/luci-static/resources/zte-app-icons/sprite.webp"] = b"RIFF0000WEBP"
         files["www/luci-static/resources/zte-app-icons/apps.json"] = b'{"by_name":{}}'
@@ -239,7 +241,9 @@ class ReleaseTests(unittest.TestCase):
         check = VERIFY["check_ui_helpers"]
         check(listing, files.__getitem__)
         for bad in ("usr/share/quickstart/cards.d/zte-apps.json", "etc/modules.d/40-ksmbd",
-                    "usr/lib/lua/luci/controller/zte_apps_card.lua"):
+                    "usr/lib/lua/luci/controller/zte_apps_card.lua",
+                    "www/luci-static/argon/css/cascade.css",
+                    "www/luci-static/bootstrap/cascade.css"):
             with self.subTest(obsolete=bad), self.assertRaises(ValueError):
                 check(listing + "\n-rw-r--r-- 0/0 squashfs-root/" + bad, files.__getitem__)
         for old, new in (("-rwxr-xr-x", "-rw-r--r--"), ("0/0", "1/0"),
@@ -349,6 +353,7 @@ class ReleaseTests(unittest.TestCase):
             ("zte-miniolt", "1.0.0-r3"),
             ("kmod-npu-tun", "7.3.8-r13"),
             ("luci-app-zte-home", "2.1.0-r1"),
+            ("luci-theme-zwrt", "2.1.0-r1"),
             ("luci-app-zte-pon", "4.0.0-r7"),
             ("luci-app-zte-sqm", "2.1.0-r11"),
             ("luci-app-zte-roam", "1.0.0-r3"),
@@ -387,12 +392,14 @@ class ReleaseTests(unittest.TestCase):
             path.write_text("".join(f"{n} - {v}\n" for n, v in stale.items()))
             with self.assertRaisesRegex(ValueError, "Stale package kmod-mt7996e"):
                 VERIFY["manifest"](path)
-        for required_v2 in ("luci-app-zte-home", "ksmbd-server", "kmod-fs-ksmbd", "luci-app-ksmbd"):
+        for required_v2 in ("luci-app-zte-home", "luci-theme-zwrt", "ksmbd-server", "kmod-fs-ksmbd", "luci-app-ksmbd"):
             with self.subTest(missing=required_v2):
                 path.write_text("".join(f"{n} - {v}\n" for n, v in packages.items() if n != required_v2))
                 with self.assertRaisesRegex(ValueError, f"Missing package {required_v2}"):
                     VERIFY["manifest"](path)
-        for forbidden in ("quickstart", "luci-app-quickstart", "samba4-server", "unishare"):
+        for forbidden in ("quickstart", "luci-app-quickstart", "samba4-server", "unishare",
+                          "luci-theme-argon", "luci-theme-bootstrap", "luci-theme-design",
+                          "luci-app-argon-config"):
             with self.subTest(forbidden=forbidden):
                 bloated = dict(packages, **{forbidden: "1.0.0-r1"})
                 path.write_text("".join(f"{n} - {v}\n" for n, v in bloated.items()))

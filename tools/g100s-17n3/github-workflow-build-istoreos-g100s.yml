@@ -99,6 +99,7 @@ jobs:
           python3 -B scripts/zwrt/prepare-ksmbd.py --root "$PWD"
           tools/g100s-17n3/prepare-cpufreq.sh
           tools/g100s-17n3/prepare-luci-wireless.sh
+          tools/g100s-17n3/prepare-luci-theme.sh
           go_root=$(go env GOROOT)
           test -x "$go_root/bin/go"
           printf 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$go_root" > "$RUNNER_TEMP/go.config"
@@ -144,6 +145,8 @@ jobs:
           python3 -B tests/wifi7/roam_uci_safety.py
           python3 -B tests/pon/verify.py
           node tests/pon/pages.cjs
+          node tests/pon/olt_ui.cjs
+          node tests/ui/test_global_theme.js
           node tests/wifi7/ui.js
           node tests/wifi7/roam_ui.js
           node tests/accel/test_view.js

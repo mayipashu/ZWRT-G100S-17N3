@@ -12,8 +12,8 @@ PRIVATE = re.compile(r"(?<![A-Za-z0-9])(?:769|770|771|772|773|PD0|D-13|woe-hw-d1
 
 
 def public_lines():
-    for app in ZTE.glob("luci-app-zte-*"):
-        for pattern in ("htdocs/**/*.js", "root/usr/share/luci/menu.d/*.json", "po/zh_Hans/*.po",
+    for app in list(ZTE.glob("luci-app-zte-*")) + list(ZTE.glob("luci-theme-*")):
+        for pattern in ("htdocs/**/*.js", "ucode/**/*.ut", "root/usr/share/luci/menu.d/*.json", "po/zh_Hans/*.po",
                         "root/usr/sbin/*", "root/etc/init.d/*", "root/usr/libexec/rpcd/*"):
             for path in app.glob(pattern):
                 if not path.is_file():
@@ -46,9 +46,9 @@ class PublicCopy(unittest.TestCase):
         self.assertEqual(bad, [])
 
     def test_removed_quickstart_hooks_and_no_proxy_to_a_missing_socket(self):
-        for app in ZTE.glob("luci-app-zte-*"):
+        for app in list(ZTE.glob("luci-app-zte-*")) + list(ZTE.glob("luci-theme-*")):
             for path in app.rglob("*"):
-                if path.is_file() and path.suffix in {".lua", ".js", ".css", ".json"}:
+                if path.is_file() and path.suffix in {".lua", ".js", ".css", ".json", ".ut"}:
                     self.assertNotIn("quickstart", path.read_text().lower(), str(path))
         for board in ("g100s-17n3", "g100p-17n3-256m"):
             cfg = (REPO / f"configs/{board}-istoreos-25.12.defconfig").read_text()
@@ -57,15 +57,22 @@ class PublicCopy(unittest.TestCase):
 
     def test_no_argon_conflicting_header_elements(self):
         pat = re.compile(r"\b(?:E|el)\(\s*['\"]header['\"]")
+        html_header_pat = re.compile(r"<\s*header\b", re.I)
         bad = []
-        for app in ZTE.glob("luci-app-zte-*"):
+        for app in list(ZTE.glob("luci-app-zte-*")) + list(ZTE.glob("luci-theme-*")):
             for path in app.glob("htdocs/**/*.js"):
                 if not path.is_file():
                     continue
                 for lineno, line in enumerate(path.read_text().splitlines(), 1):
                     if pat.search(line):
                         bad.append(f"{path.relative_to(REPO)}:{lineno}")
-        self.assertEqual(bad, [], f"Argon theme styles <header> globally; use <div> instead: {bad}")
+            for path in app.glob("ucode/**/*.ut"):
+                if not path.is_file():
+                    continue
+                for lineno, line in enumerate(path.read_text().splitlines(), 1):
+                    if html_header_pat.search(line):
+                        bad.append(f"{path.relative_to(REPO)}:{lineno}")
+        self.assertEqual(bad, [], f"Never emit <header> elements in LuCI views/theme templates; use <div> instead: {bad}")
 
     def test_mini_olt_public_copy_and_safety_hygiene(self):
         pon_app = ZTE / "luci-app-zte-pon"

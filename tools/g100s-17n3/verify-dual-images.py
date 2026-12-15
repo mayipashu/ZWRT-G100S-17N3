@@ -376,7 +376,7 @@ def manifest(path):
     for name in ("kernel", COMPANION, "kmod-mt7996e", "kmod-zte-npu", "kmod-zte-npu-pon",
                  "kmod-mac80211", "kmod-nf-flow", "kmod-nft-offload", "wpad-openssl",
                  "usteer", "zte-core", "zte-miniolt",
-                 "kmod-npu-tun", "luci-app-zte-home", "luci-app-zte-pon",
+                 "kmod-npu-tun", "luci-app-zte-home", "luci-theme-zwrt", "luci-app-zte-pon",
                  "luci-app-zte-sqm", "luci-app-zte-roam", "luci-app-zte-iptv",
                  "zte-iptv-omcproxy", "sqm-npu-policy", "zte-pon-tools",
                  "ksmbd-server", "kmod-fs-ksmbd", "luci-app-ksmbd",
@@ -385,7 +385,10 @@ def manifest(path):
     require(re.fullmatch(r"[0-9.]+~[0-9a-f]{32}-r[0-9]+", packages["kernel"]),
             "Bad kernel ABI version in manifest")
     require("kmod-tun" not in packages, "kmod-tun conflicts with kmod-npu-tun")
-    for forbidden in ("quickstart", "luci-app-quickstart", "samba4-server", "unishare"):
+    for forbidden in ("quickstart", "luci-app-quickstart", "samba4-server", "unishare",
+                      "luci-theme-argon", "luci-theme-bootstrap", "luci-theme-design",
+                      "luci-app-argon-config", "luci-i18n-argon-zh-cn",
+                      "luci-i18n-argon-config-zh-cn"):
         require(forbidden not in packages, f"Forbidden legacy package in manifest: {forbidden}")
     for feed_only in sorted(FEED_COMPAT_PACKAGES):
         require(feed_only not in packages, f"Feed-only compat package in ROM manifest: {feed_only}")
@@ -492,6 +495,16 @@ def check_ui_helpers(listing, read):
             "Missing radio-only edit or 2.4 GHz / MLO guard in LuCI wireless view")
     require(not any(x in listing for x in ("usr/share/quickstart/", "/zte_apps_card.lua",
                     "/zte-apps/card.", "/etc/init.d/quickstart", "/istore_backend.lua")), "Obsolete homepage backend")
+    require(not any(x in listing for x in ("www/luci-static/argon/", "www/luci-static/bootstrap/",
+                    "www/luci-static/design/", "usr/share/ucode/luci/template/themes/argon/",
+                    "usr/share/ucode/luci/template/themes/bootstrap/")),
+            "Legacy non-ZWRT theme assets must not be present in ROM")
+    theme_css = read("www/luci-static/zwrt/cascade.css")
+    theme_menu = read("www/luci-static/resources/menu-zwrt.js")
+    require(b"--zwrt-" in theme_css or b"zwrt-sidebar" in theme_css,
+            "Missing or invalid luci-theme-zwrt cascade.css")
+    require(b"menu" in theme_menu and b"zwrt" in theme_menu.lower(),
+            "Missing or invalid luci-theme-zwrt menu-zwrt.js")
     require(not re.search(r"squashfs-root/etc/modules(?:-boot)?\.d/\S*ksmbd", listing),
             "Unconditional ksmbd autoload")
     store = read("usr/lib/lua/luci/controller/store.lua")

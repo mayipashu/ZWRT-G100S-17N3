@@ -45,12 +45,12 @@ grep -qx 'CONFIG_INITRAMFS_SOURCE=""' "$ldir/.config"
 for option in SIGNED_PACKAGES USE_APK SIGNATURE_CHECK TARGET_MULTI_PROFILE \
               PACKAGE_kmod-zte-zx279201 PACKAGE_kmod-npu-tun PACKAGE_kmod-mt7996e \
               PACKAGE_zte-miniolt PACKAGE_luci-app-zte-roam \
-              PACKAGE_luci-app-zte-home PACKAGE_ksmbd-server PACKAGE_kmod-fs-ksmbd \
-              PACKAGE_luci-app-ksmbd; do
+              PACKAGE_luci-app-zte-home PACKAGE_luci-theme-zwrt PACKAGE_ksmbd-server \
+              PACKAGE_kmod-fs-ksmbd PACKAGE_luci-app-ksmbd; do
     grep -Fxq "CONFIG_$option=y" .config || die "Missing CONFIG_$option"
 done
 if grep -Eq '^CONFIG_(BUILDBOT|ALL_KMODS|TARGET_PER_DEVICE_ROOTFS|PACKAGE_kmod-tun)=[ym]$' .config ||
-   grep -Eq '^CONFIG_(PACKAGE_quickstart|PACKAGE_luci-app-quickstart|PACKAGE_samba4-server|PACKAGE_unishare)=y$' .config; then
+   grep -Eq '^CONFIG_(PACKAGE_quickstart|PACKAGE_luci-app-quickstart|PACKAGE_samba4-server|PACKAGE_unishare|PACKAGE_luci-theme-argon|PACKAGE_luci-theme-bootstrap|PACKAGE_luci-theme-design|PACKAGE_luci-app-argon-config)=y$' .config; then
     die "Incompatible build configuration"
 fi
 for pkg in libxtables libip4tc libip6tc libiptext libiptext6 libiptext-nft \

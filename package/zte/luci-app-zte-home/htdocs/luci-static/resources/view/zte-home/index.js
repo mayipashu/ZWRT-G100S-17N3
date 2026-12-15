@@ -858,17 +858,57 @@ function detectInitialDark() {
 	return false;
 }
 
-function applyTheme(dark, persist) {
+function hasGlobalZwrtTheme() {
+	if (typeof document === 'undefined')
+		return false;
+	return !!((document.documentElement && document.documentElement.classList.contains('zwrt-theme')) ||
+		(document.body && document.body.classList.contains('zwrt-theme')));
+}
+
+function normalizeVerBadge(raw) {
+	var s = String(raw || '').trim().replace(/^v/i, '');
+	if (!s || s === '--')
+		return '';
+	return 'v' + s;
+}
+
+function detectBrandVersion(homeData) {
+	var otaVer = homeData && homeData.update_summary &&
+		(homeData.update_summary.current_version ||
+		 (homeData.update_summary.device && homeData.update_summary.device.current_version));
+	if (otaVer)
+		return normalizeVerBadge(otaVer);
+	var devVer = homeData && homeData.device && homeData.device.version;
+	if (devVer)
+		return normalizeVerBadge(devVer);
 	if (typeof document !== 'undefined') {
-		if (document.documentElement)
-			document.documentElement.classList.toggle('dark', !!dark);
+		var attr = (document.documentElement && document.documentElement.getAttribute('data-zwrt-version')) ||
+			(document.body && document.body.getAttribute('data-zwrt-version')) || '';
+		if (attr)
+			return normalizeVerBadge(attr);
+	}
+	return '';
+}
+
+function applyTheme(dark, persist) {
+	var isDark = !!dark;
+	if (typeof document !== 'undefined') {
+		if (document.documentElement) {
+			document.documentElement.classList.toggle('dark', isDark);
+			document.documentElement.classList.toggle('light', !isDark);
+			document.documentElement.setAttribute('data-darkmode', isDark ? 'true' : 'false');
+		}
 		if (document.body)
-			document.body.setAttribute('theme', dark ? 'dark' : 'light');
+			document.body.setAttribute('theme', isDark ? 'dark' : 'light');
 	}
 	if (persist) {
 		try {
 			if (window.localStorage)
-				window.localStorage.setItem(THEME_STORAGE_KEY, dark ? 'dark' : 'light');
+				window.localStorage.setItem(THEME_STORAGE_KEY, isDark ? 'dark' : 'light');
+		} catch (e) {}
+		try {
+			if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function')
+				window.dispatchEvent(new CustomEvent('zwrt-theme-change', { detail: { dark: isDark } }));
 		} catch (e) {}
 	}
 }
@@ -904,12 +944,19 @@ return view.extend({
 
 		var initHome = Array.isArray(initial) ? initial[0] : null;
 		var icons = (Array.isArray(initial) && initial[1]) || {};
+		var embeddedShell = hasGlobalZwrtTheme();
 
 		if (typeof document !== 'undefined') {
-			if (document.body)
+			if (document.body) {
 				document.body.classList.add('zwrt-home-active');
-			if (document.documentElement)
+				if (embeddedShell)
+					document.body.classList.add('zwrt-home-embedded');
+			}
+			if (document.documentElement) {
 				document.documentElement.classList.add('zwrt-home-active');
+				if (embeddedShell)
+					document.documentElement.classList.add('zwrt-home-embedded');
+			}
 		}
 
 		var state = {
@@ -958,12 +1005,15 @@ return view.extend({
 			'aria-label': '收起导航'
 		}, [ makeIcon('x') ]);
 
+		var initBrandVer = detectBrandVersion(initHome);
+		refs.brandVer = el('b', { 'class': initBrandVer ? '' : 'hide', text: initBrandVer });
+
 		var brand = el('div', { 'class': 'brand row' }, [
 			svgEl('svg', { 'class': 'logo', 'aria-hidden': 'true' }, [
 				svgEl('use', { href: '#zwrt-logo' })
 			]),
 			el('strong', { text: 'ZWRT' }),
-			el('b', { text: '2.0' }),
+			refs.brandVer,
 			refs.navClose
 		]);
 
@@ -1415,15 +1465,20 @@ return view.extend({
 			refs.otaBody
 		]);
 
-		var root = el('div', { id: 'zwrt-home-root', 'class': 'zwrt-home' }, [
-			buildSvgDefs(),
-			refs.sidebar,
-			refs.veil,
-			refs.mainEl,
-			refs.detailDialog,
-			refs.finderDialog,
-			refs.otaDialog
-		]);
+		var rootChildren = [ buildSvgDefs() ];
+		if (!embeddedShell) {
+			rootChildren.push(refs.sidebar);
+			rootChildren.push(refs.veil);
+		}
+		rootChildren.push(refs.mainEl);
+		rootChildren.push(refs.detailDialog);
+		rootChildren.push(refs.finderDialog);
+		rootChildren.push(refs.otaDialog);
+
+		var root = el('div', {
+			id: 'zwrt-home-root',
+			'class': embeddedShell ? 'zwrt-home zwrt-home-embedded' : 'zwrt-home'
+		}, rootChildren);
 
 		/* ── Chart Rendering & Interactive Pointer Probe ────────────── */
 
@@ -1982,6 +2037,14 @@ return view.extend({
 				state.otaKeepConfig = res.state.keep_config;
 			}
 			updateOtaPill();
+			if (refs.brandVer) {
+				var liveVer = detectBrandVersion(state.home) ||
+					normalizeVerBadge(res.current_version || (res.device && res.device.current_version));
+				if (liveVer) {
+					refs.brandVer.textContent = liveVer;
+					refs.brandVer.classList.remove('hide');
+				}
+			}
 			if (refs.otaDialog.open)
 				renderOtaDialog();
 		}
@@ -2756,16 +2819,34 @@ return view.extend({
 
 		function buildFinderEntries() {
 			var entries = [];
+			var seenUrls = Object.create(null);
 			var rKeys = Object.keys(ROUTE_META);
 			for (var i = 0; i < rKeys.length; i++) {
 				var rk = rKeys[i];
 				var m = ROUTE_META[rk];
+				if (m.route)
+					seenUrls[luciUrl(m.route)] = true;
 				entries.push({
 					key: rk,
 					title: m.title,
 					icon: m.icon,
 					searchText: (m.title + ' ' + (m.words || '')).toLowerCase(),
 					isNav: true
+				});
+			}
+			var dynMenu = (typeof window !== 'undefined' && Array.isArray(window.__zwrtMenuItems)) ? window.__zwrtMenuItems : [];
+			for (var mi = 0; mi < dynMenu.length; mi++) {
+				var dm = dynMenu[mi];
+				if (!dm || !dm.url || !dm.title || seenUrls[dm.url] || dm.path === 'admin/zwrt-home')
+					continue;
+				seenUrls[dm.url] = true;
+				entries.push({
+					key: dm.path || ('menu-' + mi),
+					title: dm.group ? (dm.title + ' · ' + dm.group) : dm.title,
+					icon: ICON_SPEC[dm.icon] ? dm.icon : 'grid',
+					url: dm.url,
+					searchText: String(dm.searchText || dm.title).toLowerCase(),
+					isNav: false
 				});
 			}
 			for (var j = 0; j < DETAIL_FINDER_KEYS.length; j++) {
@@ -2811,10 +2892,14 @@ return view.extend({
 						type: 'button',
 						'class': 'row' + (idx === 0 ? ' selected' : ''),
 						onClick: function() {
-							if (item.isNav)
+							if (item.url) {
+								closeDialog(refs.finderDialog);
+								window.location.href = item.url;
+							} else if (item.isNav) {
 								navigateToKey(item.key);
-							else
+							} else {
 								openDetailModal(item.key);
+							}
 						}
 					}, [
 						makeIcon(item.icon),
@@ -2840,6 +2925,8 @@ return view.extend({
 		/* ── Mobile Drawer, Range Menu, Theme & Fullscreen ──────────── */
 
 		function setMobileMenu(on) {
+			if (embeddedShell)
+				return;
 			if (typeof document !== 'undefined' && document.body)
 				document.body.classList.toggle('menu-open', !!on);
 			refs.menuBtn.setAttribute('aria-expanded', String(!!on));
@@ -2847,7 +2934,7 @@ return view.extend({
 				refs.mainEl.inert = !!on;
 			if (on)
 				refs.navClose.focus();
-			else if (refs.sidebar.contains(document.activeElement) && window.innerWidth <= 1160)
+			else if (refs.sidebar && refs.sidebar.contains(document.activeElement) && window.innerWidth <= 1160)
 				refs.menuBtn.focus();
 		}
 
@@ -3044,6 +3131,14 @@ return view.extend({
 			}
 		}
 
+		function onGlobalThemeChange(ev) {
+			var dark = (ev && ev.detail && typeof ev.detail.dark === 'boolean')
+				? ev.detail.dark
+				: !!(document.documentElement && document.documentElement.classList.contains('dark'));
+			state.dark = dark;
+			setBtnIcon(refs.themeBtn, dark ? 'sun' : 'moon', dark ? '切换浅色模式' : '切换深色模式');
+		}
+
 		function cleanup() {
 			state.disposed = true;
 
@@ -3052,9 +3147,12 @@ return view.extend({
 				state.otaFlashTimer = null;
 			}
 			if (typeof window !== 'undefined') {
+				if (window.__zwrtOpenFinder === openFinder)
+					delete window.__zwrtOpenFinder;
 				window.removeEventListener('resize', onResize);
 				window.removeEventListener('pagehide', cleanup);
 				window.removeEventListener('beforeunload', cleanup);
+				window.removeEventListener('zwrt-theme-change', onGlobalThemeChange);
 			}
 			if (typeof document !== 'undefined') {
 				document.removeEventListener('keydown', onKeyDown);
@@ -3062,17 +3160,23 @@ return view.extend({
 				document.removeEventListener('fullscreenchange', onFullscreenChange);
 				if (document.body) {
 					document.body.classList.remove('zwrt-home-active');
+					document.body.classList.remove('zwrt-home-embedded');
 					document.body.classList.remove('menu-open');
 				}
-				if (document.documentElement)
+				if (document.documentElement) {
 					document.documentElement.classList.remove('zwrt-home-active');
+					document.documentElement.classList.remove('zwrt-home-embedded');
+				}
 			}
 		}
 
 		if (typeof window !== 'undefined') {
+			if (embeddedShell)
+				window.__zwrtOpenFinder = openFinder;
 			window.addEventListener('resize', onResize);
 			window.addEventListener('pagehide', cleanup);
 			window.addEventListener('beforeunload', cleanup);
+			window.addEventListener('zwrt-theme-change', onGlobalThemeChange);
 		}
 		if (typeof document !== 'undefined') {
 			document.addEventListener('keydown', onKeyDown);

@@ -66,21 +66,21 @@ body[data-theme="dark"],
   --shadow: none;
 }
 
-/* Argon / LuCI outer chrome isolation strictly while on admin/zwrt-home */
-body.zwrt-home-active > .main > .main-left,
-body.zwrt-home-active > .main > .main-right > header,
-body.zwrt-home-active > .main > .main-right > .darkMask,
-body.zwrt-home-active > .main > .main-right > footer,
-body.zwrt-home-active > .main > .main-right > .login-bg,
-body.zwrt-home-active > .main > .loading,
-body.zwrt-home-active > header,
-body.zwrt-home-active > footer,
-body.zwrt-home-active #tabmenu,
+/* Argon / LuCI outer chrome isolation strictly while on admin/zwrt-home under non-ZWRT themes */
+body.zwrt-home-active:not(.zwrt-theme) > .main > .main-left,
+body.zwrt-home-active:not(.zwrt-theme) > .main > .main-right > header,
+body.zwrt-home-active:not(.zwrt-theme) > .main > .main-right > .darkMask,
+body.zwrt-home-active:not(.zwrt-theme) > .main > .main-right > footer,
+body.zwrt-home-active:not(.zwrt-theme) > .main > .main-right > .login-bg,
+body.zwrt-home-active:not(.zwrt-theme) > .main > .loading,
+body.zwrt-home-active:not(.zwrt-theme) > header,
+body.zwrt-home-active:not(.zwrt-theme) > footer,
+body.zwrt-home-active:not(.zwrt-theme) #tabmenu,
 body.zwrt-home-active .cbi-page-actions {
   display: none !important;
 }
 
-body.zwrt-home-active {
+body.zwrt-home-active:not(.zwrt-theme) {
   margin: 0 !important;
   padding: 0 !important;
   font: 14px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif !important;
@@ -91,10 +91,10 @@ body.zwrt-home-active {
   overflow-x: hidden;
 }
 
-body.zwrt-home-active > .main,
-body.zwrt-home-active > .main > .main-right,
-body.zwrt-home-active #maincontent,
-body.zwrt-home-active #view {
+body.zwrt-home-active:not(.zwrt-theme) > .main,
+body.zwrt-home-active:not(.zwrt-theme) > .main > .main-right,
+body.zwrt-home-active:not(.zwrt-theme) #maincontent,
+body.zwrt-home-active:not(.zwrt-theme) #view {
   display: block !important;
   width: 100% !important;
   max-width: none !important;
@@ -108,6 +108,32 @@ body.zwrt-home-active #view {
   position: static !important;
   left: auto !important;
   top: auto !important;
+}
+
+/* Seamless shell reuse when global luci-theme-zwrt is active */
+.zwrt-home.zwrt-home-embedded {
+  min-height: auto;
+  background: transparent;
+}
+
+.zwrt-home.zwrt-home-embedded main {
+  margin-left: 0;
+}
+
+.zwrt-home.zwrt-home-embedded .wrap {
+  padding: 0;
+}
+
+.zwrt-home.zwrt-home-embedded .top {
+  height: auto !important;
+  min-height: 48px;
+  padding: 2px 0 14px !important;
+}
+
+.zwrt-home.zwrt-home-embedded #menu,
+.zwrt-home.zwrt-home-embedded #search,
+.zwrt-home.zwrt-home-embedded #theme {
+  display: none !important;
 }
 
 /* Scoped homepage base reset (beats Argon global button/header/h1/dl rules) */
