@@ -86,7 +86,7 @@ import sys
 import tarfile
 
 target, dest, work = map(Path, sys.argv[1:4])
-expected_module = ["mt7996e", "zte_woe_en=1", "zte_mld5_direct=1", "zte_mld5_all=1", "zte_mld5_mlo=1", "zte_mld2=1"]
+expected_module = ["mt7996e", "zte_woe_en=1", "zte_mld5_direct=1", "zte_mld5_all=1", "zte_mld5_mlo=1", "zte_mld2=1", "zte_mru=1"]
 manifests = [sorted(p.read_text().splitlines()) for p in target.glob("istoreos-zte-zx279133*.manifest")]
 for name, compat in zip(sys.argv[4:], ("2.0", "1.0")):
     board = name.split("zx279133-")[1]
@@ -109,7 +109,7 @@ for name, compat in zip(sys.argv[4:], ("2.0", "1.0")):
     core_bin = read_bytes("usr/sbin/zte-core")
     if not core_bin.startswith(b"\x7fELF\x02\x01") or b"ZTE_RS_ENGINE" not in core_bin:
         sys.exit(f"Missing or non-Rust zte-core ELF in {board}")
-    for helper in ("zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota"):
+    for helper in ("zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota", "zwrt-olt"):
         if f" squashfs-root/usr/sbin/{helper} -> zte-core" not in listing:
             sys.exit(f"Missing zte-core symlink for {helper} in {board}")
     if not any(row.split()[:2] == ["-rwxr-xr-x", "0/0"] and
