@@ -65,14 +65,15 @@ class Contract(unittest.TestCase):
                 if not dep.get('optional'):
                     visit(target, stack + [name])
         visit('zte-core-bin', [])
-        self.assertTrue({'zte-ota', 'zte-pon-core', 'zte-sqm-ctl'} <= seen)
-        self.assertFalse(any(n.startswith('zwrt-') or n in ('zte-agentd', 'zte-mcp') for n in seen))
+        self.assertTrue({'zte-ota', 'zwrt-olt', 'zte-pon-core', 'zte-sqm-ctl'} <= seen)
+        self.assertFalse(any((n.startswith('zwrt-') and n != 'zwrt-olt')
+                             or n in ('zte-agentd', 'zte-mcp') for n in seen))
         self.assertNotIn('zte-sqm-ctl', crates['zte-pon-core']['dependencies'])
         applets = [l.split() for l in (RUST / 'crates/zte-core-bin/applets.list').read_text().splitlines()
                    if l and not l.startswith('#')]
         self.assertEqual(len(applets), len({a[1] for a in applets}))
         prod = {n for f, n, _, _ in applets if f == 'production'}
-        self.assertEqual(len(prod), 22)
+        self.assertEqual(len(prod), 23)
         self.assertNotIn('init', prod)
         self.assertNotIn('zwrt-sysupgrade', prod)
         self.assertTrue({Path(p).name for p in VERIFY['CORE_LINKS'] + VERIFY['CORE_REL_LINKS']} <= prod)

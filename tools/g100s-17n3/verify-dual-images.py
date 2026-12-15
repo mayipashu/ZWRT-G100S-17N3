@@ -46,7 +46,7 @@ CORE_LINKS = (
     "usr/sbin/zte-npu-status", "usr/sbin/zte-mru", "usr/sbin/zte-wifi7",
     "usr/sbin/zte-pon-mgr", "usr/sbin/zte-iptv-ctl",
     "usr/sbin/zte-iptv-omcproxy", "usr/sbin/zte-iptv-msd",
-    "usr/sbin/zte-ota",
+    "usr/sbin/zte-ota", "usr/sbin/zwrt-olt",
 )
 CORE_REL_LINKS = (
     "usr/libexec/zx279133-wan-ports",
