@@ -235,6 +235,228 @@ int main(void)
         self.assertIn('drivers/net/ethernet/zte/zx279133-offload-debug.h', patch)
         self.assertIn('group_sample_ms=1000', patch)
 
+    def test_kernel_sw_direct_encap_acct_patch(self):
+        p776 = (ROOT / 'target/linux/zte/patches-7.3/776-netfilter-flowtable-sw-direct-encap-acct.patch').read_text()
+        p300 = (ROOT / 'target/linux/zte/patches-7.3/300-netfilter-flowtable-lifecycle.patch').read_text()
+        # Structural & ABI safety checks
+        self.assertIn('--- a/net/netfilter/nf_flow_table_core.c', p776)
+        self.assertIn('--- a/net/netfilter/nf_flow_table_ip.c', p776)
+        self.assertNotIn('--- a/include/', p776)
+        self.assertNotIn('struct net_device {', p776)
+        self.assertNotIn('struct flow_offload_tuple {', p776)
+        self.assertEqual(p776.count('+\tnf_flow_encap_sw_acct(flow, dir, skb);'), 2)
+        # Ensure zero line-count drift in nf_flow_table_core.c so 984 stays 0-offset
+        core_section = p776[p776.index('--- a/net/netfilter/nf_flow_table_core.c'):
+                            p776.index('--- a/net/netfilter/nf_flow_table_ip.c')]
+        core_added = sum(1 for l in core_section.splitlines() if l.startswith('+') and not l.startswith('+++'))
+        core_removed = sum(1 for l in core_section.splitlines() if l.startswith('-') and not l.startswith('---'))
+        self.assertEqual(core_added, core_removed)
+
+        # Extract the exact patched nf_flow_encap_sw_acct() from 776 and
+        # nf_flow_encap_dev/tx_acct/rx_acct from 300+776, compile with -Werror,
+        # and verify symmetric PPPoE/bridge/tunnel accounting with zero double-count.
+        ip_section = p776[p776.index('--- a/net/netfilter/nf_flow_table_ip.c'):]
+        sw_fn_lines = []
+        in_fn = False
+        for line in ip_section.splitlines():
+            if line == '+static void nf_flow_encap_sw_acct(const struct flow_offload *flow,':
+                in_fn = True
+            if in_fn:
+                if line.startswith('+'):
+                    sw_fn_lines.append(line[1:])
+                if line == '+}':
+                    break
+        self.assertTrue(sw_fn_lines, 'nf_flow_encap_sw_acct not found in 776 patch')
+        sw_fn = '\n'.join(sw_fn_lines) + '\n'
+
+        core_fn_lines = []
+        in_core = False
+        for line in p300.splitlines():
+            if line == '+static struct net_device *':
+                in_core = True
+            if in_core:
+                if line.startswith('+'):
+                    core_fn_lines.append(line[1:])
+                if line == ' static void flow_offload_del(struct nf_flowtable *flow_table,':
+                    break
+        core_fn = '\n'.join(core_fn_lines) + '\n'
+        core_fn = core_fn.replace(
+            '\tif (tuple->xmit_type != FLOW_OFFLOAD_XMIT_DIRECT ||\n'
+            '\t    tuple->out.encap_ifidx == tuple->out.ifidx)',
+            '\tif (tuple->xmit_type != FLOW_OFFLOAD_XMIT_DIRECT ||\n'
+            '\t    !tuple->out.encap_ifidx || tuple->out.encap_ifidx == tuple->out.ifidx)',
+            1,
+        )
+        self.assertIn('!tuple->out.encap_ifidx', core_fn)
+
+        common = (C / 'rpcd/home_common.inc').read_text()
+        net_inc = (C / 'rpcd/home_network.inc').read_text()
+        rate_code = (
+            common[common.index('#define RPC_WAN_RATE_HIST_CAP'):common.index('static bool rpc_contains_ci')]
+            + net_inc[net_inc.index('static uint64_t rpc_bytes_to_bps'):net_inc.index('static void rpc_read_wan')]
+        )
+
+        harness = (
+            "#include <assert.h>\n"
+            "#include <stdbool.h>\n"
+            "#include <stdint.h>\n"
+            "#include <stdio.h>\n"
+            "#include <string.h>\n"
+            "typedef uint32_t u32;\n"
+            "typedef uint64_t u64;\n"
+            "enum flow_offload_tuple_dir { FLOW_OFFLOAD_DIR_ORIGINAL = 0, FLOW_OFFLOAD_DIR_REPLY = 1 };\n"
+            "enum flow_offload_xmit_type { FLOW_OFFLOAD_XMIT_NEIGH = 0, FLOW_OFFLOAD_XMIT_XFRM, FLOW_OFFLOAD_XMIT_DIRECT };\n"
+            "enum netdev_pcpu_stat_type { NETDEV_PCPU_STAT_NONE = 0, NETDEV_PCPU_STAT_TSTATS = 1 };\n"
+            "struct u64_stats_sync { int dummy; };\n"
+            "struct pcpu_sw_netstats { u64 rx_packets, rx_bytes, tx_packets, tx_bytes; struct u64_stats_sync syncp; };\n"
+            "struct net_device { int ifindex; enum netdev_pcpu_stat_type pcpu_stat_type; struct pcpu_sw_netstats *tstats; };\n"
+            "struct net { struct net_device *devs[32]; };\n"
+            "struct nf_conn { struct net *net; };\n"
+            "struct flow_offload_tuple {\n"
+            "    int iifidx;\n"
+            "    enum flow_offload_xmit_type xmit_type;\n"
+            "    struct { u32 ifidx; u32 encap_ifidx; } out;\n"
+            "};\n"
+            "struct flow_offload_tuple_rhash { struct flow_offload_tuple tuple; };\n"
+            "struct flow_offload { struct nf_conn *ct; struct flow_offload_tuple_rhash tuplehash[2]; };\n"
+            "struct skb_shared_info { u32 gso_segs; };\n"
+            "struct sk_buff { u32 len; struct skb_shared_info shinfo; };\n"
+            "static inline struct skb_shared_info *skb_shinfo(const struct sk_buff *s) { return (struct skb_shared_info *)&s->shinfo; }\n"
+            "static inline struct net *nf_ct_net(const struct nf_conn *ct) { return ct->net; }\n"
+            "static inline struct net_device *dev_get_by_index_rcu(struct net *n, u32 idx) { return (idx > 0 && idx < 32) ? n->devs[idx] : NULL; }\n"
+            "#define rcu_read_lock() do {} while (0)\n"
+            "#define rcu_read_unlock() do {} while (0)\n"
+            "#define local_bh_disable() do {} while (0)\n"
+            "#define local_bh_enable() do {} while (0)\n"
+            "#define this_cpu_ptr(p) (p)\n"
+            "#define u64_stats_update_begin(s) ((void)(s))\n"
+            "#define u64_stats_update_end(s) ((void)(s))\n"
+            "#define u64_stats_add(p, v) (*(p) += (v))\n"
+            + core_fn
+            + sw_fn
+            + rate_code
+            + r"""
+int main(void)
+{
+    struct pcpu_sw_netstats st_pon = {0}, st_vlan = {0}, st_ppp = {0}, st_wifi = {0}, st_br = {0}, st_tun = {0};
+    struct net_device d_pon  = { .ifindex = 3, .pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS, .tstats = &st_pon };
+    struct net_device d_vlan = { .ifindex = 4, .pcpu_stat_type = NETDEV_PCPU_STAT_NONE,   .tstats = &st_vlan };
+    struct net_device d_ppp  = { .ifindex = 5, .pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS, .tstats = &st_ppp };
+    struct net_device d_wifi = { .ifindex = 6, .pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS, .tstats = &st_wifi };
+    struct net_device d_br   = { .ifindex = 7, .pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS, .tstats = &st_br };
+    struct net_device d_tun  = { .ifindex = 8, .pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS, .tstats = &st_tun };
+    struct net net = {0};
+    struct nf_conn ct = { .net = &net };
+    (void)g_wan_prev;
+    net.devs[3] = &d_pon;
+    net.devs[4] = &d_vlan;
+    net.devs[5] = &d_ppp;
+    net.devs[6] = &d_wifi;
+    net.devs[7] = &d_br;
+    net.devs[8] = &d_tun;
+
+    /* 1. PPPoE over VLAN/PON + Wi-Fi bridge port (asymmetric WOE SW uplink + SW downlink) */
+    struct flow_offload flow = { .ct = &ct };
+    flow.tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple = (struct flow_offload_tuple){
+        .iifidx = 6, .xmit_type = FLOW_OFFLOAD_XMIT_DIRECT, .out = { .ifidx = 3, .encap_ifidx = 5 },
+    };
+    flow.tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple = (struct flow_offload_tuple){
+        .iifidx = 3, .xmit_type = FLOW_OFFLOAD_XMIT_DIRECT, .out = { .ifidx = 6, .encap_ifidx = 7 },
+    };
+
+    /* Uplink: single packet (1420 B) + GSO 4-seg packet (5760 B) */
+    struct sk_buff up1 = { .len = 1420, .shinfo = { .gso_segs = 0 } };
+    struct sk_buff up4 = { .len = 5760, .shinfo = { .gso_segs = 4 } };
+    nf_flow_encap_sw_acct(&flow, FLOW_OFFLOAD_DIR_ORIGINAL, &up1);
+    nf_flow_encap_sw_acct(&flow, FLOW_OFFLOAD_DIR_ORIGINAL, &up4);
+
+    assert(st_ppp.tx_packets == 5 && st_ppp.tx_bytes == 7180);
+    assert(st_ppp.rx_packets == 0 && st_ppp.rx_bytes == 0);
+    assert(st_br.rx_packets == 5 && st_br.rx_bytes == 7180);
+    assert(st_br.tx_packets == 0 && st_br.tx_bytes == 0);
+    /* Lower devices pon & phy0-ap0 MUST NOT be double-counted */
+    assert(st_pon.tx_packets == 0 && st_pon.tx_bytes == 0);
+    assert(st_pon.rx_packets == 0 && st_pon.rx_bytes == 0);
+    assert(st_wifi.rx_packets == 0 && st_wifi.rx_bytes == 0);
+
+    /* Downlink: symmetric RX on pppoe-wan and TX on br-lan */
+    struct sk_buff dn1 = { .len = 1480, .shinfo = { .gso_segs = 0 } };
+    nf_flow_encap_sw_acct(&flow, FLOW_OFFLOAD_DIR_REPLY, &dn1);
+    assert(st_ppp.rx_packets == 1 && st_ppp.rx_bytes == 1480);
+    assert(st_br.tx_packets == 1 && st_br.tx_bytes == 1480);
+    assert(st_pon.rx_packets == 0 && st_pon.rx_bytes == 0);
+    assert(st_wifi.tx_packets == 0 && st_wifi.tx_bytes == 0);
+
+    /* 2. Direct physical WAN (out.encap_ifidx == out.ifidx == pon): zero double-count */
+    struct flow_offload direct = { .ct = &ct };
+    direct.tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple = (struct flow_offload_tuple){
+        .iifidx = 6, .xmit_type = FLOW_OFFLOAD_XMIT_DIRECT, .out = { .ifidx = 3, .encap_ifidx = 3 },
+    };
+    direct.tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple = (struct flow_offload_tuple){
+        .iifidx = 3, .xmit_type = FLOW_OFFLOAD_XMIT_DIRECT, .out = { .ifidx = 6, .encap_ifidx = 6 },
+    };
+    nf_flow_encap_sw_acct(&direct, FLOW_OFFLOAD_DIR_ORIGINAL, &up1);
+    nf_flow_encap_sw_acct(&direct, FLOW_OFFLOAD_DIR_REPLY, &dn1);
+    assert(st_pon.tx_bytes == 0 && st_pon.rx_bytes == 0);
+    assert(st_wifi.tx_bytes == 0 && st_wifi.rx_bytes == 0);
+
+    /* 3. L3 tunnel (out.encap_ifidx = tun): accounted exactly once */
+    struct flow_offload tun_flow = { .ct = &ct };
+    tun_flow.tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple = (struct flow_offload_tuple){
+        .iifidx = 6, .xmit_type = FLOW_OFFLOAD_XMIT_DIRECT, .out = { .ifidx = 3, .encap_ifidx = 8 },
+    };
+    tun_flow.tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple = (struct flow_offload_tuple){
+        .iifidx = 3, .xmit_type = FLOW_OFFLOAD_XMIT_DIRECT, .out = { .ifidx = 6, .encap_ifidx = 7 },
+    };
+    nf_flow_encap_sw_acct(&tun_flow, FLOW_OFFLOAD_DIR_ORIGINAL, &up1);
+    assert(st_tun.tx_packets == 1 && st_tun.tx_bytes == 1420);
+    assert(st_pon.tx_bytes == 0);
+
+    /* 4. Non-TSTATS VLAN upper, XMIT_NEIGH/XFRM, encap_ifidx==0, and iifidx==encap_ifidx guard */
+    struct flow_offload edge = { .ct = &ct };
+    edge.tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple = (struct flow_offload_tuple){
+        .iifidx = 5, .xmit_type = FLOW_OFFLOAD_XMIT_DIRECT, .out = { .ifidx = 3, .encap_ifidx = 4 },
+    };
+    edge.tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple = (struct flow_offload_tuple){
+        .iifidx = 3, .xmit_type = FLOW_OFFLOAD_XMIT_DIRECT, .out = { .ifidx = 6, .encap_ifidx = 5 },
+    };
+    nf_flow_encap_sw_acct(&edge, FLOW_OFFLOAD_DIR_ORIGINAL, &up1);
+    assert(st_vlan.tx_bytes == 0 && st_ppp.rx_bytes == 1480);
+
+    edge.tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple = (struct flow_offload_tuple){
+        .iifidx = 6, .xmit_type = FLOW_OFFLOAD_XMIT_NEIGH, .out = { .ifidx = 3, .encap_ifidx = 5 },
+    };
+    edge.tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple = (struct flow_offload_tuple){
+        .iifidx = 3, .xmit_type = FLOW_OFFLOAD_XMIT_XFRM, .out = { .ifidx = 6, .encap_ifidx = 0 },
+    };
+    nf_flow_encap_sw_acct(&edge, FLOW_OFFLOAD_DIR_ORIGINAL, &up1);
+    assert(st_ppp.tx_bytes == 7180 && st_ppp.rx_bytes == 1480);
+
+    /* 5. End-to-end Home WAN rate check: 58 Mbps SW uplink + 371 Mbps HW downlink on pppoe-wan */
+    struct rpc_wan_rate_state rst;
+    memset(&rst, 0, sizeof(rst));
+    memset(&st_ppp, 0, sizeof(st_ppp));
+    uint64_t t = 10000ULL, rx_bps = 0, tx_bps = 0;
+    struct sk_buff up_chunk = { .len = 14500000U, .shinfo = { .gso_segs = 10000 } }; /* 58 Mbps * 2s */
+    for (int i = 0; i < 10; i++) {
+        nf_flow_encap_sw_acct(&flow, FLOW_OFFLOAD_DIR_ORIGINAL, &up_chunk);
+        st_ppp.rx_bytes += 92750000ULL; /* 371 Mbps * 2s from HW stat_group */
+        rpc_wan_rate_sample(&rst, "pppoe-wan", st_ppp.rx_bytes, st_ppp.tx_bytes,
+                            t, 0, 0, &rx_bps, &tx_bps);
+        t += 2000ULL;
+    }
+    assert(rx_bps >= 365000000ULL && rx_bps <= 377000000ULL);
+    assert(tx_bps >= 56500000ULL && tx_bps <= 59500000ULL);
+    return 0;
+}
+"""
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'sw_encap_acct'
+            subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-o', exe],
+                           input=harness, text=True, check=True)
+            subprocess.run([exe], check=True)
+
     def test_viewer_only_worker(self):
         path = R / 'zte-pon-core/src/pon_shm'
         engine = (path / 'engine.rs').read_text()
