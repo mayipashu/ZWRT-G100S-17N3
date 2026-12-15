@@ -163,7 +163,14 @@ istoreos_show_new_firmware_version() {
 }
 
 IS_UBI_OVERLAY=0
+PLATFORM_RAM_ONLY=0
 grep -qE '^(/dev/ubi|ubi[0-9]) /overlay ubifs' /proc/mounts 2>/dev/null && IS_UBI_OVERLAY=1
+# Shared-volume writers must release /overlay even with a configuration
+# backup; e.g. ubi0:rootfs_data and /dev/ubi0_1 miss the legacy check.
+if type platform_ram_only_upgrade >/dev/null 2>&1 && platform_ram_only_upgrade; then
+	IS_UBI_OVERLAY=1
+	PLATFORM_RAM_ONLY=1
+fi
 if [ "$IS_UBI_OVERLAY" = "0" ]; then
 	date '+%Y-%m-%d %H:%M:%S' >/overlay/upgrade.log
 	export SAVE_LOG=1
@@ -212,7 +219,7 @@ umount /www/luci-static/resources/icons/loading.svg 2>/dev/null
 
 echo 3 > /proc/sys/vm/drop_caches
 
-[ -n "$IMAGE" ] && istoreos_pre_upgrade
+[ -n "$IMAGE" ] && [ "$PLATFORM_RAM_ONLY" = 0 ] && istoreos_pre_upgrade
 
 if [ -n "$IMAGE" ] && type 'platform_pre_upgrade' >/dev/null 2>/dev/null; then
 	platform_pre_upgrade "$IMAGE"

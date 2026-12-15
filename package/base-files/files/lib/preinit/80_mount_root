@@ -34,20 +34,27 @@ compose_rootfs_mount_options() {
 }
 
 do_mount_root() {
+	local restore_status=ok
 	mount_root start "$(compose_rootfs_mount_options)"
 	boot_run_hook preinit_mount_root
 	[ -f /sysupgrade.tgz -o -f /tmp/sysupgrade.tar ] && {
 		echo "- config restore -"
-		cp /etc/passwd /etc/group /etc/shadow /tmp
+		cp /etc/passwd /etc/group /etc/shadow /tmp || restore_status=failed
 		cd /
-		[ -f /sysupgrade.tgz ] && tar xzf /sysupgrade.tgz
-		[ -f /tmp/sysupgrade.tar ] && tar xf /tmp/sysupgrade.tar
-		missing_lines /tmp/passwd /etc/passwd >> /etc/passwd
-		missing_lines /tmp/group /etc/group >> /etc/group
-		missing_lines /tmp/shadow /etc/shadow >> /etc/shadow
+		[ ! -f /sysupgrade.tgz ] || tar xzf /sysupgrade.tgz || restore_status=failed
+		[ ! -f /tmp/sysupgrade.tar ] || tar xf /tmp/sysupgrade.tar || restore_status=failed
+		missing_lines /tmp/passwd /etc/passwd >> /etc/passwd || restore_status=failed
+		missing_lines /tmp/group /etc/group >> /etc/group || restore_status=failed
+		missing_lines /tmp/shadow /etc/shadow >> /etc/shadow || restore_status=failed
 		rm /tmp/passwd /tmp/group /tmp/shadow
 		# Prevent configuration corruption on a power loss
-		sync
+		sync || restore_status=failed
+		case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+			zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m)
+				printf '%s\n' "$restore_status" >/tmp/zwrt-config-restored
+				[ "$restore_status" = ok ] || echo "升级配置恢复失败，请检查备份并手动恢复。" >/dev/kmsg
+				;;
+		esac
 	}
 }
 

@@ -7,6 +7,10 @@ include /lib/upgrade
 v "Performing system upgrade..."
 if type 'platform_do_upgrade' >/dev/null 2>/dev/null; then
 	platform_do_upgrade "$IMAGE"
+	upgrade_status=$?
+	if [ "$upgrade_status" -ne 0 ] && [ "$UPGRADE_STOP_ON_ERROR" = 1 ]; then
+		exit "$upgrade_status"
+	fi
 else
 	default_do_upgrade "$IMAGE"
 fi

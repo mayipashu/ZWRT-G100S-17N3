@@ -691,96 +691,10 @@ zte_g100s_device() {
 }
 
 zte_g100s_check_image() {
-	local img="$1"
-	local cmd board_dir kmtd umtd ksz ktype rtype
-	local g100_dev="$(zte_g100s_device)"
-
-	kmtd="$(find_mtd_index kernel)"
-	umtd="$(find_mtd_index ubi)"
-	if [ -z "$kmtd" ] || [ -z "$umtd" ]; then
-		v "G100S-17N3: missing kernel or ubi MTD partition"
-		return 1
-	fi
-
-	local rmtd="$(find_mtd_index rescue)"
-	local layout_compat=""
-	if [ "$g100_dev" = "zte_g100p-17n3-256m" ]; then
-		# G100P-17N3 256 MiB NAND: 16 MiB kernel @ 0x1700000 + 213 MiB ubi, compat 1.0
-		if [ -z "$rmtd" ] && grep -q "^mtd${kmtd}: 01000000 " /proc/mtd 2>/dev/null && \
-		   grep -q "^mtd${umtd}: 0d500000 " /proc/mtd 2>/dev/null; then
-			layout_compat="1.0"
-		else
-			v "G100P-17N3-256M: unsupported flash layout (expect mtd kernel 01000000 + ubi 0d500000); use g100p-migrate-256m.sh"
-			return 1
-		fi
-	elif [ -n "$rmtd" ] && grep -q "^mtd${kmtd}: 01000000 " /proc/mtd 2>/dev/null && \
-	   grep -q "^mtd${rmtd}: 01000000 " /proc/mtd 2>/dev/null && \
-	   grep -q "^mtd${umtd}: 1c000000 " /proc/mtd 2>/dev/null; then
-		layout_compat="3.0"
-	elif [ -z "$rmtd" ] && grep -q "^mtd${kmtd}: 01000000 " /proc/mtd 2>/dev/null && \
-	     grep -q "^mtd${umtd}: 1d000000 " /proc/mtd 2>/dev/null; then
-		layout_compat="2.0"
-	else
-		v "G100S-17N3: unsupported flash layout (expect 448M+rescue compat 3.0 or 464M compat 2.0); use g100s-migrate-448m.sh"
-		return 1
-	fi
-
-	# Reject raw FIT (.itb / initramfs) images; G100S boots raw kernel from mtd7, not UBI kernel volume
-	if [ "$(identify_magic_long "$(get_magic_long "$img")")" = "fit" ]; then
-		v "G100S-17N3: refusing raw FIT/initramfs image; upload *-squashfs-sysupgrade.bin instead"
-		return 1
-	fi
-
-	cmd="$(identify_if_gzip "$img")cat"
-	board_dir="$($cmd < "$img" | tar tf - 2>/dev/null | grep -m 1 "^sysupgrade-${g100_dev}/$")"
-	board_dir="${board_dir%/}"
-	if [ -z "$board_dir" ]; then
-		v "G100S-17N3: invalid sysupgrade tar (missing sysupgrade-${g100_dev}/)"
-		return 1
-	fi
-
-	ktype="$(identify_tar "$img" "$cmd" "$board_dir/kernel")"
-	if [ "$ktype" != "fit" ]; then
-		v "G100S-17N3: embedded kernel is not a valid FIT image (got: ${ktype:-unknown})"
-		return 1
-	fi
-
-	ksz="$( ($cmd < "$img" | tar xOf - "$board_dir/kernel" | wc -c) 2>/dev/null )"
-	case "$ksz" in
-		""|*[!0-9]*) ksz=0 ;;
-	esac
-	if [ "$ksz" -le 0 ] || [ "$ksz" -gt 15728640 ]; then
-		v "G100S-17N3: embedded kernel size (${ksz} bytes) exceeds 15 MiB U-Boot read window (0xf00000)"
-		return 1
-	fi
-
-	rtype="$(identify_tar "$img" "$cmd" "$board_dir/root")"
-	if [ "$rtype" != "squashfs" ]; then
-		v "G100S-17N3: embedded root is not squashfs (got: ${rtype:-unknown})"
-		return 1
-	fi
-
-	# Require valid fwtool metadata and strict compat_version <-> MTD layout match
-	local meta_tmp="/tmp/g100s-check.meta"
-	local img_compat=""
-	rm -f "$meta_tmp"
-	if ! fwtool -q -i "$meta_tmp" "$img" 2>/dev/null; then
-		rm -f "$meta_tmp"
-		v "G100S-17N3: sysupgrade image is missing required fwtool metadata"
-		return 1
-	fi
-	if command -v jsonfilter >/dev/null 2>&1; then
-		img_compat="$(jsonfilter -i "$meta_tmp" -e '@.compat_version' 2>/dev/null || true)"
-	fi
-	rm -f "$meta_tmp"
-	if [ -n "$img_compat" ] && [ "$img_compat" != "$layout_compat" ]; then
-		v "G100S-17N3: image compat_version (${img_compat}) does not match flash layout (${layout_compat}); refusing cross-layout flash"
-		return 1
-	fi
-
-	CI_KERNPART="kernel"
-	CI_UBIPART="ubi"
-	nand_do_platform_check "$(zte_board_name)" "$img"
+	# The validator reserves 74 for non-forceable errors. Missing code
+	# must not fall through as an unsigned (forceable) image.
+	type g100_transaction >/dev/null 2>&1 || return 74
+	g100_transaction "$1" check
 }
 
 zte_mtd_is_writeable() {
@@ -838,242 +752,33 @@ platform_check_image() {
 	esac
 }
 
-zte_g100s_umount_ubi() {
-	local mp dev
-	for mp in /ext_overlay /overlay /mnt/overlay /mnt/rom /rom; do
-		if grep -qs " ${mp} " /proc/mounts 2>/dev/null; then
-			mount -o remount,ro "$mp" 2>/dev/null || true
-			umount "$mp" 2>/dev/null || umount -f "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
-		fi
-	done
-	for dev in /dev/ubiblock0_* /dev/ubi0_*; do
-		[ -e "$dev" ] || continue
-		if grep -qs "^${dev} " /proc/mounts 2>/dev/null; then
-			umount "$dev" 2>/dev/null || umount -f "$dev" 2>/dev/null || umount -l "$dev" 2>/dev/null || true
-		fi
-	done
-}
-
-zte_g100s_rm_vol_retry() {
-	local ubidev="$1"
-	local volname="$2"
-	local vol blk i
-
-	for i in 1 2 3 4 5; do
-		vol="$(zte_find_ubi_vol "$ubidev" "$volname")"
-		[ -n "$vol" ] || return 0
-		blk="ubiblock${vol#ubi}"
-		zte_g100s_umount_ubi
-		if [ -e "/dev/$blk" ]; then
-			umount "/dev/$blk" 2>/dev/null || umount -f "/dev/$blk" 2>/dev/null || true
-			ubiblock -r "/dev/$vol" 2>/dev/null || true
-		fi
-		umount "/dev/$vol" 2>/dev/null || umount -f "/dev/$vol" 2>/dev/null || true
-		if ubirmvol "/dev/$ubidev" -N "$volname" 2>/dev/null; then
-			return 0
-		fi
-		sync
-		sleep 1
-	done
-
-	[ -z "$(zte_find_ubi_vol "$ubidev" "$volname")" ]
-}
-
-# Atomic, brick-proof sysupgrade for G100S-17N3 / G100P-17N3 (16 MiB raw SPI-NAND
-# kernel on mtd7 + 464 MiB UBI on mtd8).
-# Unlike generic nand_upgrade_tar(), this NEVER zeroes mtd7 before UBI succeeds:
-#   1) Validate tar, FIT kernel (<= 15 MiB), and squashfs rootfs in RAM first.
-#   2) Cleanly release UBI mounts/ubiblock and recreate rootfs + rootfs_data.
-#      If removing rootfs_data fails (EBUSY), abort BEFORE touching rootfs or mtd7!
-#   3) Flash ubi0:rootfs + restore backup (if any) and sync.
-#   4) ONLY AFTER UBI succeeds, flash mtd7 with bad-block-safe flash_erase +
-#      nandwrite -p and verify SHA-256 readback via nanddump.
 zte_g100s_do_upgrade() {
-	local img="$1"
-	local kmtd umtd kdev cmd board_dir ktmp="/tmp/g100s-kernel.fit"
-	local ksz ksha rsha rootfs_sz rootfs_type ubidev rootvol
-	local g100_dev="$(zte_g100s_device)"
+	g100_transaction "$1" write
+}
 
-	export SAVE_LOG=0
-
-	kmtd="$(find_mtd_index kernel)"
-	umtd="$(find_mtd_index ubi)"
-	if [ -z "$kmtd" ] || [ -z "$umtd" ]; then
-		v "G100S-17N3: missing kernel or ubi MTD partition; flash untouched"
-		return 1
-	fi
-	kdev="/dev/mtd${kmtd}"
-	[ -c "$kdev" ] || {
-		v "G100S-17N3: MTD character device $kdev not found; flash untouched"
-		return 1
-	}
-
-	cmd="$(identify_if_gzip "$img")cat"
-	nand_verify_tar_file "$img" "$cmd" || {
-		v "G100S-17N3: sysupgrade tar integrity check failed; flash untouched"
-		return 1
-	}
-
-	board_dir="$($cmd < "$img" | tar tf - 2>/dev/null | grep -m 1 "^sysupgrade-${g100_dev}/$")"
-	board_dir="${board_dir%/}"
-	[ -n "$board_dir" ] || {
-		v "G100S-17N3: missing sysupgrade-${g100_dev}/ directory; flash untouched"
-		return 1
-	}
-
-	rootfs_sz="$( ($cmd < "$img" | tar xOf - "$board_dir/root" | wc -c) 2>/dev/null )"
-	rootfs_type="$(identify_tar "$img" "$cmd" "$board_dir/root")"
-	case "$rootfs_sz" in
-		""|*[!0-9]*) rootfs_sz=0 ;;
+platform_ram_only_upgrade() {
+	case "$(zte_board_name)" in
+		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m) return 0 ;;
 	esac
-	if [ "$rootfs_sz" -le 0 ] || [ "$rootfs_type" != "squashfs" ]; then
-		v "G100S-17N3: invalid rootfs (size=$rootfs_sz type=${rootfs_type:-none}); flash untouched"
-		return 1
-	fi
+	return 1
+}
 
-	rm -f "$ktmp"
-	if ! $cmd < "$img" | tar xOf - "$board_dir/kernel" > "$ktmp" || [ ! -s "$ktmp" ]; then
-		rm -f "$ktmp"
-		v "G100S-17N3: failed to extract kernel FIT; flash untouched"
-		return 1
-	fi
-
-	if [ "$(identify_magic_long "$(get_magic_long "$ktmp")")" != "fit" ]; then
-		rm -f "$ktmp"
-		v "G100S-17N3: extracted kernel is not a valid FIT image; flash untouched"
-		return 1
-	fi
-
-	ksz="$(wc -c < "$ktmp" 2>/dev/null)"
-	case "$ksz" in
-		""|*[!0-9]*) ksz=0 ;;
+platform_upgrade_options() {
+	case "$(zte_board_name)" in
+		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m)
+			case "$IMAGE" in
+				/tmp/zte-ota/*) json_add_boolean zwrt_online 1 ;;
+				*) [ "$FORCE" != 1 ] || json_add_boolean zwrt_allow_unsigned 1 ;;
+			esac
+			;;
 	esac
-	if [ "$ksz" -le 0 ] || [ "$ksz" -gt 15728640 ]; then
-		rm -f "$ktmp"
-		v "G100S-17N3: kernel FIT size ($ksz B) exceeds 15 MiB U-Boot read window; flash untouched"
-		return 1
-	fi
-	ksha="$(sha256sum "$ktmp" | awk '{print $1}')"
-
-	# Step 2: Attach UBI (if needed) and release rootfs_data BEFORE touching rootfs or mtd7
-	sync
-	zte_g100s_umount_ubi
-
-	ubidev="$(zte_find_ubi "$umtd")"
-	if [ -z "$ubidev" ]; then
-		ubiattach -m "$umtd" >/dev/null 2>&1 || true
-		ubidev="$(zte_find_ubi "$umtd")"
-	fi
-	if [ -z "$ubidev" ]; then
-		v "G100S-17N3: formatting unattached UBI on /dev/mtd${umtd}..."
-		ubiformat "/dev/mtd${umtd}" -y || {
-			rm -f "$ktmp"
-			v "G100S-17N3: ubiformat /dev/mtd${umtd} failed; mtd7 kernel untouched"
-			return 1
-		}
-		ubiattach -m "$umtd" || {
-			rm -f "$ktmp"
-			v "G100S-17N3: ubiattach /dev/mtd${umtd} failed; mtd7 kernel untouched"
-			return 1
-		}
-		ubidev="$(zte_find_ubi "$umtd")"
-	fi
-	[ -n "$ubidev" ] || {
-		rm -f "$ktmp"
-		v "G100S-17N3: cannot locate UBI device for mtd${umtd}; mtd7 kernel untouched"
-		return 1
-	}
-
-	v "G100S-17N3: releasing old UBI volumes on /dev/${ubidev} (mtd7 untouched)..."
-	if ! zte_g100s_rm_vol_retry "$ubidev" rootfs_data; then
-		rm -f "$ktmp"
-		v "G100S-17N3: rootfs_data still busy after retries; aborting safely with mtd7 and rootfs UNTOUCHED!"
-		return 1
-	fi
-	if ! zte_g100s_rm_vol_retry "$ubidev" rootfs; then
-		rm -f "$ktmp"
-		# Recreate empty rootfs_data so existing mtd7+rootfs can still boot cleanly
-		ubimkvol "/dev/$ubidev" -N rootfs_data -m >/dev/null 2>&1 || true
-		v "G100S-17N3: rootfs still busy after retries; aborting safely with mtd7 UNTOUCHED!"
-		return 1
-	fi
-
-	# Step 3: Create and flash new UBI volumes FIRST
-	v "G100S-17N3: creating UBI rootfs (${rootfs_sz} B) and rootfs_data..."
-	if ! ubimkvol "/dev/$ubidev" -N rootfs -s "$rootfs_sz"; then
-		rm -f "$ktmp"
-		v "G100S-17N3: ubimkvol rootfs failed; mtd7 untouched"
-		return 1
-	fi
-	if ! ubimkvol "/dev/$ubidev" -N rootfs_data -m; then
-		rm -f "$ktmp"
-		v "G100S-17N3: ubimkvol rootfs_data failed; mtd7 untouched"
-		return 1
-	fi
-
-	rootvol="$(zte_find_ubi_vol "$ubidev" rootfs)"
-	[ -n "$rootvol" ] || {
-		rm -f "$ktmp"
-		v "G100S-17N3: cannot find newly created rootfs volume"
-		return 1
-	}
-
-	v "G100S-17N3: writing squashfs rootfs to /dev/${rootvol}..."
-	if ! $cmd < "$img" | tar xOf - "$board_dir/root" | ubiupdatevol "/dev/$rootvol" -s "$rootfs_sz" -; then
-		rm -f "$ktmp"
-		v "G100S-17N3: ubiupdatevol /dev/${rootvol} failed; mtd7 untouched"
-		return 1
-	fi
-
-	CI_UBIPART="ubi"
-	CI_ROOTPART="rootfs"
-	if [ -f /tmp/sysupgrade.tgz ]; then
-		v "G100S-17N3: restoring saved configuration to rootfs_data..."
-		nand_restore_config /tmp/sysupgrade.tgz || v "G100S-17N3: warning: config restore failed, continuing clean boot"
-	fi
-	sync
-
-	# Step 4: Flash mtd7 raw SPI-NAND kernel LAST with bad-block-safe flash_erase + nandwrite -p + SHA-256 readback
-	v "G100S-17N3: erasing kernel partition ${kdev}..."
-	if ! flash_erase "$kdev" 0 0; then
-		rm -f "$ktmp"
-		v "G100S-17N3: flash_erase ${kdev} failed"
-		return 1
-	fi
-
-	v "G100S-17N3: writing FIT kernel (${ksz} B) to ${kdev}..."
-	if ! nandwrite -p "$kdev" "$ktmp"; then
-		rm -f "$ktmp"
-		v "G100S-17N3: nandwrite ${kdev} failed"
-		return 1
-	fi
-	sync
-
-	rsha="$(nanddump -q --bb=skipbad "$kdev" | head -c "$ksz" | sha256sum | awk '{print $1}')"
-	rm -f "$ktmp"
-	if [ "$rsha" != "$ksha" ]; then
-		v "G100S-17N3: CRITICAL kernel readback SHA-256 mismatch (got=${rsha} exp=${ksha})!"
-		return 1
-	fi
-
-	if [ -x /usr/sbin/zwrt-env-init-cfg ] && command -v fw_setenv >/dev/null 2>&1; then
-		/usr/sbin/zwrt-env-init-cfg /tmp/fw_env.config >/dev/null 2>&1 || true
-		if [ "$(fw_printenv -c /tmp/fw_env.config -n zwrt_perm 2>/dev/null)" = "1" ]; then
-			fw_setenv -c /tmp/fw_env.config bootcmd "run zwrt_arm1" >/dev/null 2>&1 || true
-		fi
-	fi
-
-	v "G100S-17N3: atomic sysupgrade verified OK (kernel sha256=${ksha})"
-	sync
-	umount -a 2>/dev/null || true
-	reboot -f
-	return 0
 }
 
 platform_pre_upgrade() {
 	case "$(zte_board_name)" in
 		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m)
 			export SAVE_LOG=0
+			g100_prepare_ramfs
 			;;
 	esac
 }
@@ -1082,11 +787,9 @@ platform_do_upgrade() {
 	local k1 k ubi
 	case "$(zte_board_name)" in
 		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m)
-			zte_g100s_do_upgrade "$1" || {
-				v "G100S-17N3 atomic upgrade aborted; rebooting safely"
-				sync
-				reboot -f
-			}
+			# do_stage2 must stop here on failure, before reboot/sysrq.
+			UPGRADE_STOP_ON_ERROR=1
+			zte_g100s_do_upgrade "$1"
 			;;
 		zte,zx279133-sr1010)
 			zte-fwslot flash "$1" || {

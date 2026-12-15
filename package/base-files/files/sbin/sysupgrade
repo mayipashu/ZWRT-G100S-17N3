@@ -443,6 +443,9 @@ else
 	[ $SAVE_CONFIG -eq 1 ] && json_add_string backup "$CONF_TAR"
 	json_add_string command "$COMMAND"
 	json_add_object options
+	if type platform_upgrade_options >/dev/null 2>&1; then
+		platform_upgrade_options
+	fi
 	json_add_int save_partitions "$SAVE_PARTITIONS"
 	json_add_int add_provisioning "$ADD_PROVISIONING"
 	[ $USE_CURR_PART -eq 1 ] && json_add_boolean use_curr_part 1
