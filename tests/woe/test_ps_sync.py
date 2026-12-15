@@ -1075,14 +1075,16 @@ int main(void)
     txq[1].pending = 5;
     txq[1].vif = &vif;
 
-    /* Both links awake: MLO_AWAKE=1, TID 0/even prefers 5G seclink (1), odd -> 2.4G (0). */
+    /* Both links awake: MLO_AWAKE=1, ALL TIDs (including odd TIDs 1/3/5/7)
+     * prefer the 5 GHz seclink (1) instead of sending DSCP CS3/EF/CS5/CS7 to 2.4G. */
     rcu_read_lock();
     mt7996_sta_sync_mlo_ps(&chip, sta);
     assert(test_bit(MT_WCID_FLAG_MLO_AWAKE, &def->wcid.flags));
-    assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, 0) == 1);
-    assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, 2) == 1);
-    assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, 1) == 0);
-    assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, 5) == 0);
+    for (u8 tid = 0; tid < 8; tid++)
+        assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, tid) == 1);
+    assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, 3) == 1);
+    assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, 5) == 1);
+    assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, 7) == 1);
 
     /* 2.4G deflink sleeps while 5G seclink stays awake (exact iPhone #109 case):
      * MLO_AWAKE stays 1, full burst admitted even with aql_tx_pending > 0,
@@ -1104,11 +1106,19 @@ int main(void)
     mt76_ps_tx_complete(dev, &sec->wcid);
     assert(txq[1].scheduled == 0);
 
-    /* Now 5G seclink ALSO sleeps -> both asleep -> MLO_AWAKE clears 1->0,
+    /* 5G seclink sleeps while 2.4G deflink is awake -> ALL TIDs fall back to 2.4G (0). */
+    mt7996_mac_ps_update(&chip, def, false, true);
+    mt7996_mac_ps_update(&chip, sec, true, true);
+    assert(test_bit(MT_WCID_FLAG_MLO_AWAKE, &def->wcid.flags));
+    for (u8 tid = 0; tid < 8; tid++)
+        assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, tid) == 0);
+    mt7996_mac_ps_update(&chip, def, true, true);
+    txq[1].scheduled = 0;
+
+    /* Now both links asleep -> MLO_AWAKE clears 1->0,
      * TXQ throttles strictly to 1 pkt (blocked when aql_tx_pending > 0),
      * completion re-arms TXQ, and link selector returns deflink (0) for TIM.
      */
-    mt7996_mac_ps_update(&chip, sec, true, true);
     assert(!test_bit(MT_WCID_FLAG_MLO_AWAKE, &def->wcid.flags));
     assert(mt76_wcid_ps_throttled(dev, &def->wcid));
     assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, 0) == 0);
@@ -1151,8 +1161,8 @@ int main(void)
     clear_bit(MT_WCID_FLAG_PS, &def->wcid.flags);
     clear_bit(MT_WCID_FLAG_PS, &sec->wcid.flags);
     mt7996_sta_sync_mlo_ps(&chip, sta);
-    assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, 0) == 0);
-    assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, 1) == 1);
+    for (u8 tid = 0; tid < 8; tid++)
+        assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, tid) == 0);
     def->woe_vport = 20;
     rcu_read_unlock();
     mt7996_woe_ps_binding(&chip, def, true);
@@ -1162,7 +1172,8 @@ int main(void)
     assert(test_bit(MT_WCID_FLAG_PS, &def->wcid.flags));
     assert(!test_bit(MT_WCID_FLAG_PS, &sec->wcid.flags));
     assert(test_bit(MT_WCID_FLAG_MLO_AWAKE, &def->wcid.flags));
-    assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, 0) == 1);
+    for (u8 tid = 0; tid < 8; tid++)
+        assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, tid) == 1);
 
     /* 3. Single-link STA (!sta->mlo) never sets MT_WCID_FLAG_MLO_AWAKE. */
     mt7996_sta_sync_mlo_ps(&chip, &stas[0].sta);
@@ -1199,6 +1210,99 @@ int main(void)
                               'mt7996_mlo_link_usable', 'mt7996_mlo_tx_link_id'))
             compile_run(work, PRE + aql() + '#define __mt76_tx_queue_skb queue_stub\n' +
                         funcs + cases)
+
+    def test_patch232_all_tids_prefer_awake_5g_and_patch900_rx_reorder(self):
+        """Always-on host regression test for P0-2 (patch 232) and P0-4 (patch 900)."""
+        p232 = (PATCHES / '232-mt76-mt7996-mlo-asymmetric-ps-and-link-select.patch').read_text()
+        self.assertNotIn('tid % 2) ? low_id : high_id', p232)
+        added_mac = '\n'.join(
+            ln[1:] for ln in p232.split('+++ b/mt7996/mac.c', 1)[1].split('--- a/mt7996/main.c', 1)[0].splitlines()
+            if ln.startswith((' ', '+')) and not ln.startswith('+++')
+        )
+        funcs = ''.join(function(added_mac, n) for n in ('mt7996_mlo_link_usable', 'mt7996_mlo_tx_link_id'))
+        driver_test = r"""
+int main(void)
+{
+    struct ieee80211_vif vif = {.active_links = BIT(0) | BIT(1)};
+    struct ieee80211_sta *sta;
+    struct mt7996_sta *msta;
+    struct mt7996_sta_link *def, *sec;
+
+    init();
+    sta = &stas[1].sta;
+    sta->mlo = true;
+    sta->valid_links = BIT(0) | BIT(1);
+    msta = (struct mt7996_sta *)sta->drv_priv;
+    def = &msta->deflink;
+    sec = &links[2];
+    msta->deflink_id = 0;
+    msta->seclink_id = 1;
+    msta->link[0] = def;
+    msta->link[1] = sec;
+    def->wcid = (struct mt76_wcid){
+        .def_wcid = &def->wcid, .sta = true, .link_valid = true,
+        .peer = sta, .idx = 5, .phy_idx = MT_BAND0, .link_id = 0,
+    };
+    sec->wcid = (struct mt76_wcid){
+        .def_wcid = &def->wcid, .sta = true, .link_valid = true,
+        .peer = sta, .idx = 9, .phy_idx = MT_BAND1, .link_id = 1,
+    };
+    dev->wcid[5] = &def->wcid;
+    dev->wcid[9] = &sec->wcid;
+
+    rcu_read_lock();
+    /* Both awake: every TID (0..7, including odd 3/5/7) uses 5 GHz (link 1). */
+    for (u8 tid = 0; tid < 8; tid++)
+        assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, tid) == 1);
+
+    /* 5 GHz asleep: every TID falls back to awake 2.4 GHz (link 0). */
+    set_bit(MT_WCID_FLAG_PS, &sec->wcid.flags);
+    for (u8 tid = 0; tid < 8; tid++)
+        assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, tid) == 0);
+    clear_bit(MT_WCID_FLAG_PS, &sec->wcid.flags);
+
+    /* 2.4 GHz asleep: every TID stays on awake 5 GHz (link 1). */
+    set_bit(MT_WCID_FLAG_PS, &def->wcid.flags);
+    for (u8 tid = 0; tid < 8; tid++)
+        assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, tid) == 1);
+    clear_bit(MT_WCID_FLAG_PS, &def->wcid.flags);
+
+    /* Reverse band mapping (deflink=5G link 0, seclink=2.4G link 1). */
+    def->wcid.phy_idx = MT_BAND1;
+    sec->wcid.phy_idx = MT_BAND0;
+    for (u8 tid = 0; tid < 8; tid++)
+        assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, tid) == 0);
+    set_bit(MT_WCID_FLAG_PS, &def->wcid.flags);
+    for (u8 tid = 0; tid < 8; tid++)
+        assert(mt7996_mlo_tx_link_id(&chip, &vif, sta, msta, tid) == 1);
+    rcu_read_unlock();
+    return 0;
+}
+"""
+        p900_path = MT76 / 'patches/900-mt76-reduce-rx-reorder-timeout.patch'
+        self.assertTrue(p900_path.is_file(), f'Missing {p900_path}')
+        p900 = p900_path.read_text()
+        self.assertIn('--- a/agg-rx.c', p900)
+        self.assertIn('+++ b/agg-rx.c', p900)
+        self.assertIn('-	return HZ / (tidno >= 4 ? 25 : 10);', p900)
+        self.assertIn('+	return HZ / 25;', p900)
+        agg_body = '\n'.join(
+            ln[1:] for ln in p900.split('@@ -6,10 +6,11 @@', 1)[1].splitlines()
+            if ln.startswith((' ', '+'))
+        )
+        agg_prog = (
+            '#include <assert.h>\n#include <stdint.h>\ntypedef uint8_t u8;\n'
+            '#define HZ 250\n'
+            + agg_body.split('static void', 1)[0]
+            + '\nint main(void) {\n'
+            '    for (u8 tid = 0; tid < 8; tid++)\n'
+            '        assert(mt76_aggr_tid_to_timeo(tid) == HZ / 25);\n'
+            '    return 0;\n}\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            compile_run(work, PRE + funcs + driver_test)
+            compile_run(work, agg_prog)
 
 
 if __name__ == '__main__':

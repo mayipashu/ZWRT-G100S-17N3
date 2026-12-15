@@ -59,6 +59,7 @@ config wifi-iface 'default_radio{i}'
             run()
             assert get("wireless.radio1.htmode") == "EHT160"
             assert get("wireless.radio0.htmode") == "EHT20"
+            assert "background_radar" not in (cfg / "wireless").read_text()
             for idx in (0, 1):
                 assert get(f"wireless.default_radio{idx}.disabled") == "1"
                 assert get(f"wireless.default_radio{idx}.ssid") == "OpenWrt"

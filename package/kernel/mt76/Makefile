@@ -336,7 +336,7 @@ define KernelPackage/mt7996e
   MODPARAMS.mt7996e:=$(if $(filter y,$(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100s-17n3) \
 	$(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100p-17n3-256m) \
 	$(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100s-17n3) \
-	$(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n3-256m)),zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1)
+	$(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n3-256m)),zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1 zte_mru=1)
 endef
 
 define KernelPackage/mt7990-firmware

@@ -5,7 +5,7 @@ state via MT_WCID_FLAG_MLO_AWAKE on def_wcid so asymmetric per-link PS
 (e.g. 2.4 GHz setup link asleep while 5 GHz secondary link is awake) never
 throttles shared sta->txq[] to 1 frame/RTT or re-schedules all TXQs per
 completion. Steer MLO unicast data away from sleeping links and prefer
-5 GHz (MT_BAND1) for TID 0 / even TIDs when both links are awake, without
+5 GHz (MT_BAND1) across all TIDs when both links are awake, without
 overriding EAPOL, QoS Null, or explicit IEEE80211_TX_CTRL_MLO_LINK. Permit
 per-link RX PM fast gating and ALL_STA WOE data-rate refresh on bound
 5 GHz MLO setup links without enabling MLD-wide ps_hold/ps_aql_limit.
@@ -303,7 +303,7 @@ per-link RX PM fast gating and ALL_STA WOE data-rate refresh on bound
  	rcu_read_unlock();
  }
  
-@@ -1160,6 +1239,63 @@
+@@ -1160,6 +1239,61 @@
  	}
  
  	return false;
@@ -332,7 +332,7 @@ per-link RX PM fast gating and ALL_STA WOE data-rate refresh on bound
 +	u8 sec_id = READ_ONCE(msta->seclink_id);
 +	struct mt7996_sta_link *def, *sec;
 +	bool def_ok, sec_ok, def_ps, sec_ps;
-+	u8 high_id, low_id;
++	u8 high_id;
 +
 +	if (def_id >= IEEE80211_MLD_MAX_NUM_LINKS ||
 +	    sec_id >= IEEE80211_MLD_MAX_NUM_LINKS ||
@@ -355,19 +355,17 @@ per-link RX PM fast gating and ALL_STA WOE data-rate refresh on bound
 +	if (def_ps)
 +		return def_id;
 +
-+	if (sec->wcid.phy_idx > def->wcid.phy_idx) {
-+		high_id = sec_id;
-+		low_id = def_id;
-+	} else {
-+		high_id = def_id;
-+		low_id = sec_id;
-+	}
-+
-+	return (tid % 2) ? low_id : high_id;
++	/* Prefer the 5 GHz (higher phy_idx) link across all TIDs when both
++	 * links are awake; odd TIDs (DSCP CS3/EF/CS5/CS7) must not fall onto
++	 * the narrow 2.4 GHz link while 5 GHz is active.
++	 */
++	(void)tid;
++	high_id = (sec->wcid.phy_idx > def->wcid.phy_idx) ? sec_id : def_id;
++	return high_id;
  }
  
  int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
-@@ -1188,14 +1324,16 @@
+@@ -1188,14 +1322,16 @@
  	if (!wcid)
  		wcid = &dev->mt76.global_wcid;
  
@@ -389,7 +387,7 @@ per-link RX PM fast gating and ALL_STA WOE data-rate refresh on bound
  	}
  
  	/* non-MLD frames are LINK_UNSPECIFIED; use the wcid's own link */
-@@ -2749,8 +2887,16 @@
+@@ -2749,8 +2885,16 @@
  		spin_lock_bh(&link->woe_ps_lock);
  		WRITE_ONCE(link->rx_pm, 0);
  		link->woe_rx_ps = false;

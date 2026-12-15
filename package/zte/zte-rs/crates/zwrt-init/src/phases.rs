@@ -462,7 +462,7 @@ pub const PHASE2_MODULES: &[ModuleSpec] = &[
             "mt76",
             "mt76-connac-lib",
         ],
-        params: "zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1",
+        params: "zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1 zte_mru=1",
     },
 ];
 

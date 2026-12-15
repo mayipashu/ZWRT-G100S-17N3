@@ -1644,23 +1644,39 @@ void mt7996_zte_woe_check_tx_ba(struct mt7996_dev *dev,
 				struct mt76_wcid *wcid, u8 tid)
 {
 	struct mt7996_zte_woe_ctx *ctx;
+	struct mt76_wcid *def_wcid;
 	struct ieee80211_sta *sta;
+	struct mt7996_sta *msta;
 	unsigned long now, next;
 	u16 idx;
 
 	if (!dev || !wcid || !wcid->sta || wcid->sta_disabled || tid >= 6U)
 		return;
+	def_wcid = READ_ONCE(wcid->def_wcid) ?: wcid;
+	if (!def_wcid->sta || def_wcid->sta_disabled)
+		return;
 	ctx = dev->mt76.woe;
-	idx = wcid->idx;
+	idx = def_wcid->idx;
 	if (!ctx || !READ_ONCE(ctx->active) || idx >= MT7996_ZTE_WOE_WTBL_MAX)
 		return;
-	if (test_bit(tid, &wcid->ampdu_state))
+	if (test_bit(tid, &def_wcid->ampdu_state))
 		return;
 
-	sta = wcid_to_sta(wcid);
-	if (!sta || !sta->wme || sta->mlo ||
-	    !(sta->deflink.ht_cap.ht_supported || sta->deflink.he_cap.has_he))
+	sta = wcid_to_sta(def_wcid);
+	if (!sta || !sta->wme)
 		return;
+	msta = (void *)sta->drv_priv;
+	if (sta->mlo) {
+		if (!mt7996_zte_woe_mlo_target(sta) ||
+		    def_wcid != &msta->deflink.wcid ||
+		    !READ_ONCE(msta->deflink.woe_vport) ||
+		    !READ_ONCE(msta->deflink.woe_mld_secure) ||
+		    !(sta->deflink.eht_cap.has_eht || sta->deflink.he_cap.has_he))
+			return;
+	} else if (!(sta->deflink.ht_cap.ht_supported ||
+		     sta->deflink.he_cap.has_he)) {
+		return;
+	}
 
 	now = jiffies;
 	next = READ_ONCE(ctx->ba_start_next[idx]);
@@ -1670,9 +1686,9 @@ void mt7996_zte_woe_check_tx_ba(struct mt7996_dev *dev,
 	WRITE_ONCE(ctx->ba_start_next[idx],
 		   (now + MT7996_ZTE_WOE_BA_START_JIFFIES) ?: 1UL);
 	rcu_read_lock();
-	if (!test_and_set_bit(tid, &wcid->ampdu_state)) {
+	if (!test_and_set_bit(tid, &def_wcid->ampdu_state)) {
 		if (ieee80211_start_tx_ba_session(sta, tid, 0))
-			clear_bit(tid, &wcid->ampdu_state);
+			clear_bit(tid, &def_wcid->ampdu_state);
 	}
 	rcu_read_unlock();
 }

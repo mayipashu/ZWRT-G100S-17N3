@@ -665,6 +665,89 @@ int main(void) {
     usteer_fttr_roam_check(&ln2g);
     assert(btm_calls == 1 && last_btm_target == &ln5g.node && roam_stats.btm_2g_to_5g == 1);
 
+    /* 10. Standalone mode (no usable remote peers): weak_link NEVER triggers 102.4ms 802.11k scans */
+    reset_config();
+    INIT_LIST_HEAD(&remote_nodes);
+    init_local(&ln2g, "FTTR", 1, 2437, true);
+    init_local(&ln5g, "FTTR", 2, 5220, true);
+    mock_locals[0] = &ln2g; mock_locals[1] = &ln5g; mock_n_locals = 2;
+    memset(&s, 0, sizeof(s)); INIT_LIST_HEAD(&s.nodes); INIT_LIST_HEAD(&s.measurements);
+    memset(&si5g, 0, sizeof(si5g));
+    si5g.node = &ln5g.node; si5g.sta = &s;
+    si5g.connected = STA_CONNECTED; si5g.connected_since = 50000;
+    si5g.signal = -73; /* weak_link on 5G (< -70) */
+    si5g.bss_transition = true; si5g.rrm = 0x73; /* Active + Passive + Table */
+    si5g.band_steering.legacy_authorized = true;
+    si5g.band_steering.link_confirmed = true;
+    list_add(&si5g.list, &s.nodes);
+    list_add(&si5g.node_list, &ln5g.node.sta_info);
+    for (int i = 0; i < 10; i++) {
+        usteer_fttr_roam_check(&ln5g);
+        current_time += 10000;
+    }
+    assert(scan_calls == 0 && btm_calls == 0 && !si5g.fttr_scan_pending);
+
+    /* Remote AP on a different SSID or overloaded does not count as usable roaming peer */
+    static struct usteer_remote_node rn_other, rn_busy;
+    init_remote(&rn_other, "OTHER", 4, 5220);
+    init_remote(&rn_busy, "FTTR", 5, 5220);
+    rn_busy.node.load = 85; /* >= roam_load_limit (80) */
+    list_add(&rn_other.list, &remote_nodes);
+    list_add(&rn_busy.list, &remote_nodes);
+    usteer_fttr_roam_check(&ln5g);
+    current_time += 15000;
+    usteer_fttr_roam_check(&ln5g);
+    assert(scan_calls == 0 && btm_calls == 0);
+
+    /* 11. Multi-AP weak_link exponential backoff (10s -> 20s -> 40s -> 80s -> 160s -> 300s) */
+    reset_config();
+    INIT_LIST_HEAD(&remote_nodes);
+    init_local(&ln5g, "FTTR", 2, 5220, true);
+    init_remote(&rn5g, "FTTR", 3, 5220);
+    mock_locals[0] = &ln5g; mock_n_locals = 1;
+    list_add(&rn5g.list, &remote_nodes);
+    memset(&s, 0, sizeof(s)); INIT_LIST_HEAD(&s.nodes); INIT_LIST_HEAD(&s.measurements);
+    memset(&si5g, 0, sizeof(si5g));
+    si5g.node = &ln5g.node; si5g.sta = &s;
+    si5g.connected = STA_CONNECTED; si5g.connected_since = 50000;
+    si5g.signal = -73; /* weak_link on 5G (< -70) */
+    si5g.bss_transition = true; si5g.rrm = 0x73;
+    si5g.band_steering.legacy_authorized = true;
+    si5g.band_steering.link_confirmed = true;
+    list_add(&si5g.list, &s.nodes);
+    list_add(&si5g.node_list, &ln5g.node.sta_info);
+    memset(&mr_rem, 0, sizeof(mr_rem));
+    mr_rem.node = &rn5g.node; mr_rem.rcpi = 70; mr_rem.rsni = 255; /* -75 dBm (not better) */
+    list_add(&mr_rem.sta_list, &s.measurements);
+
+    const uint64_t expected_wait[5] = { 20000, 40000, 80000, 160000, 300000 };
+    for (int step = 0; step < 5; step++) {
+        /* Trigger scan #(step+1) */
+        usteer_fttr_roam_check(&ln5g);
+        assert(scan_calls == step + 1 && si5g.fttr_scan_pending);
+        /* Weak report completes scan -> increments streak and arms backoff */
+        current_time += 500;
+        mr_rem.timestamp = current_time;
+        usteer_fttr_roam_check(&ln5g);
+        assert(!si5g.fttr_scan_pending && btm_calls == 0);
+        assert(si5g.fttr_scan_empty_streak == (uint8_t)(step + 1));
+        /* 1s before backoff expires -> NO scan */
+        current_time += expected_wait[step] - 1000;
+        usteer_fttr_roam_check(&ln5g);
+        assert(scan_calls == step + 1);
+        /* Advance final 1s so next iteration triggers at exact backoff interval */
+        current_time += 1000;
+    }
+    /* Scan #6 at 300s cap -> strong remote AP (-58 dBm) steers & resets streak */
+    usteer_fttr_roam_check(&ln5g);
+    assert(scan_calls == 6 && si5g.fttr_scan_pending);
+    current_time += 500;
+    mr_rem.timestamp = current_time;
+    mr_rem.rcpi = 104; mr_rem.rsni = 255; /* (104/2)-110 = -58 dBm (+15 dB >= +10 delta) */
+    usteer_fttr_roam_check(&ln5g);
+    assert(btm_calls == 1 && last_btm_target == &rn5g.node &&
+           roam_stats.btm_cross_ap == 1 && si5g.fttr_scan_empty_streak == 0);
+
     return 0;
 }
 '''

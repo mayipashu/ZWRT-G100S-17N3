@@ -107,5 +107,84 @@ start
         self.assertEqual(self.read("governor"), "schedutil")
 
 
+DEFAULTS_95 = Path(__file__).resolve().parents[2] / (
+    "target/linux/zte/zx279133/base-files/etc/uci-defaults/95-g100s-17n3-defaults"
+)
+
+
+class CpuDefaultsMigration(unittest.TestCase):
+    """Exercise P1-2 one-time schedutil -> performance upgrade migration in 95-g100s-17n3-defaults."""
+
+    def run_migration(self, initial_cfg: dict):
+        src = DEFAULTS_95.read_text(encoding="utf-8")
+        start = src.index("if [ -f /etc/config/cpufreq ]; then")
+        end = src.index("\n# Never undo an explicit offload", start)
+        block = src[start:end]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "etc/config").mkdir(parents=True)
+            state = root / "state.txt"
+            lines = [f"cpufreq.@cpufreq[0].{k}={v}" for k, v in initial_cfg.items()]
+            state.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+            (root / "etc/config/cpufreq").write_text("config settings\n", encoding="utf-8")
+            block = block.replace("/etc/config/cpufreq", str(root / "etc/config/cpufreq"))
+            block = block.replace("/etc/init.d/cpufreq", str(root / "no-init-cpufreq"))
+            shim = f"""
+STATE="{state}"
+uci() {{
+    [ "$1" = "-q" ] && shift
+    case "$1" in
+        get)
+            awk -F= -v k="$2" '$1==k {{val=substr($0, length(k)+2)}} END {{if (val!="") print val}}' "$STATE"
+            ;;
+        set)
+            key="${{2%%=*}}"
+            val="${{2#*=}}"
+            awk -F= -v k="$key" '$1!=k' "$STATE" > "$STATE.tmp"
+            printf '%s=%s\\n' "$key" "$val" >> "$STATE.tmp"
+            mv "$STATE.tmp" "$STATE"
+            ;;
+        commit)
+            return 0
+            ;;
+    esac
+}}
+{block}
+"""
+            subprocess.run(["sh", "-c", shim], check=True)
+            result = {}
+            for line in state.read_text(encoding="utf-8").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    result[k.split(".")[-1]] = v
+            return result
+
+    def test_fresh_install_sets_performance_and_sentinel(self):
+        out = self.run_migration({})
+        self.assertEqual(out["governor"], "performance")
+        self.assertEqual(out["minfreq"], "688128")
+        self.assertEqual(out["maxfreq"], "1200000")
+        self.assertEqual(out["zwrt_gov_migrated"], "1")
+
+    def test_legacy_schedutil_migrates_once_then_preserves_user_revert(self):
+        out = self.run_migration({"governor": "schedutil", "minfreq": "688128", "maxfreq": "1200000"})
+        self.assertEqual(out["governor"], "performance")
+        self.assertEqual(out["zwrt_gov_migrated"], "1")
+
+        # User later switches back to schedutil -> next upgrade must preserve it
+        out["governor"] = "schedutil"
+        out2 = self.run_migration(out)
+        self.assertEqual(out2["governor"], "schedutil")
+        self.assertEqual(out2["zwrt_gov_migrated"], "1")
+
+    def test_explicit_non_schedutil_governors_never_overwritten(self):
+        for gov in ("ondemand", "powersave", "userspace", "performance"):
+            out = self.run_migration({"governor": gov, "minfreq": "500000", "maxfreq": "1000000"})
+            self.assertEqual(out["governor"], gov)
+            self.assertEqual(out["minfreq"], "500000")
+            self.assertEqual(out["maxfreq"], "1000000")
+            self.assertEqual(out["zwrt_gov_migrated"], "1")
+
+
 if __name__ == "__main__":
     unittest.main()

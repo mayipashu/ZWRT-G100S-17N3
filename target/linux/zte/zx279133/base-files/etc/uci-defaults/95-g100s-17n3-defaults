@@ -28,10 +28,21 @@ if [ -x /etc/init.d/zram ]; then
 fi
 
 # Default CPU frequency scaling (performance @ 1200 MHz verified fixed-rail
-# OEM-parity cap; 500..1200 MHz OPPs enabled in DTS, 1300/1400 MHz disabled)
+# OEM-parity cap; 500..1200 MHz OPPs enabled in DTS, 1300/1400 MHz disabled).
+# One-time upgrade migration moves legacy schedutil -> performance while
+# preserving explicit user governors (e.g. ondemand/powersave) and any
+# post-migration switch back to schedutil.
 if [ -f /etc/config/cpufreq ]; then
-	[ -z "$(uci -q get cpufreq.@cpufreq[0].governor)" ] && \
+	_cpu_gov="$(uci -q get cpufreq.@cpufreq[0].governor)"
+	if [ -z "$_cpu_gov" ]; then
 		uci -q set cpufreq.@cpufreq[0].governor='performance'
+		uci -q set cpufreq.@cpufreq[0].zwrt_gov_migrated='1'
+	elif [ "$(uci -q get cpufreq.@cpufreq[0].zwrt_gov_migrated)" != "1" ]; then
+		if [ "$_cpu_gov" = "schedutil" ]; then
+			uci -q set cpufreq.@cpufreq[0].governor='performance'
+		fi
+		uci -q set cpufreq.@cpufreq[0].zwrt_gov_migrated='1'
+	fi
 	[ -z "$(uci -q get cpufreq.@cpufreq[0].minfreq)" ] && \
 		uci -q set cpufreq.@cpufreq[0].minfreq='688128'
 	[ -z "$(uci -q get cpufreq.@cpufreq[0].maxfreq)" ] && \

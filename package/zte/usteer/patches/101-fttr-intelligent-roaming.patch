@@ -429,7 +429,7 @@
  		reasons |= (1 << UEV_SELECT_REASON_LOAD);
  
  	return reasons;
-@@ -602,4 +602,525 @@
+@@ -602,4 +602,596 @@
  	usteer_local_node_snr_kick(ln);
  	usteer_local_node_load_kick(ln);
  	usteer_local_node_roam_check(ln, &ev);
@@ -771,6 +771,66 @@
 +	return false;
 +}
 +
++static bool
++usteer_fttr_has_usable_remote_peer(struct usteer_local_node *ln, struct sta_info *si)
++{
++	struct usteer_remote_node *rn;
++
++	if (si->mld_sta && !config.mld_sta_roam)
++		return false;
++
++	for_each_remote_node(rn) {
++		struct usteer_node *node = &rn->node;
++
++		if (!node->ssid[0] || !node->rrm_nr)
++			continue;
++		if (strcmp(ln->node.ssid, node->ssid) != 0)
++			continue;
++		if (!memcmp(ln->node.bssid, node->bssid, sizeof(node->bssid)))
++			continue;
++		if (!usteer_policy_node_below_max_assoc(node))
++			continue;
++		if (config.roam_load_limit && node->load >= (int) config.roam_load_limit)
++			continue;
++		return true;
++	}
++
++	return false;
++}
++
++static bool
++usteer_fttr_has_usable_local_peer(struct usteer_local_node *ln, struct sta_info *si)
++{
++	struct usteer_node *node;
++	bool cur_5g = ln->node.freq >= 4000;
++
++	if (si->mld_sta)
++		return false;
++	if (ln->link.mld &&
++	    (!si->band_steering.legacy_authorized || !si->band_steering.link_confirmed))
++		return false;
++
++	for_each_local_node(node) {
++		struct usteer_local_node *other = container_of(node, struct usteer_local_node, node);
++
++		if (node == &ln->node || !node->ssid[0] || !node->rrm_nr)
++			continue;
++		if (strcmp(ln->node.ssid, node->ssid) != 0)
++			continue;
++		if (!memcmp(ln->node.bssid, node->bssid, sizeof(node->bssid)))
++			continue;
++		if ((node->freq >= 4000) == cur_5g)
++			continue;
++		if (!usteer_link_usable(other) || !usteer_policy_node_below_max_assoc(node))
++			continue;
++		if (config.roam_load_limit && node->load >= (int) config.roam_load_limit)
++			continue;
++		return true;
++	}
++
++	return false;
++}
++
 +void usteer_fttr_roam_check(struct usteer_local_node *ln)
 +{
 +	struct sta_info *si;
@@ -792,6 +852,7 @@
 +		bool from_11k = false;
 +		enum usteer_roam_reason reason = ROAM_REASON_NONE;
 +		bool overloaded, upgrade_2g, weak_link, needs_eval;
++		bool has_remote_peer, allow_11k_scan, backoff_scan, scan_checked = false;
 +		int crit_rssi;
 +
 +		if (!usteer_fttr_sta_eligible(ln, si))
@@ -817,12 +878,19 @@
 +			continue;
 +		}
 +
++		/* Suppress active 102.4 ms 802.11k off-channel scans for weak_link
++		 * in standalone mode (no usable remote roaming peers). */
++		has_remote_peer = usteer_fttr_has_usable_remote_peer(ln, si);
++		allow_11k_scan = has_remote_peer || upgrade_2g ||
++				 (overloaded && usteer_fttr_has_usable_local_peer(ln, si));
++		backoff_scan = (upgrade_2g || weak_link) && !overloaded;
++
 +		/* Trigger 802.11k beacon measurement (Active -> Passive -> Table) when supported,
-+		 * backing off exponentially if repeated scans find no eligible target. */
-+		if (usteer_sta_select_beacon_measurement_mode(si) >= 0) {
++		 * backing off exponentially (up to 300 s) if repeated scans find no better target. */
++		if (allow_11k_scan && usteer_sta_select_beacon_measurement_mode(si) >= 0) {
 +			uint64_t scan_int = config.roam_scan_interval ? config.roam_scan_interval : 10000;
 +
-+			if (upgrade_2g && !weak_link && !overloaded && si->fttr_scan_empty_streak) {
++			if (backoff_scan && si->fttr_scan_empty_streak) {
 +				uint8_t shift = si->fttr_scan_empty_streak > 5 ? 5 : si->fttr_scan_empty_streak;
 +
 +				scan_int <<= shift;
@@ -842,14 +910,17 @@
 +				    !usteer_fttr_has_fresh_11k(si))
 +					continue;
 +				si->fttr_scan_pending = false;
-+			} else if (upgrade_2g && !weak_link && !overloaded && si->fttr_scan_empty_streak) {
++				scan_checked = true;
++			} else if (backoff_scan && si->fttr_scan_empty_streak) {
 +				continue;
 +			}
++		} else {
++			si->fttr_scan_pending = false;
 +		}
 +
 +		target = usteer_fttr_find_best_target(ln, si, &target_rssi, &from_11k, &reason);
 +		if (!target) {
-+			if (upgrade_2g && !weak_link && !overloaded) {
++			if (scan_checked && backoff_scan) {
 +				if (si->fttr_scan_empty_streak < 5)
 +					si->fttr_scan_empty_streak++;
 +				si->fttr_scan_req_time = current_time;
