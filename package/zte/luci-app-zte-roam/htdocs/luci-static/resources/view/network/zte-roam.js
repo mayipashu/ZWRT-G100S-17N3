@@ -218,9 +218,7 @@ return view.extend({
 			E('div', { 'class': 'zont-header-left' }, [
 				E('div', { 'class': 'zont-header-icon' }, [ makeIcon('mesh', 20) ]),
 				E('div', {}, [
-					E('h2', { 'class': 'zont-header-title' }, '全光无缝漫游'),
-					E('div', { 'class': 'zont-header-sub' },
-						'配置 802.11k/v 频段引导、跨节点漫游策略与防乒乓保护，独立保存不影响原无线配置')
+					E('h2', { 'class': 'zont-header-title' }, '全光无缝漫游')
 				])
 			])
 		]);
@@ -263,17 +261,15 @@ return view.extend({
 						makeIcon('sliders', 18),
 						E('span', {}, '漫游策略预设')
 					])
-				]),
-				E('span', { 'class': 'zont-roam-card-hint' }, '点选模板后点击底部「保存并应用」生效')
+				])
 			]),
 			presetGridEl,
 			E('div', { 'class': 'zont-roam-safety-note' },
-				'配置独立保存于 /etc/config/zte_roam，不修改原有无线与 usteer 配置；关闭后可无损恢复默认，802.11r 默认关闭以保护 Wi-Fi 7 MLO 链路。')
+				'默认关闭 802.11r 以兼容 Wi-Fi 7 MLO 终端。')
 		]);
 
 		/* 3-Tab Pure Configuration UCI Form (strictly /etc/config/zte_roam, zero shadowing of rmempty=true fields) */
-		var m = new form.Map('zte_roam', '全光无缝漫游',
-			'独立保存于 /etc/config/zte_roam，不修改 /etc/config/wireless 与 /etc/config/usteer。');
+		var m = new form.Map('zte_roam', '全光无缝漫游', '');
 		this.formMap = m;
 
 		var s = m.section(form.NamedSection, 'global', 'roam');
@@ -289,33 +285,33 @@ return view.extend({
 
 		/* Tab 1: 基础开关与策略预设 */
 		o = s.taboption('basic', form.Flag, 'enabled', '启用全光无缝漫游',
-			'启用后按所选策略运行 2.4G/5G 频段引导、802.11k 邻居测量、802.11v 温和优先漫游与跨节点转发表清理。');
+			'开启 802.11k/v 频段引导与跨节点漫游');
 		o.rmempty = false;
 
 		o = s.taboption('basic', form.ListValue, 'profile', '漫游策略预设',
-			'与上方预设卡片保持同步；仅当「高级门限微调」中填写显式数值时才覆盖对应预设。');
+			'留空高级门限时自动跟随所选预设');
 		o.value('balanced', '均衡模式（推荐）');
-		o.value('aggressive', '积极切频（更早切换至 5G / 更强节点）');
-		o.value('conservative', '温和优先（保守门限，关闭自动强切）');
+		o.value('aggressive', '积极切频');
+		o.value('conservative', '温和优先');
 		o.default = 'balanced';
 		o.onchange = function(ev, section_id, value) {
 			self.applyPresetPreview(value, false);
 		};
 
-		o = s.taboption('basic', form.Flag, 'fdb_evict_enabled', '跨节点零黑洞 FDB 清旧站',
-			'终端漫游到其他节点后，经内核网桥转发表迁离与空口静默双重核验再静默清理本地旧记录，避免漫游后短暂断流。');
+		o = s.taboption('basic', form.Flag, 'fdb_evict_enabled', '跨节点转发表清理',
+			'终端漫游后清理本地旧转发表项');
 		o.default = '1';
 		o.rmempty = false;
 
 		o = s.taboption('basic', form.ListValue, 'auto_disassoc_imminent', '弱信号自动升级 BTM 强切',
-			'首次均发送温和 802.11v 建议；开启后仅在持续临界弱信号且连续 2 次无响应时升级为 3 秒预告强切。');
+			'持续弱信号且无响应时触发 3 秒强切');
 		o.value('', '跟随预设（均衡/积极开 · 温和关）');
 		o.value('1', '强制开启');
 		o.value('0', '强制关闭');
 		o.rmempty = true;
 
 		o = s.taboption('basic', form.Flag, 'local_mode', '仅本机频段引导',
-			'关闭时允许与同网段从路由协同跨节点漫游；单机使用时可保持关闭或按需开启。');
+			'单机模式开启，多节点组网保持关闭');
 		o.default = '0';
 		o.rmempty = false;
 

@@ -44,15 +44,13 @@ var OLT_MODE_LABELS = {
 var OLT_POLICIES = [
 	{
 		value: 'transparent',
-		title: '通用透明桥接（下挂光猫可互通）',
-		tag: '透明互通',
-		desc: '关闭下联客户端隔离，各下挂光猫与局域网设备可直接互访，适合家庭房间拓展与旧光猫复用。'
+		title: '透明桥接',
+		desc: '下挂设备可互访'
 	},
 	{
 		value: 'surveillance',
-		title: '监控客户端隔离（各点位仅通主路由、防横向互访）',
-		tag: '隔离保护',
-		desc: '开启底层客户端隔离，各监控点位仅能与主路由或录像机通信，阻断终端间横向互访与广播风暴。'
+		title: '客户端隔离',
+		desc: '仅通主路由，防横向互访'
 	}
 ];
 
@@ -88,11 +86,12 @@ function setBadge(el, tone, text) {
 		setText(el, text);
 }
 
-function fmtMetric(val, digits, unit) {
+function fmtMetric(val, digits, unit, signed) {
 	var num = (val === null || val === undefined || val === '') ? NaN : Number(val);
 	if (!isFinite(num))
 		return '-- ' + unit;
-	return num.toFixed(digits) + ' ' + unit;
+	var prefix = (signed && num > 0) ? '+' : '';
+	return prefix + num.toFixed(digits) + ' ' + unit;
 }
 
 function fmtAlarmTime(tsSec) {
@@ -116,10 +115,8 @@ function modeText(code) {
 	return OLT_MODE_LABELS[code] || (code ? String(code) : 'GPON 2.5G/1.25G');
 }
 
-function policyText(code) {
-	return code === 'surveillance'
-		? '监控客户端隔离（各点位仅通主路由、防横向互访）'
-		: '通用透明桥接（下挂光猫可互通）';
+function policyShortText(code) {
+	return code === 'surveillance' ? '客户端隔离' : '透明桥接';
 }
 
 function alarmLevelTone(level) {
@@ -135,6 +132,19 @@ function alarmLevelTone(level) {
 	return 'muted';
 }
 
+function attenBadgeMeta(level, hwReady) {
+	if (!hwReady)
+		return null;
+	var s = String(level || '');
+	if (s.indexOf('正常') >= 0 || s.indexOf('良好') >= 0)
+		return { tone: 'ok', text: '光衰正常' };
+	if (s.indexOf('预警') >= 0 || s.indexOf('警告') >= 0 || s.indexOf('偏弱') >= 0)
+		return { tone: 'warn', text: '光衰预警' };
+	if (s.indexOf('告警') >= 0 || s.indexOf('严重') >= 0 || s.indexOf('紧急') >= 0 || s.indexOf('异常') >= 0)
+		return { tone: 'err', text: '光衰告警' };
+	return null;
+}
+
 function onuStateTone(stateText) {
 	var s = String(stateText || '');
 	if (s.indexOf('在线') >= 0 || s.indexOf('已下发') >= 0 || s.indexOf('就绪') >= 0 || s.indexOf('正常') >= 0)
@@ -147,6 +157,8 @@ function onuStateTone(stateText) {
 }
 
 function normalizeOverview(raw) {
+	if (raw && typeof raw === 'object' && raw._normalized === true)
+		return raw;
 	var data = (raw && typeof raw === 'object') ? raw : {};
 	var cfg = (data.config && typeof data.config === 'object') ? data.config : {};
 	var sysfs = (data.sysfs && typeof data.sysfs === 'object') ? data.sysfs : {};
@@ -191,6 +203,7 @@ function normalizeOverview(raw) {
 		kernelIsolate = status['客户端横向隔离'];
 
 	return {
+		_normalized: true,
 		ok: data.ok !== false,
 		running: running,
 		source: typeof data.source === 'string' ? data.source : 'unavailable',
@@ -216,25 +229,22 @@ function normalizeOverview(raw) {
 	};
 }
 
-function renderOnusTable(list, running) {
-	if (!Array.isArray(list) || !list.length) {
-		return E('div', { 'class': 'zont-empty' }, running
-			? '当前暂未发现在线下挂光猫。请确认下联尾纤连接正常且从光猫已通电，点击上方「扫描下挂光猫」可手动触发一次发现。'
-			: '下联光口当前已停止，无在线下挂光猫。开启下联光口并接入旧光猫后，这里会展示在线设备与光功率信息。');
-	}
+function renderOnusTable(list) {
+	if (!Array.isArray(list) || !list.length)
+		return E('div', { 'class': 'zont-empty' }, '暂无在线光猫');
 
 	return E('div', { 'class': 'zont-table-wrap' }, [
 		E('table', { 'class': 'zont-table' }, [
 			E('thead', {}, [
 				E('tr', {}, [
 					E('th', {}, '编号'),
-					E('th', {}, '序列号 (SN)'),
-					E('th', {}, '厂商码'),
-					E('th', {}, '当前状态'),
-					E('th', {}, '接收光功率'),
-					E('th', {}, '发射光功率'),
-					E('th', {}, '光链路健康'),
-					E('th', {}, '已桥接网口数')
+					E('th', {}, '序列号'),
+					E('th', {}, '厂商'),
+					E('th', {}, '状态'),
+					E('th', {}, '收光'),
+					E('th', {}, '发光'),
+					E('th', {}, '链路'),
+					E('th', {}, '桥接口')
 				])
 			]),
 			E('tbody', {}, list.map(function(item) {
@@ -242,8 +252,8 @@ function renderOnusTable(list, running) {
 				var snTxt = (item && item['序列号']) ? String(item['序列号']) : '-';
 				var vendorTxt = (item && item['厂商识别码']) ? String(item['厂商识别码']) : '-';
 				var stateTxt = (item && item['状态']) ? String(item['状态']) : '未知';
-				var rxTxt = fmtMetric(item ? item['接收光功率dBm'] : null, 2, 'dBm');
-				var txTxt = fmtMetric(item ? item['发射光功率dBm'] : null, 2, 'dBm');
+				var rxTxt = fmtMetric(item ? item['接收光功率dBm'] : null, 2, 'dBm', true);
+				var txTxt = fmtMetric(item ? item['发射光功率dBm'] : null, 2, 'dBm', true);
 				var healthTxt = (item && item['光链路健康']) ? String(item['光链路健康']) : '未知';
 				var uniCnt = (item && item['已桥接网口数'] != null && isFinite(Number(item['已桥接网口数'])))
 					? (String(item['已桥接网口数']) + ' 口') : '-';
@@ -264,17 +274,16 @@ function renderOnusTable(list, running) {
 }
 
 function renderAlarmsTable(list) {
-	if (!Array.isArray(list) || !list.length) {
-		return E('div', { 'class': 'zont-empty' }, '当前无活跃光衰或链路告警，下联光路运行正常。');
-	}
+	if (!Array.isArray(list) || !list.length)
+		return E('div', { 'class': 'zont-empty' }, '当前无异常告警');
 
 	return E('div', { 'class': 'zont-table-wrap' }, [
 		E('table', { 'class': 'zont-table' }, [
 			E('thead', {}, [
 				E('tr', {}, [
 					E('th', {}, '时间'),
-					E('th', {}, '光猫编号 / 序列号'),
-					E('th', {}, '告警类型'),
+					E('th', {}, '光猫'),
+					E('th', {}, '类型'),
 					E('th', {}, '级别'),
 					E('th', {}, '状态'),
 					E('th', {}, '说明')
@@ -354,7 +363,7 @@ return view.extend({
 		}).catch(function(err) {
 			self.loadError = err && err.message ? err.message : String(err);
 			self.patchDom();
-			api.notify('error', '刷新下联光口状态失败：' + self.loadError);
+			api.notify('error', '刷新状态失败：' + self.loadError);
 		}).then(function() {
 			self.setBusy(false);
 		});
@@ -372,14 +381,14 @@ return view.extend({
 		this.setBusy(true);
 		return callOltApply(nextEnabled, nextMode, nextPolicy).then(function(res) {
 			if (!res || res.ok !== true)
-				throw new Error((res && res.error) ? String(res.error) : '保存并应用下联光口配置失败');
+				throw new Error((res && res.error) ? String(res.error) : '保存配置失败');
 			var msg;
 			if (nextEnabled === 0)
-				msg = '下联光口已停止并安全关闭激光，当前零后台进程占用。';
+				msg = '下联光口已停止。';
 			else if (enabledOverride === 1)
-				msg = '下联光口已开启（' + modeText(nextMode) + ' · ' + (nextPolicy === 'surveillance' ? '监控客户端隔离' : '通用透明桥接') + '）。';
+				msg = '下联光口已开启（' + modeText(nextMode) + ' · ' + policyShortText(nextPolicy) + '）。';
 			else
-				msg = '下联光口配置已保存并应用生效。';
+				msg = '配置已保存并应用。';
 			api.notify('info', msg);
 			return self.refreshOverview(true);
 		}).catch(function(err) {
@@ -391,26 +400,26 @@ return view.extend({
 	runDiscover: function() {
 		var self = this;
 		if (!this.overview || !this.overview.running) {
-			api.notify('warning', '请先开启下联光口服务后再扫描下挂光猫。');
+			api.notify('warning', '请先开启下联光口后再扫描。');
 			return Promise.resolve();
 		}
 		var mode = (this.formState && this.formState.mode) ? this.formState.mode : this.overview.config.mode;
 		this.setBusy(true);
 		return callOltDiscover(mode).then(function(res) {
 			if (!res || res.ok !== true)
-				throw new Error((res && res.error) ? String(res.error) : '扫描下挂光猫失败');
+				throw new Error((res && res.error) ? String(res.error) : '扫描失败');
 			var detail = (res.result && typeof res.result === 'object') ? res.result : {};
 			var found = detail['新发现从光猫数'] != null ? Number(detail['新发现从光猫数']) : null;
 			var online = detail['当前在线从光猫数'] != null ? Number(detail['当前在线从光猫数']) : null;
-			var note = '已完成一轮下挂光猫扫描';
+			var note = '扫描完成';
 			if (found !== null && isFinite(found))
 				note += '，新发现 ' + found + ' 台';
 			if (online !== null && isFinite(online))
-				note += '，当前在线 ' + online + ' 台';
+				note += '，在线 ' + online + ' 台';
 			api.notify('info', note + '。');
 			return self.refreshOverview(false);
 		}).catch(function(err) {
-			api.notify('error', '扫描下挂光猫失败：' + ((err && err.message) ? err.message : String(err)));
+			api.notify('error', '扫描失败：' + ((err && err.message) ? err.message : String(err)));
 			self.setBusy(false);
 		});
 	},
@@ -441,42 +450,33 @@ return view.extend({
 		if (r.errBanner) {
 			if (this.loadError) {
 				r.errBanner.style.display = '';
-				setText(r.errBanner, '下联光口状态读取异常：' + this.loadError);
+				setText(r.errBanner, '状态读取失败：' + this.loadError);
 			} else {
 				r.errBanner.style.display = 'none';
 			}
 		}
 
-		/* Header badges */
-		setBadge(r.hdrRunBadge, running ? 'ok' : 'muted', running ? '服务运行中' : '已停止 · 零常驻进程');
+		/* Header pills (max 2) */
+		setBadge(r.hdrRunBadge, running ? 'ok' : 'muted', running ? '运行中' : '已停止');
 
-		var laserOn = diag && api.flagOn(diag['激光已开启']);
 		var laserKnown = !!(diag && diag['激光已开启'] != null);
-		var stLaserOn = st && api.flagOn(st['下行激光已开启']);
-		if (laserKnown)
-			setBadge(r.hdrLaserBadge, laserOn ? 'ok' : 'info', laserOn ? '激光已开启' : '激光已关闭');
-		else if (st && st['下行激光已开启'] != null)
-			setBadge(r.hdrLaserBadge, stLaserOn ? 'ok' : 'info', stLaserOn ? '激光已开启' : '激光已关闭');
-		else
-			setBadge(r.hdrLaserBadge, 'muted', '激光未检测');
+		var laserOn = laserKnown
+			? api.flagOn(diag['激光已开启'])
+			: !!(st && st['下行激光已开启'] != null && api.flagOn(st['下行激光已开启']));
+		setBadge(r.hdrLaserBadge, laserOn ? 'ok' : 'muted', laserOn ? '激光开启' : '激光关闭');
 
 		/* Card 1: Control & Mode */
-		setBadge(r.ctrlStateBadge, running ? 'ok' : 'muted', running ? '运行中' : '已停止');
 		if (r.statusBar)
 			r.statusBar.className = 'ont_olt_status_bar' + (running ? ' is-running' : '');
 
 		if (running) {
-			setText(r.statusTitle, '下联光口服务运行中');
-			setText(r.statusDesc, '当前制式：' + modeText(ov.config.mode) + ' · ' +
-				(ov.config.policy_mode === 'surveillance' ? '监控客户端隔离模式' : '通用透明桥接模式') +
-				'。停止服务时会自动调用安全关光并清理后台进程。');
-			setText(r.toggleBtn, '停止下联光口');
+			setText(r.statusText, '运行中 · ' + modeText(ov.config.mode) + ' · ' + policyShortText(ov.config.policy_mode));
+			setText(r.toggleBtn, '停止');
 			r.toggleBtn.className = 'cbi-button cbi-button-negative';
 			r.toggleBtn.setAttribute('data-action', 'stop');
 		} else {
-			setText(r.statusTitle, '下联光口服务已停止');
-			setText(r.statusDesc, '已停止，零后台进程占用。需要使用下联光口接入旧光猫或监控光终端时，可点击右侧按钮一键开启。');
-			setText(r.toggleBtn, '开启下联光口');
+			setText(r.statusText, '已停止');
+			setText(r.toggleBtn, '开启');
 			r.toggleBtn.className = 'cbi-button cbi-button-action';
 			r.toggleBtn.setAttribute('data-action', 'start');
 		}
@@ -490,89 +490,62 @@ return view.extend({
 		}
 		this.syncPolicyCards();
 
-		var isoLabel = '未检测到下联接口';
-		if (ov.sysfs.clientIsolate === true)
-			isoLabel = '已开启（客户端隔离）';
-		else if (ov.sysfs.clientIsolate === false)
-			isoLabel = '已关闭（透明互通）';
-		setText(r.savedModeVal, modeText(ov.config.mode));
-		setText(r.kernelIsoVal, isoLabel);
-		setText(r.dataSourceVal, ov.source === 'snapshot' ? '运行态快照（按需读取）' : (ov.source === 'on-demand' ? '按需单次查询' : '硬件未就绪'));
-
-		if (r.discoverBtn) {
+		if (r.discoverBtn)
 			r.discoverBtn.disabled = this.busy || !running;
-			r.discoverBtn.title = running ? '向未注册的下挂光猫发起一轮发现扫描' : '请先开启下联光口服务后再扫描';
-		}
 
-		/* Card 2: UX3326 Optical Module Telemetry */
+		/* Card 2: Optical Module Status */
 		var hwReady = !!(diag && api.flagOn(diag['硬件就绪']));
 		var powerResetAlarm = !!(diag && api.flagOn(diag['掉电复位告警']));
-		var attenLevel = (diag && diag['光衰告警级别']) ? String(diag['光衰告警级别']) : '未知';
+		var attenMeta = attenBadgeMeta(diag ? diag['光衰告警级别'] : '', hwReady);
 		var moduleModel = (diag && diag['光模块型号']) ? String(diag['光模块型号']) : 'UX3326S';
 
-		setBadge(r.optLaserBadge,
-			laserKnown ? (laserOn ? 'ok' : 'info') : 'muted',
-			laserKnown ? (laserOn ? '激光已开启' : '激光已关闭') : '激光状态未知');
-		setBadge(r.optAlarmBadge, alarmLevelTone(attenLevel), '光衰状态：' + attenLevel);
-		if (r.optResetBadge) {
-			r.optResetBadge.style.display = powerResetAlarm ? '' : 'none';
+		if (r.optModelTag) {
+			r.optModelTag.style.display = hwReady ? '' : 'none';
+			setText(r.optModelTag, moduleModel);
 		}
+		if (r.optAlarmBadge) {
+			if (attenMeta) {
+				r.optAlarmBadge.style.display = '';
+				setBadge(r.optAlarmBadge, attenMeta.tone, attenMeta.text);
+			} else {
+				r.optAlarmBadge.style.display = 'none';
+			}
+		}
+		if (r.optResetBadge)
+			r.optResetBadge.style.display = powerResetAlarm ? '' : 'none';
 
 		if (r.optNotice) {
 			if (!diag || !hwReady) {
 				r.optNotice.style.display = '';
 				r.optNotice.className = 'ont_olt_notice' + (ov.hwError ? ' is-warn' : '');
 				setText(r.optNotice, ov.hwError
-					? ('未检测到下联光口硬件或当前未启用（' + ov.hwError + '）。')
-					: '未检测到下联光口硬件或当前未启用，开启下联光口并接入兼容硬件后可按需读取光模块实时指标。');
+					? ('未检测到下联光口硬件（' + ov.hwError + '）')
+					: '未检测到下联光口硬件或当前未启用');
 			} else if (powerResetAlarm) {
 				r.optNotice.style.display = '';
 				r.optNotice.className = 'ont_olt_notice is-err';
-				setText(r.optNotice, '检测到下联光模块发生掉电复位告警，建议检查供电状态并重新保存应用以重新初始化光模块。');
+				setText(r.optNotice, '光模块发生掉电复位，请检查供电并重新应用配置');
 			} else {
 				r.optNotice.style.display = 'none';
 			}
 		}
 
-		var txStr = fmtMetric(diag ? diag['发射光功率dBm'] : null, 2, 'dBm');
-		var tempStr = fmtMetric(diag ? diag['模块温度C'] : null, 1, '°C');
-		var biasStr = fmtMetric(diag ? diag['偏置电流mA'] : null, 2, 'mA');
-		var vccStr = fmtMetric(diag ? diag['供电电压V'] : null, 2, 'V');
+		setText(r.kpiTxVal, fmtMetric(diag ? diag['发射光功率dBm'] : null, 2, 'dBm', true));
+		setText(r.kpiBiasVal, fmtMetric(diag ? diag['偏置电流mA'] : null, 1, 'mA', false));
+		setText(r.kpiVccVal, fmtMetric(diag ? diag['供电电压V'] : null, 2, 'V', false));
+		setText(r.kpiTempVal, fmtMetric(diag ? diag['模块温度C'] : null, 1, '°C', false));
 
-		setText(r.kpiTxVal, txStr);
-		setText(r.kpiTxSub, laserKnown ? (laserOn ? '下行激光发射中' : '激光已安全关闭') : '等待光模块读数');
-		setText(r.kpiTempVal, tempStr);
-		setText(r.kpiTempSub, hwReady ? '正常范围 0 ~ 70 °C' : '未读取');
-		setText(r.kpiBiasVal, biasStr);
-		setText(r.kpiBiasSub, hwReady ? '激光器实时偏置电流' : '未读取');
-		setText(r.kpiVccVal, vccStr);
-		setText(r.kpiVccSub, hwReady ? '标称 3.30 V 供电' : '未读取');
-
-		setBadge(r.chipModel, hwReady ? 'info' : 'muted', '光模块：' + moduleModel);
-		setBadge(r.chipReady, hwReady ? 'ok' : 'muted', '硬件：' + (hwReady ? '已就绪' : '未就绪'));
-		setBadge(r.chipGpio6,
-			(diag && diag['gpio6已释放'] != null) ? (api.flagOn(diag['gpio6已释放']) ? 'ok' : 'info') : 'muted',
-			'复位引脚：' + ((diag && diag['gpio6已释放'] != null) ? (api.flagOn(diag['gpio6已释放']) ? '已释放' : '复位关光') : '未知'));
-		setBadge(r.chipInit,
-			(diag && diag['初始化校验通过'] != null) ? (api.flagOn(diag['初始化校验通过']) ? 'ok' : 'warn') : 'muted',
-			'初始化校验：' + ((diag && diag['初始化校验通过'] != null) ? (api.flagOn(diag['初始化校验通过']) ? '已通过' : '未通过') : '未知'));
-		setBadge(r.chipCalib,
-			(diag && diag['标定已加载'] != null) ? (api.flagOn(diag['标定已加载']) ? 'ok' : 'warn') : 'muted',
-			'出厂标定：' + ((diag && diag['标定已加载'] != null) ? (api.flagOn(diag['标定已加载']) ? '已加载' : '未加载') : '未知'));
-		setBadge(r.chipReset,
-			powerResetAlarm ? 'err' : (hwReady ? 'ok' : 'muted'),
-			powerResetAlarm ? '掉电复位告警' : '供电状态正常');
-
-		/* Card 3: Online ONUs Table */
+		/* Card 3: Online ONUs */
 		var onlineCount = (st && st['在线从光猫数'] != null && isFinite(Number(st['在线从光猫数'])))
 			? Number(st['在线从光猫数']) : ov.onuList.length;
 		var totalCount = (st && st['已登记从光猫总数'] != null && isFinite(Number(st['已登记从光猫总数'])))
 			? Number(st['已登记从光猫总数']) : ov.onuList.length;
-		setBadge(r.onuCountBadge, onlineCount > 0 ? 'ok' : 'muted', '在线 ' + onlineCount + ' / 总计 ' + totalCount + ' 台');
+		setBadge(r.onuCountBadge, onlineCount > 0 ? 'ok' : 'muted',
+			onlineCount > 0 ? ('在线 ' + onlineCount + ' / ' + totalCount) : '0 台在线');
 		if (r.onuTableWrap)
-			dom.content(r.onuTableWrap, renderOnusTable(ov.onuList, running));
+			dom.content(r.onuTableWrap, renderOnusTable(ov.onuList));
 
-		/* Card 4: Optical Alarms & Isolation Drop Counter */
+		/* Card 4: Link Alarms */
 		var activeAlarms = 0;
 		for (var a = 0; a < ov.alarmList.length; a++) {
 			if (ov.alarmList[a] && api.flagOn(ov.alarmList[a]['当前活跃']))
@@ -582,14 +555,13 @@ return view.extend({
 			activeAlarms = Number(st['当前活跃告警数']);
 
 		var dropCount = ov.sysfs.isolateDrops;
-		setBadge(r.alarmCountBadge, activeAlarms > 0 ? 'err' : 'ok', activeAlarms > 0 ? (activeAlarms + ' 条活跃告警') : '0 条活跃告警');
-		setBadge(r.isolateDropsBadge,
-			(ov.sysfs.clientIsolate === true || dropCount > 0) ? 'info' : 'muted',
-			'已拦截横向帧：' + api.fmtNum(dropCount));
-
-		setText(r.isoPolicySummary, policyText(ov.config.policy_mode));
-		setText(r.isoDropsSummary, api.fmtNum(dropCount) + ' 帧' +
-			(ov.sysfs.present ? ('（发送拦截 ' + api.fmtNum(ov.sysfs.txDrops) + ' / 接收拦截 ' + api.fmtNum(ov.sysfs.rxDrops) + '）') : ''));
+		setBadge(r.alarmCountBadge, activeAlarms > 0 ? 'err' : 'ok',
+			activeAlarms > 0 ? (activeAlarms + ' 条告警') : '正常');
+		if (r.isolateDropsBadge) {
+			var showDrops = ov.sysfs.clientIsolate === true || dropCount > 0;
+			r.isolateDropsBadge.style.display = showDrops ? '' : 'none';
+			setBadge(r.isolateDropsBadge, showDrops ? 'info' : 'muted', '拦截横向帧 ' + api.fmtNum(dropCount));
+		}
 
 		if (r.alarmTableWrap)
 			dom.content(r.alarmTableWrap, renderAlarmsTable(ov.alarmList));
@@ -607,17 +579,16 @@ return view.extend({
 		var r = { policyCards: [] };
 		this.refs = r;
 
-		r.hdrRunBadge = makeBadgeRef('muted', '已停止 · 零常驻进程');
-		r.hdrLaserBadge = makeBadgeRef('muted', '激光未检测');
+		r.hdrRunBadge = makeBadgeRef('muted', '已停止');
+		r.hdrLaserBadge = makeBadgeRef('muted', '激光关闭');
 		r.errBanner = E('div', { 'class': 'alert-message error', 'style': 'display:none;' }, '');
 
 		var headerEl = E('div', { 'class': 'zont-header' }, [
 			E('div', { 'class': 'zont-header-left' }, [
 				E('div', { 'class': 'zont-header-icon' }, [ api.svgIcon('layers', 20) ]),
 				E('div', {}, [
-					E('h2', { 'class': 'zont-header-title' }, '下联光口（Mini-OLT）'),
-					E('div', { 'class': 'zont-header-sub' },
-						'通过下联光口连接旧光猫或室外监控光终端，按需启用，默认零后台进程占用。')
+					E('h2', { 'class': 'zont-header-title' }, '下联光口'),
+					E('div', { 'class': 'zont-header-sub' }, '连接旧光猫或监控光终端')
 				])
 			]),
 			E('div', { 'class': 'zont-header-right' }, [
@@ -626,10 +597,8 @@ return view.extend({
 			])
 		]);
 
-		/* Card 1: 下联光口开关与基础模式 */
-		r.ctrlStateBadge = makeBadgeRef('muted', '已停止');
-		r.statusTitle = E('div', { 'class': 'ont_olt_status_title' }, '下联光口服务已停止');
-		r.statusDesc = E('div', { 'class': 'ont_olt_status_desc' }, '已停止，零后台进程占用。');
+		/* Card 1: 开关与模式 */
+		r.statusText = E('span', {}, '已停止');
 		r.toggleBtn = E('button', {
 			'type': 'button',
 			'class': 'cbi-button cbi-button-action',
@@ -638,12 +607,12 @@ return view.extend({
 				var targetEnabled = (self.overview && self.overview.running) ? 0 : 1;
 				self.applySettings(targetEnabled);
 			}
-		}, '开启下联光口');
+		}, '开启');
 
 		r.statusBar = E('div', { 'class': 'ont_olt_status_bar' }, [
-			E('div', { 'class': 'ont_olt_status_meta' }, [
-				r.statusTitle,
-				r.statusDesc
+			E('div', { 'class': 'ont_olt_status_text' }, [
+				E('span', { 'class': 'zont-dot' }),
+				r.statusText
 			]),
 			r.toggleBtn
 		]);
@@ -651,7 +620,7 @@ return view.extend({
 		r.modeSelect = E('select', {
 			'class': 'ont_olt_select',
 			'data-field': 'mode',
-			'aria-label': '下联制式',
+			'aria-label': '下联 PON 制式',
 			'change': function(ev) {
 				self.formState.mode = ev.currentTarget.value || 'gpon';
 			}
@@ -675,18 +644,13 @@ return view.extend({
 					E('span', { 'class': 'ont_olt_policy_head' }, [
 						E('span', { 'class': 'ont_olt_radio' }),
 						E('span', {}, item.title)
-					]),
-					E('span', { 'class': 'zont-spec-tag' }, item.tag)
+					])
 				]),
 				E('div', { 'class': 'zont-mode-desc' }, item.desc)
 			]);
 			r.policyCards.push({ policyValue: item.value, el: cardEl });
 			return cardEl;
 		});
-
-		r.savedModeVal = E('strong', { 'class': 'zont-mono' }, '-');
-		r.kernelIsoVal = E('strong', {}, '-');
-		r.dataSourceVal = E('strong', {}, '-');
 
 		r.applyBtn = E('button', {
 			'type': 'button',
@@ -713,33 +677,24 @@ return view.extend({
 			'click': function() {
 				self.runDiscover();
 			}
-		}, '扫描下挂光猫');
+		}, '扫描光猫');
 
 		var controlCard = E('div', { 'class': 'zont-card ont_olt_card_control' }, [
 			E('div', { 'class': 'zont-card-head' }, [
 				E('div', { 'class': 'zont-card-head-left' }, [
 					E('h3', { 'class': 'zont-card-title' }, [
 						api.svgIcon('sliders', 18),
-						E('span', {}, '下联光口开关与基础模式')
+						E('span', {}, '开关与模式')
 					])
-				]),
-				E('div', { 'class': 'zont-card-head-right' }, [ r.ctrlStateBadge ])
+				])
 			]),
 			r.statusBar,
 			E('div', { 'class': 'ont_olt_form_row' }, [
 				E('div', { 'class': 'ont_olt_field_label' }, '下联 PON 制式'),
-				E('div', {}, [
-					r.modeSelect,
-					E('div', { 'class': 'ont_olt_field_hint' }, '按所接入的下挂光猫类型选择对应制式，常见家用旧光猫一般选择 GPON 2.5G/1.25G。')
-				])
+				E('div', {}, [ r.modeSelect ])
 			]),
-			E('div', { 'class': 'ont_olt_section_label' }, '组网隔离模式'),
-			E('div', { 'class': 'ont_olt_policy_grid', 'role': 'radiogroup', 'aria-label': '组网隔离模式' }, policyCardEls),
-			E('div', { 'class': 'zont-context-bar' }, [
-				E('span', {}, [ '当前已存制式：', r.savedModeVal ]),
-				E('span', {}, [ '底层隔离开关：', r.kernelIsoVal ]),
-				E('span', {}, [ '数据来源：', r.dataSourceVal ])
-			]),
+			E('div', { 'class': 'ont_olt_section_label' }, '组网模式'),
+			E('div', { 'class': 'ont_olt_policy_grid', 'role': 'radiogroup', 'aria-label': '组网模式' }, policyCardEls),
 			E('div', { 'class': 'ont_olt_actions' }, [
 				r.applyBtn,
 				r.refreshBtn,
@@ -747,79 +702,56 @@ return view.extend({
 			])
 		]);
 
-		/* Card 2: 下联光模块实时指标（UX3326） */
-		r.optLaserBadge = makeBadgeRef('muted', '激光状态未知');
-		r.optAlarmBadge = makeBadgeRef('muted', '光衰状态：未知');
-		r.optResetBadge = makeBadgeRef('err', '掉电复位告警');
+		/* Card 2: 光模块状态 */
+		r.optModelTag = E('span', { 'class': 'ont_olt_model_tag', 'style': 'display:none;' }, 'UX3326S');
+		r.optAlarmBadge = makeBadgeRef('ok', '光衰正常');
+		r.optAlarmBadge.style.display = 'none';
+		r.optResetBadge = makeBadgeRef('err', '掉电告警');
 		r.optResetBadge.style.display = 'none';
 		r.optNotice = E('div', { 'class': 'ont_olt_notice', 'style': 'display:none;' }, '');
 
 		r.kpiTxVal = E('div', { 'class': 'zont-kpi-val' }, '-- dBm');
-		r.kpiTxSub = E('div', { 'class': 'zont-kpi-sub' }, '等待光模块读数');
-		r.kpiTempVal = E('div', { 'class': 'zont-kpi-val' }, '-- °C');
-		r.kpiTempSub = E('div', { 'class': 'zont-kpi-sub' }, '未读取');
 		r.kpiBiasVal = E('div', { 'class': 'zont-kpi-val' }, '-- mA');
-		r.kpiBiasSub = E('div', { 'class': 'zont-kpi-sub' }, '未读取');
 		r.kpiVccVal = E('div', { 'class': 'zont-kpi-val' }, '-- V');
-		r.kpiVccSub = E('div', { 'class': 'zont-kpi-sub' }, '未读取');
-
-		r.chipModel = makeBadgeRef('muted', '光模块：UX3326S', false);
-		r.chipReady = makeBadgeRef('muted', '硬件：未就绪', false);
-		r.chipGpio6 = makeBadgeRef('muted', '复位引脚：未知', false);
-		r.chipInit = makeBadgeRef('muted', '初始化校验：未知', false);
-		r.chipCalib = makeBadgeRef('muted', '出厂标定：未知', false);
-		r.chipReset = makeBadgeRef('muted', '供电状态正常', false);
+		r.kpiTempVal = E('div', { 'class': 'zont-kpi-val' }, '-- °C');
 
 		var opticCard = E('div', { 'class': 'zont-card ont_olt_card_optic' }, [
 			E('div', { 'class': 'zont-card-head' }, [
 				E('div', { 'class': 'zont-card-head-left' }, [
 					E('h3', { 'class': 'zont-card-title' }, [
 						api.svgIcon('laser', 18),
-						E('span', {}, '下联光模块实时指标（UX3326）')
+						E('span', {}, '光模块状态')
 					])
 				]),
 				E('div', { 'class': 'zont-card-head-right' }, [
-					r.optLaserBadge,
+					r.optModelTag,
 					r.optAlarmBadge,
 					r.optResetBadge
 				])
 			]),
-			E('p', { 'class': 'zont-card-sub' }, '打开本页或点击「刷新状态」时按需读取下联光模块发射功率、温度、偏置电流与供电电压。'),
 			r.optNotice,
 			E('div', { 'class': 'zont-kpi-grid' }, [
 				E('div', { 'class': 'zont-kpi' }, [
 					E('div', { 'class': 'zont-kpi-label' }, '发射光功率'),
-					r.kpiTxVal,
-					r.kpiTxSub
+					r.kpiTxVal
+				]),
+				E('div', { 'class': 'zont-kpi' }, [
+					E('div', { 'class': 'zont-kpi-label' }, '偏置电流'),
+					r.kpiBiasVal
+				]),
+				E('div', { 'class': 'zont-kpi' }, [
+					E('div', { 'class': 'zont-kpi-label' }, '模块电压'),
+					r.kpiVccVal
 				]),
 				E('div', { 'class': 'zont-kpi' }, [
 					E('div', { 'class': 'zont-kpi-label' }, '模块温度'),
-					r.kpiTempVal,
-					r.kpiTempSub
-				]),
-				E('div', { 'class': 'zont-kpi' }, [
-					E('div', { 'class': 'zont-kpi-label' }, '激光偏置电流'),
-					r.kpiBiasVal,
-					r.kpiBiasSub
-				]),
-				E('div', { 'class': 'zont-kpi' }, [
-					E('div', { 'class': 'zont-kpi-label' }, '供电电压'),
-					r.kpiVccVal,
-					r.kpiVccSub
+					r.kpiTempVal
 				])
-			]),
-			E('div', { 'class': 'zont-chip-row', 'style': 'margin-bottom:0;' }, [
-				r.chipModel,
-				r.chipReady,
-				r.chipGpio6,
-				r.chipInit,
-				r.chipCalib,
-				r.chipReset
 			])
 		]);
 
-		/* Card 3: 在线下挂光猫清单 */
-		r.onuCountBadge = makeBadgeRef('muted', '在线 0 / 总计 0 台');
+		/* Card 3: 下挂光猫 */
+		r.onuCountBadge = makeBadgeRef('muted', '0 台在线');
 		r.onuTableWrap = E('div', {});
 
 		var onusCard = E('div', { 'class': 'zont-card ont_olt_card_onus' }, [
@@ -827,20 +759,18 @@ return view.extend({
 				E('div', { 'class': 'zont-card-head-left' }, [
 					E('h3', { 'class': 'zont-card-title' }, [
 						api.svgIcon('network', 18),
-						E('span', {}, '在线下挂光猫清单')
+						E('span', {}, '下挂光猫')
 					])
 				]),
 				E('div', { 'class': 'zont-card-head-right' }, [ r.onuCountBadge ])
 			]),
-			E('p', { 'class': 'zont-card-sub' }, '免厂商白名单即插即用，展示已登记并在线的下挂光猫编号、序列号、收发光功率与桥接网口情况。'),
 			r.onuTableWrap
 		]);
 
-		/* Card 4: 光衰与链路告警 */
-		r.alarmCountBadge = makeBadgeRef('ok', '0 条活跃告警');
-		r.isolateDropsBadge = makeBadgeRef('muted', '已拦截横向帧：0');
-		r.isoPolicySummary = E('strong', {}, '-');
-		r.isoDropsSummary = E('strong', { 'class': 'zont-mono' }, '0 帧');
+		/* Card 4: 链路告警 */
+		r.alarmCountBadge = makeBadgeRef('ok', '正常');
+		r.isolateDropsBadge = makeBadgeRef('muted', '拦截横向帧 0', false);
+		r.isolateDropsBadge.style.display = 'none';
 		r.alarmTableWrap = E('div', {});
 
 		var alarmsCard = E('div', { 'class': 'zont-card ont_olt_card_alarms' }, [
@@ -848,17 +778,13 @@ return view.extend({
 				E('div', { 'class': 'zont-card-head-left' }, [
 					E('h3', { 'class': 'zont-card-title' }, [
 						api.svgIcon('shield', 18),
-						E('span', {}, '光衰与链路告警')
+						E('span', {}, '链路告警')
 					])
 				]),
 				E('div', { 'class': 'zont-card-head-right' }, [
 					r.alarmCountBadge,
 					r.isolateDropsBadge
 				])
-			]),
-			E('div', { 'class': 'zont-context-bar', 'style': 'margin-bottom:14px;' }, [
-				E('span', {}, [ '当前隔离策略：', r.isoPolicySummary ]),
-				E('span', {}, [ '已拦截横向互访帧数：', r.isoDropsSummary ])
 			]),
 			r.alarmTableWrap
 		]);

@@ -528,10 +528,13 @@ async function runFrontendTests() {
 
 	assert.equal(nodes.some(n => n.tag === 'header'), false, 'Must never render <header> element');
 	assert.equal(nodes.filter(n => String(n.className || '').split(/\s+/).includes('zont-card')).length, 4, 'Must render exactly 4 light cards');
-	assert.match(root.textContent, /已停止，零后台进程占用/);
+	assert.match(root.textContent, /已停止/);
 	assert.match(root.textContent, /未检测到下联光口硬件或当前未启用/);
+	assert.doesNotMatch(root.textContent, /零后台进程占用|按需读取|复位引脚|初始化校验|出厂标定|当前已存制式|数据来源/, 'Decluttered OLT UI must not show internal bring-up chips or boast copy');
 	assert.equal(oltView.refs.discoverBtn.disabled, true, 'Discover button must be disabled while stopped');
-	assert.equal(oltView.refs.toggleBtn.textContent, '开启下联光口');
+	assert.equal(oltView.refs.toggleBtn.textContent, '开启');
+	assert.equal(oltView.refs.optModelTag.style.display, 'none', 'Model tag stays hidden until hardware is ready');
+	assert.equal(oltView.refs.optAlarmBadge.style.display, 'none', 'Attenuation badge stays hidden until hardware is ready');
 
 	const modeValues = oltView.refs.modeSelect.children.map(o => o.attr.value);
 	assert.deepEqual(modeValues, ['gpon', 'xgpon', 'xgspon', 'epon-1g', 'epon-10g']);
@@ -604,16 +607,20 @@ async function runFrontendTests() {
 
 	await oltView.refreshOverview(true);
 	const r = oltView.refs;
-	assert.equal(r.toggleBtn.textContent, '停止下联光口');
+	assert.equal(r.toggleBtn.textContent, '停止');
 	assert.equal(r.discoverBtn.disabled, false);
-	assert.equal(r.kpiTxVal.textContent, '2.35 dBm');
+	assert.equal(r.optModelTag.style.display, '', 'Model tag must show when hardware is ready');
+	assert.equal(r.optModelTag.textContent, 'UX3326S');
+	assert.equal(r.optAlarmBadge.style.display, '', 'Attenuation badge must show when hardware is ready');
+	assert.match(r.optAlarmBadge.textContent, /光衰预警/);
+	assert.equal(r.kpiTxVal.textContent, '+2.35 dBm');
 	assert.equal(r.kpiTempVal.textContent, '46.5 °C');
-	assert.equal(r.kpiBiasVal.textContent, '15.40 mA');
+	assert.equal(r.kpiBiasVal.textContent, '15.4 mA');
 	assert.equal(r.kpiVccVal.textContent, '3.31 V');
 	assert.equal(r.optResetBadge.style.display, '', 'Power-reset alarm badge must be visible');
-	assert.match(r.onuCountBadge.textContent, /在线 2 \/ 总计 2 台/);
-	assert.match(r.alarmCountBadge.textContent, /2 条活跃告警/);
-	assert.match(r.isolateDropsBadge.textContent, /已拦截横向帧：15/);
+	assert.match(r.onuCountBadge.textContent, /在线 2 \/ 2/);
+	assert.match(r.alarmCountBadge.textContent, /2 条告警/);
+	assert.match(r.isolateDropsBadge.textContent, /拦截横向帧 15/);
 
 	const onuRows = allNodes(r.onuTableWrap).filter(n => n.tag === 'tbody')[0].children;
 	assert.equal(onuRows.length, 2);
@@ -650,9 +657,38 @@ async function runFrontendTests() {
 	await oltView.applySettings(0);
 	const stopCall = rpcCalls.find(c => c.method === 'olt_apply');
 	assert.deepEqual(stopCall.args, [0, 'xgpon', 'surveillance']);
-	assert.equal(r.toggleBtn.textContent, '开启下联光口');
+	assert.equal(r.toggleBtn.textContent, '开启');
 	assert.equal(r.discoverBtn.disabled, true);
-	assert.match(notices.at(-1)[1], /安全关闭激光/);
+	assert.match(notices.at(-1)[1], /下联光口已停止/);
+
+	// 3e. Initial load() -> render() when OLT is already running must preserve ONUs & alarms (no double-normalization loss)
+	currentOverview = {
+		ok: true,
+		running: true,
+		source: 'snapshot',
+		binary_available: true,
+		config: { enabled: 1, mode: 'gpon', policy_mode: 'surveillance' },
+		sysfs: { present: true, client_isolate: 1, isolate_drops: 7, tx_drops: 5, rx_drops: 2 },
+		snapshot: {
+			running: true,
+			diag: { '光模块型号': 'UX3326S', '硬件就绪': true, '激光已开启': true, '发射光功率dBm': 2.4, '偏置电流mA': 14.2, '供电电压V': 3.31, '模块温度C': 41.5, '光衰告警级别': '正常' },
+			status: { '制式编码': 'gpon', '在线从光猫数': 1, '已登记从光猫总数': 1, '当前活跃告警数': 1 },
+			onus: {
+				'从光猫列表': [
+					{ '编号': 1, '序列号': 'ZTEG12345678', '厂商识别码': 'ZTEG', '状态': '业务已下发', '已桥接网口数': 4, '光链路健康': '正常', '接收光功率dBm': -18.1, '发射光功率dBm': 2.1 }
+				]
+			},
+			alarms: {
+				'告警列表': [
+					{ '序号': 1, '时间戳秒': 120, '从光猫编号': 1, '序列号': 'ZTEG12345678', '类型': '温度偏高', '级别': '预警', '当前活跃': true, '描述': '光模块温度偏高' }
+				]
+			}
+		}
+	};
+	const freshLoaded = await oltView.load();
+	oltView.render(freshLoaded);
+	assert.equal(allNodes(oltView.refs.onuTableWrap).filter(n => n.tag === 'tbody')[0].children.length, 1, 'Initial load->render must preserve ONU rows');
+	assert.equal(allNodes(oltView.refs.alarmTableWrap).filter(n => n.tag === 'tbody')[0].children.length, 1, 'Initial load->render must preserve alarm rows');
 }
 
 async function main() {

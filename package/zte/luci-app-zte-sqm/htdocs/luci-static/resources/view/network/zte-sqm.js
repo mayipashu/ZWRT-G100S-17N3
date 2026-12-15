@@ -337,7 +337,7 @@ return view.extend({
 				}, '刷新状态')
 			]),
 			E('p', { 'class': 'zont-card-sub' },
-				self.wifi7Busy || '以下开关独立确认并即时生效，无需点击页底「保存并应用」。切换 MLO 会重载无线，建议通过有线连接操作。'),
+				self.wifi7Busy || '即时生效，切换 MLO 会重载无线。'),
 			E('div', { 'class': 'zont-grid-2', 'style': 'margin-bottom:0;' }, cards)
 		]);
 	},
@@ -424,8 +424,7 @@ return view.extend({
 		var off = this.npuData.offload || {};
 		var sys = this.npuData.system || {};
 
-		var m = new form.Map('sqm-npu', '硬件加速',
-			'配置网络硬件转发、CPU 调频策略与智能流控参数。修改后点击底部「保存并应用」生效。');
+		var m = new form.Map('sqm-npu', '硬件加速', '');
 		this.formMap = m;
 
 		var s = m.section(form.NamedSection, 'wan', 'wan');
@@ -488,8 +487,8 @@ return view.extend({
 		if (sys.cpu_configurable && sys.cpu_gov && sys.cpu_avail_govs) {
 			var availGovs = String(sys.cpu_avail_govs || '').trim().split(/\s+/).filter(Boolean);
 			var govLabels = {
-				schedutil: 'schedutil — 智能按需变频（推荐，低温节能）',
-				performance: 'performance — 电竞定频（稳锁 1200 MHz，零切频抖动）',
+				schedutil: 'schedutil — 按需变频（推荐）',
+				performance: 'performance — 电竞定频（锁定 1200 MHz）',
 				ondemand: 'ondemand — 按负载变频',
 				powersave: 'powersave — 最低功耗',
 				userspace: 'userspace — 手动频率'
@@ -777,9 +776,7 @@ return view.extend({
 			E('div', { 'class': 'zont-header-left' }, [
 				E('div', { 'class': 'zont-header-icon' }, [makeIcon('bolt', 20)]),
 				E('div', {}, [
-					E('h2', { 'class': 'zont-header-title' }, '硬件加速'),
-					E('div', { 'class': 'zont-header-sub' },
-						'配置网络硬件转发、CPU 调频策略、Wi-Fi 7 特性与智能流控')
+					E('h2', { 'class': 'zont-header-title' }, '硬件加速')
 				])
 			])
 		]);

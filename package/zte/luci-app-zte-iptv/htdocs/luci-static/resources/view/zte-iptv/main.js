@@ -667,30 +667,30 @@ return view.extend({
 				c1Tone = ipoe.up ? 'ok' : 'warn';
 				c1Badge = ipoe.up ? _('纯上游已就绪') : _('正在拨号...');
 				c1Metric = upVlan + ' · ' + (ipoe.ipaddr || _('等待 IP'));
-				c1Desc = _('零网口抽离 · 100% 物理口保留在 br-lan');
+				c1Desc = _('不占用物理 LAN 口');
 			} else {
 				c1Tone = ipoe.up ? 'ok' : 'warn';
 				c1Badge = ipoe.up ? _('路由专网在线') : _('正在拨号...');
 				c1Metric = (ipoe.ipaddr || _('等待 IP')) + ' · br-iptv(' + pulledCnt + _('口') + ')';
-				c1Desc = _('独立路由表 #%d · 不抢主宽带默认网关').format(st.ip4table || 108);
+				c1Desc = _('独立路由表 #%d').format(st.ip4table || 108);
 			}
 		}
 
-		var c2Tone = 'muted', c2Badge = _('未启用'), c2Metric = 'zte-iptv-omcproxy', c2Desc = _('纯 fw4 内核 MFC 组播路由与 IGMPv3/MLDv2 代理');
+		var c2Tone = 'muted', c2Badge = _('未启用'), c2Metric = 'zte-iptv-omcproxy', c2Desc = _('IGMPv3 / MLDv2 组播路由代理');
 		if (omc.running) {
 			var grpCnt = Array.isArray(omcD.groups) ? omcD.groups.length : (omcD.active_groups || 0);
 			c2Tone = 'ok';
-			c2Badge = _('纯 fw4 运行中');
+			c2Badge = _('运行中');
 			c2Metric = (omcD.uplink || omc.uplink_cfg || 'auto') + ' → ' +
 				(Array.isArray(omcD.downlinks) && omcD.downlinks.length ? omcD.downlinks.join(',') : (omc.downlink_cfg || []).join(','));
-			c2Desc = _('活跃组播频道：%d 个 · IGMP Snooping 守护').format(grpCnt);
+			c2Desc = _('活跃组播频道：%d 个').format(grpCnt);
 		} else if (omc.enabled) {
 			c2Tone = 'warn';
 			c2Badge = _('待专网就绪');
 			c2Metric = (omc.uplink_cfg || 'auto') + ' → ' + ((omc.downlink_cfg || []).join(',') || 'lan');
 		}
 
-		var c3Tone = 'muted', c3Badge = _('未启用'), c3Metric = 'zte-iptv-msd :' + (msd.port || 4022), c3Desc = _('MSD 共享环形缓冲 + FCC 秒切台 + RTSP 回看 + M3U 导出');
+		var c3Tone = 'muted', c3Badge = _('未启用'), c3Metric = 'zte-iptv-msd :' + (msd.port || 4022), c3Desc = _('组播转单播 · FCC 切台 · RTSP 回看');
 		if (msd.running) {
 			var chCnt = msdD.active_channels || 0;
 			var cliCnt = msdD.active_clients || 0;
@@ -888,7 +888,7 @@ return view.extend({
 		var ipoeMainText, ipoeSubNodes;
 		if (!enabled && !active) {
 			ipoeMainText = _('专网通道未启用');
-			ipoeSubNodes = [ E('div', {}, _('支持「零抽口纯上游接入」、「IPoE 路由绑定口」与「二层 VLAN 桥接」三种拓扑')) ];
+			ipoeSubNodes = [ E('div', {}, _('支持纯上游接入、路由绑定口与二层桥接三种模式')) ];
 		} else if (mode === 'ipoe_bridge' && !st.bridge_router_ipoe) {
 			var bridgeDesc = (st.wan_dev || 'pon') + '.' + (st.vlan_id || '-');
 			if (st.mcast_vlan)
@@ -943,9 +943,9 @@ return view.extend({
 					E('div', { 'class': 'ziptv-tile-sub' }, ipoeSubNodes)
 				]),
 				E('div', { 'class': 'ziptv-tile' }, [
-					E('div', { 'class': 'ziptv-tile-label' }, _('物理网口归属与防锁死监控')),
+					E('div', { 'class': 'ziptv-tile-label' }, _('物理网口分配')),
 					E('div', { 'class': 'ziptv-tile-main' },
-						brIptv.present ? ('br-iptv: ' + briptvMembers) : _('未建 br-iptv（100% 物理口在 br-lan）')),
+						brIptv.present ? ('br-iptv: ' + briptvMembers) : _('全部端口在 br-lan')),
 					E('div', { 'class': 'ziptv-tile-sub' }, [
 						brIptv.present ? E('div', {},
 							(brIptv.ipaddr ? (_('专网地址：') + brIptv.ipaddr + ' · ') : '') +
@@ -993,7 +993,7 @@ return view.extend({
 		return E('div', { 'class': 'ziptv-status-card' }, [
 			E('div', { 'class': 'ziptv-header' }, [
 				E('div', { 'class': 'ziptv-title-row' }, [
-					E('div', { 'class': 'ziptv-title' }, _('组播代理实时状态 (zte-iptv-omcproxy · 纯 fw4 引擎)')),
+					E('div', { 'class': 'ziptv-title' }, _('组播代理状态')),
 					E('span', {
 						'class': 'ziptv-pill ' + (omc.running ? 'ziptv-pill-ok' : (omc.enabled ? 'ziptv-pill-warn' : 'ziptv-pill-muted'))
 					}, omc.running ? _('运行中 · PID ') + (d.pid || '-') : (omc.enabled ? _('待专网就绪') : _('未启用')))
@@ -1074,7 +1074,7 @@ return view.extend({
 		return E('div', { 'class': 'ziptv-status-card' }, [
 			E('div', { 'class': 'ziptv-header' }, [
 				E('div', { 'class': 'ziptv-title-row' }, [
-					E('div', { 'class': 'ziptv-title' }, _('单播转换实时状态 (zte-iptv-msd · MSD 环形缓冲 + FCC + RTSP)')),
+					E('div', { 'class': 'ziptv-title' }, _('单播转换状态')),
 					E('span', {
 						'class': 'ziptv-pill ' + (msd.running ? 'ziptv-pill-ok' : (msd.enabled ? 'ziptv-pill-warn' : 'ziptv-pill-muted'))
 					}, msd.running ? (_('运行中 · :%d').format(msd.port || 4022)) : (msd.enabled ? _('待专网就绪') : _('未启用')))
@@ -1434,12 +1434,7 @@ return view.extend({
 		var portHint = pulled.length ? pulled.join(', ') : _('所有曾抽出的绑定端口');
 
 		ui.showModal(_('确认停用专网桥连并归还端口'), [
-			E('p', {}, _('停用后将执行完全可逆清理：')),
-			E('ul', { 'style': 'margin:6px 0 14px 20px;line-height:1.6;' }, [
-				E('li', {}, _('将端口 [%s] 100%% 归还至主网桥 br-lan（完整保留 VLAN 后缀）；').format(portHint)),
-				E('li', {}, _('移除独立网桥 br-iptv、pon.<VLAN> 子接口、策略路由表与全部 zte_iptv_* 配置段；')),
-				E('li', {}, _('绝不污染用户原有的 lan / wan 网络设置。'))
-			]),
+			E('p', {}, _('停用后将归还端口 [%s] 至 br-lan，并移除 br-iptv、子接口及 IPTV 路由配置。').format(portHint)),
 			E('div', { 'class': 'button-row right', 'style': 'display:flex;justify-content:flex-end;gap:8px;' }, [
 				E('button', {
 					'type': 'button',
@@ -1503,11 +1498,11 @@ return view.extend({
 		];
 
 		var o;
-		o = s.taboption('basic', form.ListValue, 'mode', _('专网接入拓扑模式'),
-			_('若无需插运营商机顶盒、只用全屋 Wi-Fi/Apple TV/电视 App 观看，强烈推荐「纯上游 IPoE 接入」（不占用任何物理 LAN 口）；若有专用机顶盒需要插线，可选择「IPoE 路由绑定口」或「二层桥接透传」。'));
-		o.value('ipoe_wan_only', _('纯上游 IPoE / 组播接入（不抽离物理 LAN 口，100% 保留于 br-lan）'));
-		o.value('ipoe_route', _('IPoE 路由拨号 + br-iptv 物理口绑定（独立专网子网 + 策略路由）'));
-		o.value('ipoe_bridge', _('IPoE / 组播二层 VLAN 桥接透传（机顶盒直连拨号 + 双 VLAN 组播桥）'));
+		o = s.taboption('basic', form.ListValue, 'mode', _('专网接入模式'),
+			_('无需接机顶盒选纯上游接入；接机顶盒选路由绑定或二层桥接'));
+		o.value('ipoe_wan_only', _('纯上游 IPoE / 组播接入（不占用 LAN 口）'));
+		o.value('ipoe_route', _('IPoE 路由拨号 + 物理口绑定'));
+		o.value('ipoe_bridge', _('二层 VLAN 桥接透传'));
 		o.default = 'ipoe_wan_only';
 		o.rmempty = false;
 
@@ -1554,7 +1549,7 @@ return view.extend({
 
 		var allPorts = (st && st.br_lan && Array.isArray(st.br_lan.all_ports)) ? st.br_lan.all_ports : [];
 		o = s.taboption('basic', CBILanPortMulti, 'lan_ports', _('绑定到 br-iptv 的物理 LAN 口'),
-			_('支持多选；防锁死机制强制至少保留 1 个物理口在 br-lan。切换回「纯上游 IPoE 接入」或停用时原端口将 100% 自动归还 br-lan。'));
+			_('至少保留 1 个 LAN 口在 br-lan'));
 		o.portMetaList = allPorts;
 		o.rmempty = true;
 		o.depends('mode', 'ipoe_route');
@@ -1684,7 +1679,7 @@ return view.extend({
 		ipoeDeps.forEach(function(d) { o.depends(d); });
 
 		o = s.taboption('subnet', form.Value, 'ip4table', _('策略路由表编号 (ip4table)'),
-			_('默认使用 108 号独立路由表承载 IPTV 网关与 Option 121 路由（内置防漏流阻断路由），绝不抢占主宽带默认路由或串入代理隧道。'));
+			_('默认使用 108 号独立路由表，不影响主宽带路由'));
 		o.datatype = 'range(1,252)';
 		o.default = '108';
 		ipoeDeps.forEach(function(d) { o.depends(d); });
@@ -1796,12 +1791,12 @@ return view.extend({
 
 	buildMsdMap: function() {
 		var m = new form.Map('zte_msd', null, null);
-		var s = m.section(form.NamedSection, 'main', 'msd', _('单播转换双擎参数配置 (zte-iptv-msd)'));
+		var s = m.section(form.NamedSection, 'main', 'msd', _('单播转换参数配置'));
 		s.anonymous = true;
 		s.addremove = false;
 
-		s.tab('hub', _('监听与 MSD 环形缓冲'));
-		s.tab('fcc_rtsp', _('FCC 秒切台与 RTSP 回看'));
+		s.tab('hub', _('监听与环形缓冲'));
+		s.tab('fcc_rtsp', _('FCC 切台与 RTSP 回看'));
 
 		var o;
 		o = s.taboption('hub', form.Value, 'port', _('HTTP 监听端口'));
@@ -1825,7 +1820,7 @@ return view.extend({
 		o.default = 'auto';
 
 		o = s.taboption('hub', form.Value, 'ucast_iface', _('上游 FCC / RTSP 单播接口 (Unicast IF)'),
-			_('在「单播 45 + 组播 85」双 VLAN 场景下，FCC 秒切台与 RTSP 时移回看必须走拿到 IPoE IP 的单播口（自动模式锁定 zte_iptv_wan 且防火墙严格限缩临时端口 32000–52063）。'));
+			_('双 VLAN 下用于 FCC 切台与 RTSP 回看的 IPoE 单播口'));
 		o.value('auto', _('自动跟随（锁定 IPoE 单播口 zte_iptv_wan）'));
 		o.value('zte_iptv_wan', _('IPTV 专网 IPoE 接口 (zte_iptv_wan)'));
 		o.default = 'auto';
@@ -1857,8 +1852,8 @@ return view.extend({
 		o.default = '2048';
 		o.depends('profile', 'custom');
 
-		o = s.taboption('hub', form.Value, 'precache_kb', _('连接秒开预热帧大小 (Precache KiB)'),
-			_('新播放器连入瞬间立即按 188B MPEG-TS 同步字节对齐突发推送历史缓冲数据，加速解码器首帧出画面。'));
+		o = s.taboption('hub', form.Value, 'precache_kb', _('连接预热缓冲 (KiB)'),
+			_('连入时推送的历史缓冲大小，加速首帧出画'));
 		o.datatype = 'range(0,8192)';
 		o.default = '512';
 		o.depends('profile', 'custom');
@@ -1981,7 +1976,7 @@ return view.extend({
 						'click': function() {
 							self.runMapApply(
 								self.omcMap, 'zte_omcproxy', 'apply-omc',
-								_('正在应用纯 fw4 组播代理'),
+								_('正在应用组播代理'),
 								_('正在配置内核 MFC 多播路由与 fw4 nftables 规则，请稍候...'),
 								_('zte-iptv-omcproxy 组播代理已成功启动并生效。')
 							);
@@ -2009,7 +2004,7 @@ return view.extend({
 						'click': function() {
 							self.runMapApply(
 								self.msdMap, 'zte_msd', 'apply-msd',
-								_('正在应用轻量级双擎单播转换'),
+								_('正在应用单播转换'),
 								_('正在配置环形缓冲区、FCC/RTSP 引擎并重载 zte-iptv-msd，请稍候...'),
 								_('zte-iptv-msd 单播转换服务已成功启动并生效。')
 							);
@@ -2031,8 +2026,7 @@ return view.extend({
 
 			return E('div', { 'class': 'ziptv-wrap' }, [
 				E('div', { 'class': 'ziptv-hero' }, [
-					E('div', { 'class': 'ziptv-hero-title' }, _('IPTV 专网中心')),
-					E('div', { 'class': 'ziptv-hero-sub' }, _('点击下方三张功能卡片切换「专网桥连」、「纯 fw4 组播代理」与「MSD+FCC 单播转换」'))
+					E('div', { 'class': 'ziptv-hero-title' }, _('IPTV 专网'))
 				]),
 				self.navEl,
 				bridgePanel,

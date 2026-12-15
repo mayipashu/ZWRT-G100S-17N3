@@ -1058,7 +1058,7 @@ return view.extend({
 			E('div', { 'class': 'zsa-kpi' }, [
 				E('div', { 'class': 'zsa-kpi-label' }, '在线活跃终端'),
 				E('div', { 'class': 'zsa-kpi-val' }, vm.activeCount + ' / ' + vm.clients.length + ' 台'),
-				E('div', { 'class': 'zsa-kpi-sub' }, '最近 30 秒内有活动或实时流量')
+				E('div', { 'class': 'zsa-kpi-sub' }, '近 30 秒活跃')
 			]),
 			E('div', { 'class': 'zsa-kpi' }, [
 				E('div', { 'class': 'zsa-kpi-label' }, '实时总下行 / 上行'),
@@ -1069,7 +1069,7 @@ return view.extend({
 				] : [
 					E('span', { 'class': 'zsa-dim' }, '采样中…')
 				]),
-				E('div', { 'class': 'zsa-kpi-sub' }, vm.hasDelta ? '基于内核 MAC 硬件与流表统计增量' : '首个轮询周期采集中，约 5 秒后呈现实时速率')
+				E('div', { 'class': 'zsa-kpi-sub' }, vm.hasDelta ? '每 5 秒更新' : '首次采样中')
 			]),
 			E('div', { 'class': 'zsa-kpi' }, [
 				E('div', { 'class': 'zsa-kpi-label' }, '当前活跃具体应用'),
@@ -1096,7 +1096,7 @@ return view.extend({
 					E('span', {}, '当前活跃与热门具体应用'),
 					makePill(vm.liveAppCount > 0 ? (vm.liveAppCount + ' 项实时活跃') : ('共 ' + vm.topApps.length + ' 项具体应用'), vm.liveAppCount > 0 ? 'ok' : 'info')
 				]),
-				E('span', { 'class': 'zsa-section-sub' }, '点击具体应用卡片立即筛选对应终端')
+				E('span', { 'class': 'zsa-section-sub' }, '点击筛选终端')
 			]),
 			E('div', { 'class': 'zsa-wall-grid' }, list.map(function(ap) {
 				var isSel = !!(self.appFilter && (self.appFilter.key ? self.appFilter.key === ap.key : self.appFilter.name === ap.app_name));
@@ -1688,7 +1688,7 @@ return view.extend({
 			E('div', { 'class': 'zsa-header', role: 'banner' }, [
 				E('div', { 'class': 'zsa-title-wrap' }, [
 					E('span', { 'class': 'zsa-title-icon' }, makeSvgIcon(APP_ICON_PATHS.activity, 18, 'currentColor')),
-					E('h2', { 'class': 'zsa-title' }, '应用流量实时看板'),
+					E('h2', { 'class': 'zsa-title' }, '应用流量'),
 					this.statusPillEl
 				]),
 				E('div', { 'class': 'zsa-header-actions' }, [

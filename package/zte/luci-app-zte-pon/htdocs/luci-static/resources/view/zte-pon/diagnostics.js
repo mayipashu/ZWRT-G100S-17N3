@@ -337,7 +337,6 @@ return view.extend({
 					])
 				])
 			]),
-			E('p', { 'class': 'zont-card-sub' }, '管理下联光模块校准、服务启停与 1490nm 下联激光安全开关。'),
 			E('div', { 'class': 'zont-grid-2', 'style': 'margin-bottom:0;' }, [
 				E('div', { 'class': 'zont-action-list' }, [
 					actionRow('校准下联光模块',
@@ -405,9 +404,7 @@ return view.extend({
 			E('div', { 'class': 'zont-header-left' }, [
 				E('div', { 'class': 'zont-header-icon' }, [ api.svgIcon('wrench', 20) ]),
 				E('div', {}, [
-					E('h2', { 'class': 'zont-header-title' }, '诊断维护'),
-					E('div', { 'class': 'zont-header-sub' },
-						'光路控制与校准、原厂分区备份及按需抓包与运行事件排查。')
+					E('h2', { 'class': 'zont-header-title' }, '诊断维护')
 				])
 			])
 		]);
@@ -622,14 +619,10 @@ return view.extend({
 				E('div', { 'class': 'zont-card-head-left' }, [
 					E('h3', { 'class': 'zont-card-title' }, [
 						api.svgIcon('terminal', 18),
-						E('span', {}, '按需抓包与事件分析')
+						E('span', {}, '抓包与运行事件')
 					])
 				])
 			]),
-			E('p', { 'class': 'zont-card-sub' },
-				epon
-					? '按需刷新运行事件或读取底层硬件快照，支持关键字检索与一键复制。'
-					: '按需抓取结构化 OMCI 报文、刷新运行事件或读取底层快照，支持筛选检索与一键复制。'),
 			E('div', { 'class': 'zont-toolbar' }, [
 				epon ? '' : E('button', {
 					'type': 'button',

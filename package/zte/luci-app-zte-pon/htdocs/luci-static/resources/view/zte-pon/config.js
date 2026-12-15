@@ -230,7 +230,7 @@ return view.extend({
 
 		/* Tab 1: 基础接入与认证 */
 		o = s.taboption('auth', form.Flag, 'enabled', '启用内置光猫',
-			'取消勾选并应用后将请求停用光口，可能中断宽带。物理发光状态需另行核实。');
+			'取消勾选可能中断宽带');
 		o.default = '1';
 		o.rmempty = false;
 		o.cfgvalue = function(section_id) {
@@ -238,7 +238,7 @@ return view.extend({
 		};
 
 		o = s.taboption('auth', form.ListValue, 'mode', '光猫工作制式',
-			'选择与入户光纤局端一致的 PON 制式（千兆/万兆宽带通常为 XG-PON，存量线路多为 GPON）。');
+			'需与入户光纤局端制式一致');
 		var available = this.supportedModes || [];
 		var current = uci.get('pon', 'main', 'mode') || 'xgpon';
 		if (current === '10gepon') current = '10gepon_asym';
@@ -258,7 +258,7 @@ return view.extend({
 		};
 
 		o = s.taboption('auth', form.Value, 'gemport', 'GEM 通道绑定 (GEM Port)',
-			'保留配置项，当前由局端下发，手动值不会覆盖实际通道。');
+			'由局端自动下发');
 		o.value('auto', 'auto — 自动协商（推荐）');
 		o.default = 'auto';
 		o.placeholder = 'auto';
@@ -270,38 +270,38 @@ return view.extend({
 		};
 
 		o = s.taboption('auth', form.Value, 'serial_number', '光猫序列号 (PON SN)',
-			'12 位字符（如 ZTEG12345678）或 16 位十六进制。留空自动使用本机出厂 SN（' + (fac.sn || '-') + '）。');
+			'12 位字符或 16 位 Hex，留空用出厂 SN（' + (fac.sn || '-') + '）');
 		o.placeholder = fac.sn || 'ZTEG12345678';
 		o.validate = validSn;
 		o.rmempty = true;
 
 		o = s.taboption('auth', form.Value, 'loid', '宽带逻辑标识 (LOID)',
-			'中国电信 / 联通常用的光猫逻辑注册账号（最多 24 字节），印于原光猫底标或装维工单。');
+			'电信/联通注册账号，最多 24 字节');
 		o.validate = byteLimit(24);
 		o.placeholder = fac.loid || '';
 		o.rmempty = true;
 
 		o = s.taboption('auth', form.Value, 'loid_password', 'LOID 认证密码',
-			'部分省份需配合 LOID 填写密码（最多 12 字节），运营商未要求时留空即可。');
+			'最多 12 字节，无要求可留空');
 		o.password = true;
 		o.validate = byteLimit(12);
 		o.rmempty = true;
 
 		o = s.taboption('auth', form.Value, 'registration_id', 'Registration ID / Password',
-			'中国移动或 XG-PON/GPON Password 认证地区使用（最多 36 字节或 72 位 Hex）。');
+			'最多 36 字节或 72 位 Hex');
 		o.password = true;
 		o.validate = validRegId;
 		o.rmempty = true;
 
 		o = s.taboption('auth', form.Value, 'operator_id', '运营商代码 (Operator ID)',
-			'电信 CTC、移动 CMCC、联通 CUCC。');
+			'电信 CTC、移动 CMCC、联通 CUCC');
 		o.datatype = 'maxlength(4)';
 		o.placeholder = 'CTC';
 		o.rmempty = true;
 
 		/* Tab 2: 宽带拨号与全锥型 NAT */
 		o = s.taboption('wan_nat', form.ListValue, '_fw_fullcone', '全锥型 NAT (FullCone NAT)',
-			'开启后可改善联机游戏与 P2P 连通性，应用时将自动重载防火墙。');
+			'改善联机游戏与 P2P 连通性');
 		o.value('0', '关闭全锥型 NAT');
 		o.value('2', '高性能全锥型 NAT（推荐）');
 		o.default = '0';
@@ -321,7 +321,7 @@ return view.extend({
 		};
 
 		o = s.taboption('wan_nat', form.ListValue, '_fw_offload', 'NPU 硬件流表卸载',
-			'开启硬件流表卸载可显著降低高带宽转发时的 CPU 占用。');
+			'降低高带宽转发 CPU 占用');
 		o.value('0', '关闭（纯 CPU 转发）');
 		o.value('1', '软件流卸载');
 		o.value('2', 'NPU 硬件流卸载（推荐）');
@@ -348,7 +348,7 @@ return view.extend({
 		};
 
 		o = s.taboption('wan_nat', form.Flag, '_fw_mtu_fix', 'WAN 口 MSS 钳制 (MTU Fix)',
-			'PPPoE 拨号建议开启，避免 MTU 1492 分片异常导致部分 HTTPS 站点加载卡顿。');
+			'PPPoE 拨号建议开启');
 		o.default = '1';
 		o.rmempty = false;
 		o.cfgvalue = function() {
@@ -364,8 +364,7 @@ return view.extend({
 			if (sid) uci.set('firewall', sid, 'mtu_fix', '0');
 		};
 
-		o = s.taboption('wan_nat', form.Flag, '_fw_synflood', 'SYN Flood 泛洪防护',
-			'启用防火墙 TCP SYN 限速保护，防御异常连接洪泛。');
+		o = s.taboption('wan_nat', form.Flag, '_fw_synflood', 'SYN Flood 泛洪防护');
 		o.default = '1';
 		o.rmempty = false;
 		o.cfgvalue = function() {
@@ -387,7 +386,7 @@ return view.extend({
 		};
 
 		o = s.taboption('wan_nat', form.Value, '_net_wan_dev', 'WAN 绑定光口子接口 / VLAN',
-			'例如上网 VLAN 为 41 则填 ' + ponName + '.41；无 VLAN 标签填 ' + ponName + '。');
+			'例：' + ponName + '.41，无 VLAN 填 ' + ponName);
 		o.placeholder = ponName + '.41';
 		o.validate = validIfname;
 		o.rmempty = true;
@@ -407,7 +406,7 @@ return view.extend({
 
 		var curWanProto = uci.get('network', 'wan', 'proto') || 'pppoe';
 		o = s.taboption('wan_nat', form.ListValue, '_net_wan_proto', 'WAN 接入协议',
-			'路由拨号选 PPPoE；IPoE/动态专线选 DHCP；选择不拨号不会自动创建二层网桥。');
+			'拨号选 PPPoE，专线选 DHCP');
 		o.value('pppoe', 'PPPoE 宽带拨号');
 		o.value('dhcp', 'DHCP 自动获取');
 		o.value('static', '静态 IP');
@@ -486,25 +485,25 @@ return view.extend({
 
 		/* Tab 3: 设备克隆与出厂标识 */
 		o = s.taboption('identity', form.Value, 'macaddr', '光口克隆 MAC 地址',
-			'EPON 或绑定光猫 MAC 的地区填写；留空使用本机出厂 MAC（' + (fac.mac || '-') + '）。');
+			'留空使用出厂 MAC（' + (fac.mac || '-') + '）');
 		o.placeholder = fac.mac || 'AA:BB:CC:DD:EE:FF';
 		o.validate = validMac;
 		o.rmempty = true;
 
 		o = s.taboption('identity', form.Value, 'vendor_id', '厂商代码 (Vendor ID)',
-			'4 位大写字母（如 ZTEG / HWTC），留空自动按 SN 前 4 位派生。');
+			'4 位大写字母，留空按 SN 派生');
 		o.datatype = 'rangelength(4,4)';
 		o.placeholder = fac.vendor_id || 'ZTEG';
 		o.rmempty = true;
 
 		o = s.taboption('identity', form.Value, 'equipment_id', '设备型号 (Equipment ID)',
-			'OMCI ME 257 上报型号（最多 20 字符）。');
+			'最多 20 字符');
 		o.datatype = 'maxlength(20)';
 		o.placeholder = shortEquipId(fac.model) || 'G100S-17N3';
 		o.rmempty = true;
 
 		o = s.taboption('identity', form.Value, 'hardware_version', '硬件版本号',
-			'OMCI ME 256 上报硬件版本（最多 14 字符）。');
+			'最多 14 字符');
 		o.datatype = 'maxlength(14)';
 		o.placeholder = fac.hw_ver || 'V1.0';
 		o.rmempty = true;
@@ -520,7 +519,7 @@ return view.extend({
 		o.rmempty = true;
 
 		o = s.taboption('identity', form.Value, 'omcc_version', 'OMCC 协议版本',
-			'默认自动（GPON=0xa0, XG-PON=0xb4）；华为老局端兼容可指定 0xa0。');
+			'华为老局端可指定 0xa0');
 		o.value('', '自动匹配制式（推荐）');
 		o.value('0x86', '0x86 (ITU-T G.984/G.988 基础版)');
 		o.value('0xa0', '0xa0 (ITU-T G.988 标准版 / 华为兼容)');
@@ -536,7 +535,7 @@ return view.extend({
 		o.rmempty = true;
 
 		o = s.taboption('identity', form.Button, '_sync_factory', '补全出厂标识',
-			'仅在当前表单补全空白的 SN、厂商代码、型号和硬件版本。不会保存、重载或更改认证口令。');
+			'仅补全当前表单空白项，不自动保存');
 		o.inputtitle = '补全表单空白项';
 		o.inputstyle = 'neutral';
 		o.onclick = function(ev, sid) {
@@ -567,7 +566,7 @@ return view.extend({
 
 		/* Tab 4: 光模块与协议微调 */
 		o = s.taboption('advanced', form.Flag, 'auto_calibrate', '开机自动加载 BOSA 校准表',
-			'开机时自动将原厂光模块功率校准表写入光模块，请保持开启。');
+			'建议保持开启');
 		o.default = '1';
 		o.rmempty = false;
 		o.cfgvalue = function(section_id) {
@@ -585,7 +584,7 @@ return view.extend({
 		o.rmempty = true;
 
 		o = s.taboption('advanced', form.Flag, 'disable_enhanced_security', '关闭增强安全握手 (ME 332)',
-			'仅极少数不兼容 ME 332 的老旧局端排障使用，正常线路保持关闭。');
+			'仅老旧局端排障时开启');
 		o.default = '0';
 		o.rmempty = false;
 		o.cfgvalue = function(section_id) {
@@ -664,9 +663,7 @@ return view.extend({
 			E('div', { 'class': 'zont-header-left' }, [
 				E('div', { 'class': 'zont-header-icon' }, [ api.svgIcon('sliders', 20) ]),
 				E('div', {}, [
-					E('h2', { 'class': 'zont-header-title' }, '光猫配置'),
-					E('div', { 'class': 'zont-header-sub' },
-						'管理光口接入认证、宽带拨号、设备克隆与光模块参数，保存并应用默认启用回滚保护。')
+					E('h2', { 'class': 'zont-header-title' }, '光猫配置')
 				])
 			])
 		]);

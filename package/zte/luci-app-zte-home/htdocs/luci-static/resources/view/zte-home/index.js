@@ -2670,7 +2670,7 @@ return view.extend({
 					[ '设备型号', dev.model ? String(dev.model) : '--' ],
 					[ '连接状态', state.homeOk ? '实时在线采集' : ('异常：' + state.homeErr) ],
 					[ '最近更新', tsText ],
-					[ '刷新频率', '每 2 秒自动同步（后台自动暂停）' ],
+					[ '刷新频率', '每 2 秒' ],
 					[ '广域网接口', wan.ifname ? String(wan.ifname) : '--' ]
 				]);
 				appendJumpButton(refs.detailBody, 'settings', '查看系统与固件信息', function() { openDetailModal('os'); });

@@ -9,6 +9,12 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 ZTE = REPO / "package/zte"
 PRIVATE = re.compile(r"(?<![A-Za-z0-9])(?:769|770|771|772|773|PD0|D-13|woe-hw-d16|idm-direct-d15|PPU PC 607|PPU / ZCAM|ZCAM 活跃表项)(?![A-Za-z0-9])", re.I)
+DEV_BOAST_COPY = re.compile(
+    r"零常驻进程|零常驻|默认零后台进程|零后台进程|按需读取|运行态快照|免厂商白名单|"
+    r"安全关光并清理后台进程|唯一洁净白蓝|紫蓝老壳|彻底消除|不占空闲内存|"
+    r"已修复|升级后不再|零黑洞|SHM\s*零拷贝|纯\s*fw4|零切频抖动|零网口抽离|"
+    r"轻量级双擎|秒切台|默认关闭不占"
+)
 
 
 def public_lines():
@@ -88,19 +94,39 @@ class PublicCopy(unittest.TestCase):
         self.assertIsNone(PRIVATE.search(src))
         self.assertNotIn("quickstart", src.lower())
 
-        # Plain-Chinese user-facing copy coverage across all 4 cards
+        # Plain-Chinese user-facing copy coverage across all 4 cards (decluttered)
         for phrase in (
-            "下联光口（Mini-OLT）",
+            "下联光口",
+            "连接旧光猫或监控光终端",
+            "开关与模式",
+            "透明桥接",
+            "客户端隔离",
+            "光模块状态",
+            "未检测到下联光口硬件或当前未启用",
+            "下挂光猫",
+            "链路告警",
+        ):
+            self.assertIn(phrase, src, f"Missing expected plain-Chinese copy in olt.js: {phrase}")
+
+        for removed in (
             "下联光口开关与基础模式",
             "已停止，零后台进程占用",
             "通用透明桥接（下挂光猫可互通）",
             "监控客户端隔离（各点位仅通主路由、防横向互访）",
             "下联光模块实时指标（UX3326）",
-            "未检测到下联光口硬件或当前未启用",
-            "在线下挂光猫清单",
-            "光衰与链路告警",
+            "复位引脚",
+            "初始化校验",
+            "出厂标定",
+            "当前已存制式",
+            "数据来源",
         ):
-            self.assertIn(phrase, src, f"Missing expected plain-Chinese copy in olt.js: {phrase}")
+            self.assertNotIn(removed, src, f"Decluttered olt.js must not reintroduce verbose/internal phrase: {removed}")
+
+        # Ensure zte-pon.css prevents flush-to-border CBI rows inside .zont-page .cbi-section
+        pon_css = (pon_app / "htdocs/luci-static/resources/zte-pon/zte-pon.css").read_text()
+        self.assertIn(".zont-page .cbi-section > .cbi-section-node", pon_css)
+        self.assertIn(".zont-page .cbi-section > .cbi-value", pon_css)
+        self.assertIn(".zont-page .cbi-section > .cbi-section-node.cbi-section-node-tabbed", pon_css)
 
         # Menu entry & ACL least-privilege checks
         menu = json.loads((pon_app / "root/usr/share/luci/menu.d/luci-app-zte-pon.json").read_text())
@@ -133,3 +159,21 @@ class PublicCopy(unittest.TestCase):
         self.assertIn("/etc/config/zwrt-olt", mk_src)
         self.assertNotIn("zwrt-olt enable", mk_src)
         self.assertNotIn("zwrt-olt start", mk_src)
+
+    def test_no_dev_boast_or_changelog_copy_in_frontend(self):
+        bad = []
+        for app in list(ZTE.glob("luci-app-zte-*")) + list(ZTE.glob("luci-theme-*")):
+            for pattern in ("htdocs/**/*.js", "ucode/**/*.ut", "root/usr/share/luci/menu.d/*.json", "po/**/*.po"):
+                for path in app.glob(pattern):
+                    if not path.is_file():
+                        continue
+                    for lineno, raw in enumerate(path.read_text().splitlines(), 1):
+                        text = raw.strip()
+                        if not text or text.startswith(("//", "/*", "*", "#")):
+                            continue
+                        if path.suffix == ".po" and not text.startswith(("msgstr", '"')):
+                            continue
+                        m = DEV_BOAST_COPY.search(text)
+                        if m:
+                            bad.append(f"{path.relative_to(REPO)}:{lineno} ({m.group(0)})")
+        self.assertEqual(bad, [], f"Frontend UI copy must not contain dev boast / changelog / architecture-selling text: {bad}")

@@ -225,7 +225,7 @@ return view.extend({
 			return Promise.resolve();
 		if (!forceFull && typeof document !== 'undefined' && document.hidden) {
 			if (this.refs && this.refs.engineTag)
-				setText(this.refs.engineTag, '后台休眠 · 已暂停采样');
+				setText(this.refs.engineTag, '已暂停');
 			return Promise.resolve();
 		}
 		this.inFlight = true;
@@ -521,8 +521,8 @@ return view.extend({
 		setBadge(r.hdrStateBadge, hs.tone, hs.title);
 
 		var engLabel = st.engine === 'shm-seqlock-v4'
-			? ('SHM 零拷贝' + (st.rpc_us !== undefined ? (' · ' + (Number(st.rpc_us) / 1000).toFixed(2) + 'ms') : '') + (st.sample_interval_ms ? ' · ' + (st.sample_interval_ms / 1000) + 's' : ''))
-			: (st.engine ? '兼容采样模式' : '等待遥测');
+			? ('实时' + (st.sample_interval_ms ? ' · ' + (st.sample_interval_ms / 1000) + 's' : ''))
+			: (st.engine ? '兼容模式' : '等待数据');
 		setText(r.engineTag, engLabel);
 
 		/* 1. Patch 7-Port Chassis Matrix in-place */
@@ -717,8 +717,8 @@ return view.extend({
 		var r = { ports: [] };
 		this.refs = r;
 
-		r.kicker = E('div', { 'class': 'zont-kicker' }, 'ZTE ZXEN G100S-17N3 · ONT CONTROL CENTER');
-		r.engineTag = E('span', { 'class': 'zont-pill zont-mono' }, 'SHM 零拷贝 · 2s');
+		r.kicker = E('div', { 'class': 'zont-kicker' }, 'ZTE ZXEN G100S-17N3');
+		r.engineTag = E('span', { 'class': 'zont-pill zont-mono' }, '实时 · 2s');
 		r.hdrStateBadge = makeBadgeRef('muted', '读取中...');
 		r.errBanner = E('div', { 'class': 'alert-message error', 'style': 'display:none;' }, '');
 
@@ -727,9 +727,7 @@ return view.extend({
 				E('div', { 'class': 'zont-header-icon' }, [ api.svgIcon('fiber', 20) ]),
 				E('div', {}, [
 					r.kicker,
-					E('h2', { 'class': 'zont-header-title' }, '光猫概览与双光路看板'),
-					E('div', { 'class': 'zont-header-sub' },
-						'7 口物理矩阵 · 上联光功率标尺 · 下联 FTTR Mini-OLT 看板 · SoC 与设备健康度')
+					E('h2', { 'class': 'zont-header-title' }, '光猫概览')
 				])
 			]),
 			E('div', { 'class': 'zont-header-right' }, [
