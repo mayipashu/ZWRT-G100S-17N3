@@ -14,7 +14,8 @@ KERNEL_PATCHVER:=7.3
 # to r11 with 259/769/770 kernel fixes cleanly separated from v1.5.0 (-r10).
 # v2.0.1 refreshes the complete kernel/kmod ABI (offload, thermal and crypto).
 # v2.1.0 adds 775 WOE reorder lock/BA hardening and 765 Mini-OLT UX3326 fixes.
-LINUX_RELEASE:=13
+# v2.1.1 adds 776 sw flowtable direct-xmit encap accounting and 766 FTTR hardening.
+LINUX_RELEASE:=14
 
 DEVICE_TYPE:=basic
 
