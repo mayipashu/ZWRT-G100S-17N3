@@ -1,38 +1,38 @@
-# ZWRT v2.1.2 · 中兴 G100S-17N3 / G100P-17N3
+# ZWRT v2.1.2 · 中兴 G100-17N3（512M / 256M 闪存双版）
 
 [![Release v2.1.2](https://img.shields.io/badge/release-v2.1.2-2563eb)](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v2.1.2) [![Base iStoreOS 25.12.6](https://img.shields.io/badge/iStoreOS-25.12.6-0f766e)](https://github.com/istoreos/istoreos) [![Kernel Linux 7.3.8](https://img.shields.io/badge/Linux-7.3.8-334155)](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.1.2/packages.adb)
 
-基于 iStoreOS 25.12.6 和 Linux 7.3.8 的社区固件，面向采用 ZX279133 平台和 MT7993 无线芯片的两款中兴光猫。内置统一浅色 `ZWRT` 全局界面主题、全光首页、离线验签一键在线升级、纯配置光猫管理页、按需启动的多制式纯开源下联光口、内核级 `ksmbd` 共享，以及光纤接入、Wi-Fi 7、硬件加速、智能漫游和硬件流控。
+基于 iStoreOS 25.12.6 和 Linux 7.3.8 的社区固件，面向采用 ZX279133 平台（512M 运行内存 + MT7993 Wi-Fi 7 + ZX279201 下联光口）的中兴 G100-17N3 系列光猫（提供 512M 闪存与 256M 闪存双版）。内置统一浅色 `ZWRT` 全局界面主题、全光首页、离线验签一键在线升级、纯配置光猫管理页、按需启动的多制式纯开源下联光口、内核级 `ksmbd` 共享，以及光纤接入、Wi-Fi 7、硬件加速、智能漫游和硬件流控。
 
 **[下载 v2.1.2](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v2.1.2)** · [文件校验清单][sums] · [v2.1.2 内核软件源][kmods-v2] · [OTA 更新清单][ota-manifest] · [架构文档](docs/architecture/PATCH-INDEX.md) · [无线实测](docs/G100_WIFI_VALIDATION_ZH.md) · [问题反馈](https://github.com/Heroicus/ZWRT-G100S-17N3/issues)
 
 > [!WARNING]
-> **先核对型号和分区。** G100S 的 464M 指 UBI 分区容量，G100P 的 256M 指整片闪存容量。两款设备的内核位置和启动环境不同，不能互刷。其他 ZX279133 机型也不适用。
+> **按闪存大小选包，不按外壳印的 S / P 区分。** G100S-17N3 与 G100P-17N3 主板硬件相同（均为 **512M 运行内存**），区别在于板载 **SPI-NAND 闪存大小（512M / 256M）** 与对应 UBI 分区布局（464M / 213M），不能互刷。为兼容既有设备一键在线 OTA，底层 `.bin` 文件名维持不变（`g100s-17n3` 对应 512M 闪存版，`g100p-17n3-256m` 对应 256M 闪存版）。其他 ZX279133 机型也不适用。
 
-## 选对固件
+## 按闪存大小选对固件
 
-| 机身型号 | 闪存 / UBI | 已迁移设备的板型标识 | 兼容版本 | 升级镜像与指南 |
-| --- | --- | --- | --- | --- |
-| **G100S-17N3** | 512 / 464 MiB | `zte,g100s-17n3` | `2.0` | [下载 G100S .bin][s-bin] · [安装指南](docs/INSTALL_GUIDE_ZH.md) |
-| **G100P-17N3** | 256 / 213 MiB | `zte,g100p-17n3-256m` | `1.0` | [下载 G100P .bin][p-bin] · [安装指南](docs/G100P_256M_PORT_ZH.md) |
+| 闪存版本 | 闪存 / UBI（均 512M 内存） | 对应文件名关键字（兼容 OTA 维持不变） | 已迁移设备的板型标识 | 兼容版本 | 升级镜像与指南 |
+| --- | --- | --- | --- | --- | --- |
+| **512M 闪存版** | 512 / 464 MiB | `g100s-17n3` | `zte,g100s-17n3` | `2.0` | [下载 512M 闪存版 .bin][s-bin] · [安装指南](docs/INSTALL_GUIDE_ZH.md) |
+| **256M 闪存版** | 256 / 213 MiB | `g100p-17n3-256m` | `zte,g100p-17n3-256m` | `1.0` | [下载 256M 闪存版 .bin][p-bin] · [安装指南](docs/G100P_256M_PORT_ZH.md) |
 
 **验证范围**
-- **实机验证（G100P-17N3）**：基于 ZWRT 2.0 同源 Linux 7.3.8 内核、内核级 `ksmbd` 文件共享与回收后的保留内存布局（`idm_reserved=3M`）完成实机刷入与压测——有线实测 **1,740 Mbps**，移除 `quickstart` 前整机内存占用 **37%**，运行温度 **48.5°C**，内核全程 **0 oops**。
+- **实机验证（256M 闪存版）**：基于 ZWRT 2.0 同源 Linux 7.3.8 内核、内核级 `ksmbd` 文件共享与回收后的保留内存布局（`idm_reserved=3M`）完成实机刷入与压测——有线实测 **1,740 Mbps**，移除 `quickstart` 前整机内存占用 **37%**，运行温度 **48.5°C**，内核全程 **0 oops**。
 - **v2.1.2 正式版增强与验证**：修复启用硬件智能流控（SQM）时解析默认中文规则文件 `custom_oaf.cfg` 触发 UTF-8 字节边界异常退出的问题，并同步加固全仓 Rust 文本前缀解析与流控配置失败回滚保护，同时在流控页将下行带宽上限调至上行上方防填反；为 5 GHz Wi-Fi 引入实测低延迟默认参数（单调分级 HE MU-EDCA、`DTIM=1`、关闭 `U-APSD`）并移除弱信号下易引发重传降速的激进重排缩短（保配置升级温和补齐且绝不覆写自定义配置）；吸收上游下联光口 `switchdev` 漫游表项即时清理与并发隔离锁加固、10G-EPON 协议解析加固及光猫诊断页原生 EPON OAM 展示；已通过 **396/396 项 Rust 全特性单元测试**、54/54 项宿主机门禁、265 个签名软件包逐包验签及真实 `usign` 离线验签。
 
 <details>
 <summary>查看 v2.1.2 两个升级镜像的 SHA-256</summary>
 
-| 文件 | 大小 | SHA-256 |
-| --- | ---: | --- |
-| G100S 464M | 29,164,192 B | `9811c6480cf165eff6fab99cd41ab6237e48d0c31530fd064fce1dd222c53de7` |
-| G100P 256M | 29,163,926 B | `cec85820af3e20113d761e0f5cf123557cfb4b5b3a19350e5f8d5f636508f5e9` |
+| 闪存版本 | 文件名 | 大小 | SHA-256 |
+| --- | --- | ---: | --- |
+| **512M 闪存版（464M 可用单分区）** | `istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin` | 29,164,192 B | `9811c6480cf165eff6fab99cd41ab6237e48d0c31530fd064fce1dd222c53de7` |
+| **256M 闪存版（213M 可用单分区）** | `istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin` | 29,163,926 B | `cec85820af3e20113d761e0f5cf123557cfb4b5b3a19350e5f8d5f636508f5e9` |
 
 镜像中的系统标识为 `iStoreOS 25.12.6 ZWRT-2.1.2`（构建源码提交 `0ba7814fc1`）。对应的[固件源码](https://github.com/Heroicus/ZWRT-G100S-17N3/commit/0ba7814fc1ba08534a196261cd71ec86245e69a9)与发布提交差异仅涉及 README；265 个软件源包（252 个 `7.3.8-r15` 内核模块与 13 个按需防火墙兼容包）均使用官方发布私钥逐包签署并发布至 `gh-pages`，同时完整保留 `v2.1.1` 软件源。过渡镜像与工具的校验值见[完整清单][sums]。
 
 </details>
 
-已经运行 OpenWrt 或 iStoreOS 的用户，可以在设备上只读核对下列信息。
+已经运行 OpenWrt 或 iStoreOS 的用户，可以在设备上只读核对下列信息（确认闪存容量与分区布局）。
 
 ```sh
 cat /tmp/sysinfo/board_name
@@ -40,13 +40,13 @@ cat /proc/mtd
 uci -q get 'system.@system[0].compat_version'
 ```
 
-两个目标的 `kernel` 分区大小均为 `01000000`。G100S 的 `ubi` 应为 `1d000000`，G100P 应为 `0d500000`。若有额外的 `rescue` 分区、仍在使用原厂双系统，或型号、容量和兼容版本对不上，请先阅读对应迁移指南，停止常规升级。
+两个闪存版本的 `kernel` 分区大小均为 `01000000`。512M 闪存版的 `ubi` 应为 `1d000000`（464M），256M 闪存版应为 `0d500000`（213M）。若有额外的 `rescue` 分区、仍在使用原厂双系统，或闪存容量与兼容版本对不上，请先阅读对应迁移指南，停止常规升级。
 
 ### 怎么用发布页里的文件
 
-- **同布局升级**用本机型号的 `*-squashfs-sysupgrade.bin`。下载后对照 [SHA256SUMS.txt][sums] 中的完整文件名和 SHA-256。Linux 使用 `sha256sum 文件名`，macOS 使用 `shasum -a 256 文件名`，Windows 使用 `Get-FileHash 文件名 -Algorithm SHA256`。
-- **首次迁移或恢复**按对应型号的指南选择 `*-transit-*-initramfs.itb` 或 `*-transit-initramfs.itb` 和迁移工具。`.itb` 用来启动内存过渡系统，不能上传到日常升级页面。首次迁移会覆盖原厂分区，请先把完整备份保存到电脑并验证可读性。
-- **核对软件包**可查看 [G100S 清单][s-packages] 或 [G100P 清单][p-packages]。`SHA256SUMS-464m.txt`、`SHA256SUMS-256m.txt` 和 `SHA256SUMS.tools.txt` 分别对应两组板型文件和共用工具。
+- **同布局升级**按本机闪存容量选择对应的 `*-squashfs-sysupgrade.bin`（文件名中 `g100s-17n3` 为 512M 闪存版，`g100p-17n3-256m` 为 256M 闪存版，保持不变以兼容一键 OTA）。下载后对照 [SHA256SUMS.txt][sums] 中的完整文件名和 SHA-256。Linux 使用 `sha256sum 文件名`，macOS 使用 `shasum -a 256 文件名`，Windows 使用 `Get-FileHash 文件名 -Algorithm SHA256`。
+- **首次迁移或恢复**按对应闪存版本的指南选择 `*-transit-464m-initramfs.itb`（512M 闪存）或 `*-transit-initramfs.itb`（256M 闪存）和迁移工具。`.itb` 用来启动内存过渡系统，不能上传到日常升级页面。首次迁移会覆盖原厂分区，请先把完整备份保存到电脑并验证可读性。
+- **核对软件包**可查看 [512M 闪存版清单][s-packages] 或 [256M 闪存版清单][p-packages]。`SHA256SUMS-464m.txt`、`SHA256SUMS-256m.txt` 和 `SHA256SUMS.tools.txt` 分别对应两组闪存版本文件和共用工具。
 
 ## 同布局升级
 
@@ -56,7 +56,7 @@ uci -q get 'system.@system[0].compat_version'
 1. 使用网线直连 LAN 口，先在 **系统 → 备份与升级** 导出配置。电脑同时连接光猫 Wi-Fi 和网线时，确认管理流量走网线。
 2. 核对下载文件的校验值。在 **系统 → 备份与升级** 上传 `.bin`，按页面提示核对兼容性。系统拒绝镜像时不要强制刷写。
 3. 同布局升级可选择保留配置。开始写入后保持供电。重启会暂时中断有线、无线和宽带连接。
-4. 重新获取 DHCP 地址，优先访问实际网关。保留配置时通常沿用原 LAN 地址。全新安装的默认地址由[首次启动配置](package/zte/zte-pon-tools/files/99-zte-onu-network)决定，G100S 为 `192.168.100.1`，G100P 为 `192.168.1.1`。若管理地址与现有路由器冲突，可先单独直连光猫。首次登录后请设置自己的管理密码。
+4. 重新获取 DHCP 地址，优先访问实际网关。保留配置时通常沿用原 LAN 地址。全新安装的默认地址由[首次启动配置](package/zte/zte-pon-tools/files/99-zte-onu-network)决定，512M 闪存版（`g100s-17n3`）为 `192.168.100.1`，256M 闪存版（`g100p-17n3-256m`）为 `192.168.1.1`。若管理地址与现有路由器冲突，可先单独直连光猫。首次登录后请设置自己的管理密码。
 
 熟悉 SSH 的用户可以将已核对的镜像上传到设备的 `/tmp/sysupgrade.bin`，再**在光猫上**执行下列命令。第一条命令只做预检，成功后第二条才会写入并重启。默认保留配置，`-k` 另存已安装软件包列表。
 
