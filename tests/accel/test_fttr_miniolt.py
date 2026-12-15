@@ -220,15 +220,18 @@ int main(void)
         netdev_c = (self.root / files[2]).read_text()
         idm_c = (self.root / files[3]).read_text()
 
-        # Structural invariants locked in Phase 1 gatekeeper review (#33/#36)
+        # Structural invariants locked in Phase 1 gatekeeper review (#33/#36) + v2.1.2 switchdev hardening
         self.assertIn('DEVICE_ATTR(companion_miniolt_enable, 0600', main_c)
         self.assertIn('DEVICE_ATTR(fttr_gem_list, 0600', netdev_c)
         self.assertIn('DEVICE_ATTR(fttr_mac_table, 0400', netdev_c)
+        self.assertIn('DEVICE_ATTR(fttr_client_isolate, 0644', netdev_c)
         self.assertIn('devm_add_action_or_reset(dev, zx279133_companion_miniolt_cleanup', main_c)
 
         set_en = extract_func(netdev_c, 'int zx279133_companion_miniolt_set_enabled(')
         self.assertIn('register_netdevice(', set_en)
         self.assertIn('unregister_netdevice(', set_en)
+        self.assertIn('zx279133_fttr_register_switchdev(eth, fttr);', set_en)
+        self.assertGreaterEqual(set_en.count('zx279133_fttr_unregister_switchdev(fttr);'), 2)
         self.assertNotIn('register_netdev(', set_en)
         self.assertNotIn('unregister_netdev(', set_en)
         self.assertNotIn('devm_', set_en)
@@ -257,8 +260,9 @@ int main(void)
                                                 idm_c.index('ZX279133_ZX201_FTTR_TPID') + 1800])
 
         # Compile and unit-test real learn_sa / lookup_mac / gem_in_list C logic
-        learn_locked_fn = extract_func(netdev_c, 'static void zx279133_fttr_learn_sa_locked(')
+        learn_locked_fn = extract_func(netdev_c, 'static bool zx279133_fttr_learn_sa_locked(')
         learn_fn = extract_func(netdev_c, 'void zx279133_fttr_learn_sa(')
+        lookup_locked_fn = extract_func(netdev_c, 'static u16 zx279133_fttr_lookup_mac_locked(')
         lookup_fn = extract_func(netdev_c, 'static u16 zx279133_fttr_lookup_mac(')
         gem_in_fn = extract_func(netdev_c, 'static bool zx279133_fttr_gem_in_list(')
 
@@ -284,6 +288,7 @@ typedef uint32_t u32;
 #define likely(x) (x)
 #define unlikely(x) (x)
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define rcu_read_lock() do {} while (0)
 #define rcu_read_unlock() do {} while (0)
 #define rcu_dereference(p) (p)
@@ -318,6 +323,7 @@ struct zx279133_fttr_gems {
 };
 struct zx279133_fttr_priv {
     bool client_isolate;
+    unsigned int mac_count;
 };
 struct net_device {
     struct zx279133_fttr_priv priv;
@@ -331,9 +337,9 @@ struct zx279133_eth {
     struct zx279133_fttr_mac_entry *fttr_mac_tbl;
     struct net_device *fttr_ndev;
 };
-static bool zx279133_fttr_is_local_mac(const struct zx279133_eth *eth,
-                                       const struct net_device *fndev,
-                                       const u8 *mac)
+static bool zx279133_fttr_is_local_mac_rcu(const struct zx279133_eth *eth,
+                                           const struct net_device *fndev,
+                                           const u8 *mac)
 {
     (void)eth;
     (void)fndev;
@@ -347,10 +353,11 @@ static u32 zx279133_fttr_mac_hash(const u8 *mac)
         return 42U;
     return ((u32)mac[4] << 4 | mac[5]) & (ZX279133_FTTR_MAC_BUCKETS - 1U);
 }
-''' + learn_locked_fn + learn_fn + lookup_fn + gem_in_fn + '''
+''' + learn_locked_fn + learn_fn + lookup_locked_fn + lookup_fn + gem_in_fn + '''
 int main(void)
 {
-    struct zx279133_eth eth = { 0 };
+    struct net_device fttr_ndev = { 0 };
+    struct zx279133_eth eth = { .fttr_ndev = &fttr_ndev };
     eth.fttr_mac_tbl = calloc(ZX279133_FTTR_MAC_BUCKETS, sizeof(*eth.fttr_mac_tbl));
     assert(eth.fttr_mac_tbl);
 
@@ -365,19 +372,23 @@ int main(void)
     zx279133_fttr_learn_sa(&eth, mac_a, 0);
     zx279133_fttr_learn_sa(&eth, mac_a, 4096);
     assert(zx279133_fttr_lookup_mac(&eth, mac_a) == 0);
+    assert(fttr_ndev.priv.mac_count == 0);
 
     /* Basic learn, lookup, and GEM move update */
     zx279133_fttr_learn_sa(&eth, mac_a, 1024);
     zx279133_fttr_learn_sa(&eth, mac_b, 1025);
+    assert(fttr_ndev.priv.mac_count == 2);
     assert(zx279133_fttr_lookup_mac(&eth, mac_a) == 1024);
     assert(zx279133_fttr_lookup_mac(&eth, mac_b) == 1025);
     zx279133_fttr_learn_sa(&eth, mac_a, 1026);
+    assert(fttr_ndev.priv.mac_count == 2);
     assert(zx279133_fttr_lookup_mac(&eth, mac_a) == 1026);
 
-    /* 300s aging expiration */
+    /* 300s aging expiration decrements mac_count accurately */
     jiffies += (ZX279133_FTTR_MAC_AGE_SECS * HZ) + 1UL;
     assert(zx279133_fttr_lookup_mac(&eth, mac_a) == 0);
     assert(zx279133_fttr_lookup_mac(&eth, mac_b) == 0);
+    assert(fttr_ndev.priv.mac_count == 0);
 
     /* Forced 16-slot collision + oldest eviction test */
     force_collision = true;
@@ -386,6 +397,7 @@ int main(void)
         jiffies += 10UL;
         zx279133_fttr_learn_sa(&eth, m, (u16)(2000 + i));
     }
+    assert(fttr_ndev.priv.mac_count == ZX279133_FTTR_MAC_PROBE_MAX);
     /* Refresh entry #0 so entry #1 becomes the oldest */
     u8 m0[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0x00, 1 };
     u8 m1[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0x00, 2 };
@@ -394,6 +406,7 @@ int main(void)
     zx279133_fttr_learn_sa(&eth, m0, 2000);
     jiffies += 10UL;
     zx279133_fttr_learn_sa(&eth, m17, 2017);
+    assert(fttr_ndev.priv.mac_count == ZX279133_FTTR_MAC_PROBE_MAX);
     assert(zx279133_fttr_lookup_mac(&eth, m0) == 2000);
     assert(zx279133_fttr_lookup_mac(&eth, m1) == 0);    /* oldest evicted */
     assert(zx279133_fttr_lookup_mac(&eth, m17) == 2017);
