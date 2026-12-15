@@ -1,0 +1,1822 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! 统一多制式 OLT 编排引擎（`OltEngine`）与中文状态 JSON / CLI 子命令解析
+//!
+//! 职责：
+//! 1. 持有 `Box<dyn PonMacHal>` + `Box<dyn OmciTransport>` + `OmciMaster` + `MonitoringPolicy`，
+//!    按需驱动单/多 PON 口完整生命周期（零默认后台常驻线程）；
+//! 2. 完整打通 **GPON / GPON-Sym**、**XG-PON / XGS-PON**、**1G-EPON / 10G-EPON** 三大制式：
+//!    发现窗口 -> 无白名单即插即用识别 -> 测距/EqD 或 LLID 分配 -> BWmap/GATE 带宽授权 ->
+//!    三表放通 (`bind_alloc` / `bind_gem_ds` / `bind_gem_route`) -> G.988 OMCI 或 EPON CTC OAM
+//!    自动透明桥接下发 -> 周期光功率/偏置/温度轮询与告警 -> 断纤/掉电自动清理；
+//! 3. 提供干净中文 JSON 状态快照与 `status` / `onus` / `discover` / `mode` / `policy` /
+//!    `alarms` / `isolate` CLI 子命令解析执行入口。
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use crate::hal::{
+    ControlMsg, GemRoute, GrantEntry, OltError, OnuSerial, OnuState, PonFamily, PonMacHal,
+    RangingMeta, Result,
+};
+use crate::omci::{
+    AniGOpticalDiag, OmciFormat, OmciMaster, OmciTransport, ProvisionReport, UniKind, VlanTagMode,
+};
+use crate::policy::{
+    AlarmRecord, BusinessMode, MonitoringPolicy, OnuResourcePlan, OpticalHealthLevel, PolicyConfig,
+};
+
+/// GPON / XG-PON PLOAM 消息编号常量。
+pub mod ploam {
+    pub const GPON_ONU_BROADCAST: u8 = 0xFF;
+    pub const XGPON_ONU_BROADCAST: u16 = 0x03FF;
+
+    // Downstream PLOAMd
+    pub const DS_UPSTREAM_OVERHEAD: u8 = 0x01;
+    pub const DS_BURST_PROFILE: u8 = 0x01;
+    pub const DS_ASSIGN_ONU_ID: u8 = 0x03;
+    pub const DS_RANGING_TIME: u8 = 0x04;
+    pub const DS_DEACTIVATE_ONU_ID: u8 = 0x05;
+    pub const DS_ASSIGN_ALLOC_ID: u8 = 0x0A;
+    pub const DS_CONFIGURE_PORT_ID: u8 = 0x0E;
+    pub const DS_EXTENDED_BURST_LENGTH: u8 = 0x14;
+
+    // Upstream PLOAMu
+    pub const US_SERIAL_NUMBER_ONU: u8 = 0x01;
+    pub const US_XGPON_REGISTRATION: u8 = 0x02;
+    pub const US_DYING_GASP: u8 = 0x04;
+    pub const US_ACK: u8 = 0x09;
+    pub const US_XGPON_DYING_GASP: u8 = 0x12;
+
+    // RangingMeta::raw_status 告警状态位约定
+    pub const RAW_STATUS_LOS_BIT: u32 = 1 << 31;
+    pub const RAW_STATUS_DYING_GASP_BIT: u32 = 1 << 30;
+}
+
+/// EPON MPCP / CTC OAM 常量。
+pub mod epon_proto {
+    pub const MPCP_GATE: u16 = 0x0002;
+    pub const MPCP_REPORT: u16 = 0x0003;
+    pub const MPCP_REGISTER_REQ: u16 = 0x0004;
+    pub const MPCP_REGISTER: u16 = 0x0005;
+    pub const MPCP_REGISTER_ACK: u16 = 0x0006;
+    pub const LLID_DISCOVERY_BROADCAST: u16 = 0x7FFF;
+
+    // IEEE 802.3ah OAM Flags
+    pub const OAM_FLAG_LINK_FAULT: u16 = 0x0001;
+    pub const OAM_FLAG_DYING_GASP: u16 = 0x0002;
+
+    // China Telecom CTC Extended OAM Opcodes
+    pub const CTC_EXT_GET_REQ: u8 = 0x01;
+    pub const CTC_EXT_GET_RESP: u8 = 0x02;
+    pub const CTC_EXT_SET_REQ: u8 = 0x03;
+    pub const CTC_EXT_SET_RESP: u8 = 0x04;
+
+    // CTC Branch / Leaf
+    pub const CTC_BRANCH_STD: u8 = 0x07;
+    pub const CTC_BRANCH_EXT: u8 = 0xC7;
+    pub const CTC_LEAF_UNI_ADMIN: u16 = 0x0005;
+    pub const CTC_LEAF_OPTICAL_DDM: u16 = 0x0005;
+    pub const CTC_LEAF_VLAN_MODE: u16 = 0x0042;
+    pub const CTC_LEAF_PORT_ISOLATE: u16 = 0x0013;
+}
+
+/// BWmap / GATE 授权标志位（与底层 `hal::grant_flags` 位域严格对齐）。
+pub mod grant_flags {
+    pub const FIRST_OF_BURST: u16 = 1 << 0;
+    pub const LAST_OF_BURST: u16 = 1 << 1;
+    pub const PLOAM_EN: u16 = 1 << 2;
+    pub const FEC: u16 = 1 << 3;
+    pub const DBR_EN: u16 = 1 << 4;
+    pub const END_OF_FRAME: u16 = 1 << 12;
+    pub const END_OF_MAP: u16 = 1 << 13;
+}
+
+/// 单台从光猫运行时档案。
+#[derive(Debug, Clone)]
+pub struct OnuRecord {
+    pub onu_id: u16,
+    pub serial: OnuSerial,
+    pub serial_str: String,
+    pub vendor_oui: String,
+    pub epon_mac: Option<[u8; 6]>,
+    pub state: OnuState,
+    pub plan: OnuResourcePlan,
+    pub rtt_bits: u32,
+    pub eqd: u32,
+    pub ani_g_instance: u16,
+    pub tcont_instance: Option<u16>,
+    pub bridged_unis: Vec<(UniKind, u16)>,
+    pub unlocked_unis: Vec<(UniKind, u16)>,
+    pub ctc_vlan_applied: bool,
+    pub last_seen_secs: u64,
+    pub provision_steps: Vec<String>,
+}
+
+/// 单轮编排周期执行摘要。
+#[derive(Debug, Clone, Default)]
+pub struct TickSummary {
+    pub control_msgs_processed: usize,
+    pub newly_discovered: Vec<u16>,
+    pub newly_provisioned: Vec<u16>,
+    pub optical_polled: Vec<u16>,
+    pub offline_cleaned: Vec<u16>,
+    pub alarms_raised: Vec<AlarmRecord>,
+}
+
+/// CLI 子命令定义。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+    Status,
+    Onus,
+    Discover,
+    Mode {
+        target: Option<PonFamily>,
+    },
+    Policy {
+        mode: Option<BusinessMode>,
+        base_vlan: Option<u16>,
+        rate_limit_kbps: Option<u32>,
+    },
+    Alarms {
+        include_history: bool,
+    },
+    Isolate {
+        enable: Option<bool>,
+    },
+}
+
+/// 解析 CLI 子命令（`status` / `onus` / `discover` / `mode` / `policy` / `alarms` / `isolate`）。
+pub fn parse_cli_command(args: &[&str]) -> Result<CliCommand> {
+    if args.is_empty() {
+        return Ok(CliCommand::Status);
+    }
+    match args[0].trim().to_ascii_lowercase().as_str() {
+        "status" => Ok(CliCommand::Status),
+        "onus" | "onu" | "list" => Ok(CliCommand::Onus),
+        "discover" | "scan" => Ok(CliCommand::Discover),
+        "mode" => {
+            if args.len() == 1 || args[1].eq_ignore_ascii_case("status") {
+                Ok(CliCommand::Mode { target: None })
+            } else {
+                Ok(CliCommand::Mode {
+                    target: Some(parse_pon_family(args[1])?),
+                })
+            }
+        }
+        "policy" => {
+            let mut mode = None;
+            let mut base_vlan = None;
+            let mut rate_limit_kbps = None;
+            let mut idx = 1usize;
+            while idx < args.len() {
+                match args[idx] {
+                    "--vlan" => {
+                        let raw = args.get(idx + 1).ok_or_else(|| {
+                            OltError::InvalidArg("参数 --vlan 缺少 VLAN 编号".to_string())
+                        })?;
+                        let v = raw.parse::<u16>().map_err(|_| {
+                            OltError::InvalidArg(format!("无效 VLAN 编号: {}", raw))
+                        })?;
+                        base_vlan = Some(v);
+                        idx += 2;
+                    }
+                    "--rate-kbps" => {
+                        let raw = args.get(idx + 1).ok_or_else(|| {
+                            OltError::InvalidArg("参数 --rate-kbps 缺少限速数值".to_string())
+                        })?;
+                        let v = raw.parse::<u32>().map_err(|_| {
+                            OltError::InvalidArg(format!("无效限速数值: {}", raw))
+                        })?;
+                        rate_limit_kbps = Some(v);
+                        idx += 2;
+                    }
+                    "status" => {
+                        idx += 1;
+                    }
+                    tok => {
+                        mode = Some(BusinessMode::parse(tok)?);
+                        idx += 1;
+                    }
+                }
+            }
+            Ok(CliCommand::Policy {
+                mode,
+                base_vlan,
+                rate_limit_kbps,
+            })
+        }
+        "alarms" | "alarm" => {
+            let include_history = args[1..]
+                .iter()
+                .any(|a| *a == "--all" || a.eq_ignore_ascii_case("all"));
+            Ok(CliCommand::Alarms { include_history })
+        }
+        "isolate" => {
+            if args.len() == 1 || args[1].eq_ignore_ascii_case("status") {
+                Ok(CliCommand::Isolate { enable: None })
+            } else {
+                let enable = match args[1].to_ascii_lowercase().as_str() {
+                    "on" | "1" | "true" | "enable" | "开启" => true,
+                    "off" | "0" | "false" | "disable" | "关闭" => false,
+                    other => {
+                        return Err(OltError::InvalidArg(format!(
+                            "无效隔离参数 '{}'，可选: on / off / status",
+                            other
+                        )));
+                    }
+                };
+                Ok(CliCommand::Isolate {
+                    enable: Some(enable),
+                })
+            }
+        }
+        other => Err(OltError::InvalidArg(format!(
+            "未知子命令 '{}'，支持: status, onus, discover, mode, policy, alarms, isolate",
+            other
+        ))),
+    }
+}
+
+/// 统一多制式 OLT 编排引擎。
+pub struct OltEngine {
+    pon_port: u8,
+    hal: Box<dyn PonMacHal>,
+    omci_transport: Box<dyn OmciTransport>,
+    omci_master: OmciMaster,
+    policy: MonitoringPolicy,
+    initialized: bool,
+    laser_enabled: bool,
+    requested_mode: Option<PonFamily>,
+    onus: BTreeMap<u16, OnuRecord>,
+    serial_index: BTreeMap<[u8; 8], u16>,
+    next_onu_id: u16,
+    now_secs: u64,
+    last_optical_poll_secs: u64,
+    optical_poll_interval_secs: u64,
+}
+
+impl OltEngine {
+    pub fn new(
+        pon_port: u8,
+        hal: Box<dyn PonMacHal>,
+        omci_transport: Box<dyn OmciTransport>,
+        policy: MonitoringPolicy,
+    ) -> Self {
+        Self {
+            pon_port,
+            hal,
+            omci_transport,
+            omci_master: OmciMaster::new(),
+            policy,
+            initialized: false,
+            laser_enabled: false,
+            requested_mode: None,
+            onus: BTreeMap::new(),
+            serial_index: BTreeMap::new(),
+            next_onu_id: 1,
+            now_secs: 0,
+            last_optical_poll_secs: 0,
+            optical_poll_interval_secs: 30,
+        }
+    }
+
+    pub fn family(&self) -> PonFamily {
+        self.hal.family()
+    }
+
+    pub fn pon_port(&self) -> u8 {
+        self.pon_port
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    pub fn is_laser_enabled(&self) -> bool {
+        self.laser_enabled
+    }
+
+    pub fn policy(&self) -> &MonitoringPolicy {
+        &self.policy
+    }
+
+    pub fn policy_mut(&mut self) -> &mut MonitoringPolicy {
+        &mut self.policy
+    }
+
+    pub fn onus(&self) -> &BTreeMap<u16, OnuRecord> {
+        &self.onus
+    }
+
+    pub fn onu(&self, onu_id: u16) -> Option<&OnuRecord> {
+        self.onus.get(&onu_id)
+    }
+
+    pub fn set_optical_poll_interval(&mut self, secs: u64) {
+        self.optical_poll_interval_secs = secs.max(1);
+    }
+
+    pub fn advance_clock(&mut self, secs: u64) {
+        self.now_secs = self.now_secs.saturating_add(secs);
+    }
+
+    pub fn set_clock(&mut self, secs: u64) {
+        self.now_secs = secs;
+    }
+
+    /// 初始化 PON MAC 链路、下发内核客户端隔离策略、开启下行成帧与激光器。
+    pub fn start(&mut self, enable_laser: bool) -> Result<()> {
+        self.hal.init_link(self.pon_port)?;
+        self.policy.apply_isolation_sysfs()?;
+        self.hal
+            .set_tx_enable(self.pon_port, true, enable_laser)?;
+        self.initialized = true;
+        self.laser_enabled = enable_laser;
+        self.send_broadcast_overhead()?;
+        Ok(())
+    }
+
+    /// 安全关闭激光器并清空活跃内核 GEM 列表。
+    pub fn stop(&mut self) -> Result<()> {
+        self.hal.set_tx_enable(self.pon_port, false, false)?;
+        self.laser_enabled = false;
+        self.initialized = false;
+        let _ = self.policy.sync_active_gems(&[]);
+        Ok(())
+    }
+
+    /// 显式触发一轮发现窗口（向未注册光猫开放静默窗口 / MPCP 发现 GATE）。
+    pub fn trigger_discovery(&mut self) -> Result<()> {
+        if !self.initialized {
+            self.start(true)?;
+        }
+        self.send_broadcast_overhead()?;
+        self.hal.open_discovery_window(self.pon_port, None)?;
+        if matches!(self.family(), PonFamily::Epon1G | PonFamily::Epon10G) {
+            let disc_gate = ControlMsg::EponMpcp {
+                opcode: epon_proto::MPCP_GATE,
+                timestamp: (self.now_secs & 0xFFFF_FFFF) as u32,
+                llid: epon_proto::LLID_DISCOVERY_BROADCAST,
+                payload: vec![0x01, 0x00, 0x00, 0x04, 0x00],
+            };
+            self.hal.send_control(self.pon_port, &disc_gate, 1)?;
+        }
+        Ok(())
+    }
+
+    /// 执行一次非阻塞主编排循环：
+    /// 排空控制面队列 -> 完成测距/激活/三表放通/OMCI或CTC下发 -> 按需轮询光功率。
+    pub fn tick(&mut self, now_secs: u64) -> Result<TickSummary> {
+        self.now_secs = now_secs;
+        let mut summary = TickSummary::default();
+
+        // 限制单次循环最大处理消息数，防异常光猫洪泛饿死主循环
+        for _ in 0..64 {
+            let Some((msg, meta)) = self.hal.poll_control(self.pon_port)? else {
+                break;
+            };
+            summary.control_msgs_processed += 1;
+            self.handle_control_msg(msg, meta, &mut summary)?;
+        }
+
+        // 若到达光功率巡检周期，对所有已下发业务的在线光猫采集光功率/偏置/温度
+        if self.now_secs.saturating_sub(self.last_optical_poll_secs)
+            >= self.optical_poll_interval_secs
+        {
+            self.poll_optical_diagnostics(&mut summary)?;
+            self.last_optical_poll_secs = self.now_secs;
+        }
+
+        self.policy.refresh_isolate_drops();
+        Ok(summary)
+    }
+
+    /// 立即对所有已上线从光猫采集一轮光学诊断（ANI-G / CTC DDM）并执行光衰告警比对。
+    pub fn poll_optical_diagnostics(&mut self, summary: &mut TickSummary) -> Result<()> {
+        let family = self.family();
+        let targets: Vec<(u16, String, u16)> = self
+            .onus
+            .values()
+            .filter(|o| matches!(o.state, OnuState::Active | OnuState::OmciProvisioned))
+            .map(|o| (o.onu_id, o.serial_str.clone(), o.ani_g_instance))
+            .collect();
+
+        match family {
+            PonFamily::Gpon | PonFamily::GponSym | PonFamily::XgPon | PonFamily::XgsPon => {
+                for (onu_id, serial_str, ani_g_inst) in targets {
+                    if let Ok(diag) = self.omci_master.query_ani_g_diagnostics(
+                        self.omci_transport.as_ref(),
+                        family,
+                        onu_id,
+                        OmciFormat::Baseline,
+                        ani_g_inst,
+                    ) {
+                        let raised = self.policy.record_optical_sample(
+                            onu_id,
+                            &serial_str,
+                            diag,
+                            self.now_secs,
+                        );
+                        summary.optical_polled.push(onu_id);
+                        summary.alarms_raised.extend(raised);
+                    }
+                }
+            }
+            PonFamily::Epon1G | PonFamily::Epon10G => {
+                for (onu_id, _, _) in targets {
+                    let req = ControlMsg::EponCtcOam {
+                        llid: onu_id,
+                        flags: 0x0050,
+                        ext_opcode: epon_proto::CTC_EXT_GET_REQ,
+                        payload: vec![
+                            epon_proto::CTC_BRANCH_EXT,
+                            (epon_proto::CTC_LEAF_OPTICAL_DDM >> 8) as u8,
+                            (epon_proto::CTC_LEAF_OPTICAL_DDM & 0xFF) as u8,
+                        ],
+                    };
+                    self.hal.send_control(self.pon_port, &req, 1)?;
+                    summary.optical_polled.push(onu_id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 外部中断/告警检测器上报某从光猫断纤 (`LOS`)，触发告警与硬件表项清理。
+    pub fn report_los(&mut self, onu_id: u16) -> Result<Option<AlarmRecord>> {
+        let Some(serial_str) = self.onus.get(&onu_id).map(|o| o.serial_str.clone()) else {
+            return Ok(None);
+        };
+        let alarm = self.policy.record_los(onu_id, &serial_str, self.now_secs);
+        self.cleanup_offline_onu(onu_id, OnuState::Los)?;
+        Ok(Some(alarm))
+    }
+
+    /// 外部中断/告警检测器上报某从光猫掉电 (`Dying Gasp`)，触发告警与硬件表项清理。
+    pub fn report_dying_gasp(&mut self, onu_id: u16) -> Result<Option<AlarmRecord>> {
+        let Some(serial_str) = self.onus.get(&onu_id).map(|o| o.serial_str.clone()) else {
+            return Ok(None);
+        };
+        let alarm = self
+            .policy
+            .record_dying_gasp(onu_id, &serial_str, self.now_secs);
+        self.cleanup_offline_onu(onu_id, OnuState::DyingGasp)?;
+        Ok(Some(alarm))
+    }
+
+    /// 切换业务策略并自动联动内核 `fttr_client_isolate` + 重新规划活跃从光猫策略。
+    pub fn apply_policy_config(&mut self, config: PolicyConfig) -> Result<()> {
+        self.policy.set_config(config)?;
+        let family = self.family();
+        let ids: Vec<u16> = self.onus.keys().copied().collect();
+        for onu_id in ids {
+            let new_plan = self.policy.plan_onu_resources(family, onu_id)?;
+            let should_reprovision = if let Some(rec) = self.onus.get_mut(&onu_id) {
+                rec.plan = new_plan;
+                matches!(rec.state, OnuState::Active | OnuState::OmciProvisioned)
+            } else {
+                false
+            };
+            if should_reprovision {
+                self.reprogram_onu_policy(onu_id)?;
+            }
+        }
+        self.refresh_bwmap_and_gems()?;
+        Ok(())
+    }
+
+    /// 执行 CLI 子命令并返回干净中文 JSON 输出。
+    pub fn execute_cli(&mut self, args: &[&str]) -> Result<String> {
+        let cmd = parse_cli_command(args)?;
+        match cmd {
+            CliCommand::Status => Ok(self.status_json()),
+            CliCommand::Onus => Ok(self.onus_json()),
+            CliCommand::Discover => {
+                self.trigger_discovery()?;
+                let summary = self.tick(self.now_secs)?;
+                let mut j = JsonWriter::new();
+                j.begin_obj();
+                j.kv_str("操作", "触发光猫发现");
+                j.kv_str("结果", "已完成");
+                j.kv_str("当前制式", family_label_zh(self.family()));
+                j.kv_u64("已处理控制报文数", summary.control_msgs_processed as u64);
+                j.kv_u64("新发现从光猫数", summary.newly_discovered.len() as u64);
+                j.kv_u64("新完成下发数", summary.newly_provisioned.len() as u64);
+                j.kv_u64("当前在线从光猫数", self.online_onu_count() as u64);
+                j.end_obj();
+                Ok(j.finish())
+            }
+            CliCommand::Mode { target } => {
+                let mut switched_note = "当前运行制式查询成功";
+                if let Some(req) = target {
+                    self.requested_mode = Some(req);
+                    switched_note = if req == self.family() {
+                        "当前已运行在目标 PON 制式"
+                    } else {
+                        "已记录目标 PON 制式切换请求，需重启或重新初始化底层光口生效"
+                    };
+                }
+                let mut j = JsonWriter::new();
+                j.begin_obj();
+                j.kv_str("当前制式编码", family_code(self.family()));
+                j.kv_str("当前制式", family_label_zh(self.family()));
+                if let Some(req) = self.requested_mode {
+                    j.kv_str("目标制式编码", family_code(req));
+                    j.kv_str("目标制式", family_label_zh(req));
+                }
+                j.kv_str("说明", switched_note);
+                j.end_obj();
+                Ok(j.finish())
+            }
+            CliCommand::Policy {
+                mode,
+                base_vlan,
+                rate_limit_kbps,
+            } => {
+                if mode.is_some() || base_vlan.is_some() || rate_limit_kbps.is_some() {
+                    let mut cfg = match mode {
+                        Some(m) => PolicyConfig::from_mode(m),
+                        None => self.policy.config().clone(),
+                    };
+                    if let Some(v) = base_vlan {
+                        if !(2..=3900).contains(&v) {
+                            return Err(OltError::InvalidArg(format!(
+                                "起始隔离 VLAN 超出安全范围 (2..=3900): {}",
+                                v
+                            )));
+                        }
+                        cfg.surveillance_base_vlan = Some(v);
+                    }
+                    if let Some(r) = rate_limit_kbps {
+                        cfg.upstream_rate_limit_kbps = if r == 0 { None } else { Some(r) };
+                    }
+                    self.apply_policy_config(cfg)?;
+                }
+                Ok(self.policy_json())
+            }
+            CliCommand::Alarms { include_history } => Ok(self.alarms_json(include_history)),
+            CliCommand::Isolate { enable } => {
+                if let Some(en) = enable {
+                    self.policy.set_client_isolate(en)?;
+                }
+                let drops = self.policy.refresh_isolate_drops();
+                let mut j = JsonWriter::new();
+                j.begin_obj();
+                j.kv_bool("客户端横向隔离已启用", self.policy.client_isolate_enabled());
+                j.kv_bool(
+                    "内核态隔离状态",
+                    self.policy.kernel_client_isolate_state(),
+                );
+                j.kv_u64("已拦截横向帧数", drops);
+                j.kv_str(
+                    "说明",
+                    if self.policy.client_isolate_enabled() {
+                        "已开启室外摄像头横向隔离，阻断从光猫之间二层互访与广播风暴"
+                    } else {
+                        "已关闭客户端横向隔离，处于普通透传互通模式"
+                    },
+                );
+                j.end_obj();
+                Ok(j.finish())
+            }
+        }
+    }
+
+    /// 输出干净中文 OLT 全局状态 JSON 快照。
+    pub fn status_json(&self) -> String {
+        let mut j = JsonWriter::new();
+        j.begin_obj();
+        j.kv_str("制式编码", family_code(self.family()));
+        j.kv_str("制式名称", family_label_zh(self.family()));
+        j.kv_u64("光口号", u64::from(self.pon_port));
+        j.kv_bool("已初始化", self.initialized);
+        j.kv_bool("下行激光已开启", self.laser_enabled);
+        j.kv_bool("免厂商白名单", true);
+        j.kv_str("业务模式编码", self.policy.mode().as_code());
+        j.kv_str("业务模式", self.policy.mode().label_zh());
+        j.kv_bool("客户端横向隔离", self.policy.client_isolate_enabled());
+        j.kv_u64("已拦截横向帧数", self.policy.isolate_drops());
+        j.kv_u64("已登记从光猫总数", self.onus.len() as u64);
+        j.kv_u64("在线从光猫数", self.online_onu_count() as u64);
+        j.kv_u64(
+            "已完成桥接下发数",
+            self.onus
+                .values()
+                .filter(|o| matches!(o.state, OnuState::OmciProvisioned))
+                .count() as u64,
+        );
+        j.kv_u64("当前活跃告警数", self.policy.active_alarms().len() as u64);
+        j.end_obj();
+        j.finish()
+    }
+
+    /// 输出所有从光猫详情 JSON（干净中文键名与状态描述）。
+    pub fn onus_json(&self) -> String {
+        let mut j = JsonWriter::new();
+        j.begin_obj();
+        j.kv_str("制式名称", family_label_zh(self.family()));
+        j.kv_u64("总数", self.onus.len() as u64);
+        j.key("从光猫列表");
+        j.begin_arr();
+        for onu in self.onus.values() {
+            j.begin_obj();
+            j.kv_u64("编号", u64::from(onu.onu_id));
+            j.kv_str("序列号", &onu.serial_str);
+            j.kv_str("厂商识别码", &onu.vendor_oui);
+            j.kv_str("状态", onu_state_label_zh(&onu.state));
+            j.kv_u64("分配通道ID", u64::from(onu.plan.alloc_id));
+            j.kv_u64("业务GEM通道", u64::from(onu.plan.traffic_gem_id));
+            if let Some(vid) = onu.plan.isolated_vlan {
+                j.kv_u64("隔离VLAN", u64::from(vid));
+            }
+            j.kv_u64("测距RTT比特", u64::from(onu.rtt_bits));
+            j.kv_u64("均衡时延EqD", u64::from(onu.eqd));
+            j.kv_u64("已桥接网口数", onu.bridged_unis.len() as u64);
+            j.kv_u64("已解锁网口数", onu.unlocked_unis.len() as u64);
+            if let Some(opt) = self.policy.optical_state(onu.onu_id) {
+                j.kv_str("光链路健康", opt.health.label_zh());
+                if let Some(rx) = opt.rx_power_dbm {
+                    j.kv_f64("接收光功率dBm", rx);
+                }
+                if let Some(tx) = opt.tx_power_dbm {
+                    j.kv_f64("发射光功率dBm", tx);
+                }
+                if let Some(bias) = opt.bias_current_ma {
+                    j.kv_f64("偏置电流mA", bias);
+                }
+                if let Some(temp) = opt.temperature_c {
+                    j.kv_f64("模块温度C", temp);
+                }
+                if let Some(drift) = opt.rx_drift_db {
+                    j.kv_f64("相对基线光衰dB", drift);
+                }
+            } else {
+                j.kv_str("光链路健康", OpticalHealthLevel::Unknown.label_zh());
+            }
+            j.end_obj();
+        }
+        j.end_arr();
+        j.end_obj();
+        j.finish()
+    }
+
+    /// 输出策略配置 JSON。
+    pub fn policy_json(&self) -> String {
+        let cfg = self.policy.config();
+        let mut j = JsonWriter::new();
+        j.begin_obj();
+        j.kv_str("业务模式编码", cfg.mode.as_code());
+        j.kv_str("业务模式", cfg.mode.label_zh());
+        j.kv_bool("客户端横向隔离", cfg.client_isolate);
+        if let Some(v) = cfg.surveillance_base_vlan {
+            j.kv_u64("起始隔离VLAN", u64::from(v));
+        }
+        if let Some(rate) = cfg.upstream_rate_limit_kbps {
+            j.kv_u64("单终端上行限速kbps", u64::from(rate));
+        }
+        j.kv_u64("广播风暴阈值pps", u64::from(cfg.broadcast_storm_pps_limit));
+        j.kv_u64("单终端MAC学习上限", u64::from(cfg.mac_learning_depth));
+        j.kv_bool("防环保护", cfg.anti_loop_enabled);
+        j.end_obj();
+        j.finish()
+    }
+
+    /// 输出告警列表 JSON。
+    pub fn alarms_json(&self, include_history: bool) -> String {
+        let list: Vec<&AlarmRecord> = if include_history {
+            self.policy.all_alarms().iter().collect()
+        } else {
+            self.policy.active_alarms()
+        };
+        let mut j = JsonWriter::new();
+        j.begin_obj();
+        j.kv_bool("包含历史已恢复告警", include_history);
+        j.kv_u64("告警条数", list.len() as u64);
+        j.key("告警列表");
+        j.begin_arr();
+        for a in list {
+            j.begin_obj();
+            j.kv_u64("序号", a.id);
+            j.kv_u64("时间戳秒", a.timestamp_secs);
+            j.kv_u64("从光猫编号", u64::from(a.onu_id));
+            j.kv_str("序列号", &a.serial);
+            j.kv_str("类型编码", a.kind.as_code());
+            j.kv_str("类型", a.kind.label_zh());
+            j.kv_str("级别", a.severity.label_zh());
+            j.kv_bool("当前活跃", a.active);
+            j.kv_str("描述", &a.message_zh);
+            j.end_obj();
+        }
+        j.end_arr();
+        j.end_obj();
+        j.finish()
+    }
+
+    pub fn online_onu_count(&self) -> usize {
+        self.onus
+            .values()
+            .filter(|o| matches!(o.state, OnuState::Active | OnuState::OmciProvisioned))
+            .count()
+    }
+
+    fn send_broadcast_overhead(&self) -> Result<()> {
+        match self.family() {
+            PonFamily::Gpon | PonFamily::GponSym => {
+                let overhead = ControlMsg::GponPloam {
+                    onu_id: ploam::GPON_ONU_BROADCAST,
+                    msg_id: ploam::DS_UPSTREAM_OVERHEAD,
+                    data: [0x20, 0x05, 0x05, 0xAB, 0x59, 0x83, 0x20, 0x00, 0x00, 0x00],
+                };
+                self.hal.send_control(self.pon_port, &overhead, 1)?;
+                let ext_burst = ControlMsg::GponPloam {
+                    onu_id: ploam::GPON_ONU_BROADCAST,
+                    msg_id: ploam::DS_EXTENDED_BURST_LENGTH,
+                    data: [0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+                };
+                self.hal.send_control(self.pon_port, &ext_burst, 1)?;
+            }
+            PonFamily::XgPon | PonFamily::XgsPon => {
+                let mut body = [0u8; 36];
+                body[0] = 0x00; // Profile index 0, version 0
+                body[1] = 0x01; // FEC on
+                body[2] = 0x08; // Delimiter length
+                body[3..7].copy_from_slice(&[0xAB, 0x59, 0x83, 0x15]);
+                let burst_prof = ControlMsg::XgponPloam {
+                    onu_id: ploam::XGPON_ONU_BROADCAST,
+                    msg_type: ploam::DS_BURST_PROFILE,
+                    seq_no: 1,
+                    body,
+                    mic: [0u8; 8],
+                };
+                self.hal.send_control(self.pon_port, &burst_prof, 1)?;
+            }
+            PonFamily::Epon1G | PonFamily::Epon10G => {}
+        }
+        Ok(())
+    }
+
+    fn handle_control_msg(
+        &mut self,
+        msg: ControlMsg,
+        meta: RangingMeta,
+        summary: &mut TickSummary,
+    ) -> Result<()> {
+        // 先检查底层元信息携带的断纤 / 掉电标记
+        if let Some(target_onu) = meta.onu_id {
+            if (meta.raw_status & ploam::RAW_STATUS_LOS_BIT) != 0 {
+                if let Some(alarm) = self.report_los(target_onu)? {
+                    summary.offline_cleaned.push(target_onu);
+                    summary.alarms_raised.push(alarm);
+                }
+                return Ok(());
+            }
+            if (meta.raw_status & ploam::RAW_STATUS_DYING_GASP_BIT) != 0 {
+                if let Some(alarm) = self.report_dying_gasp(target_onu)? {
+                    summary.offline_cleaned.push(target_onu);
+                    summary.alarms_raised.push(alarm);
+                }
+                return Ok(());
+            }
+        }
+
+        match msg {
+            ControlMsg::GponPloam {
+                onu_id,
+                msg_id,
+                data,
+            } => self.handle_gpon_ploam(onu_id, msg_id, data, meta, summary),
+            ControlMsg::XgponPloam {
+                onu_id,
+                msg_type,
+                body,
+                ..
+            } => self.handle_xgpon_ploam(onu_id, msg_type, body, meta, summary),
+            ControlMsg::EponMpcp {
+                opcode,
+                timestamp,
+                llid,
+                payload,
+            } => self.handle_epon_mpcp(opcode, timestamp, llid, &payload, meta, summary),
+            ControlMsg::EponCtcOam {
+                llid,
+                flags,
+                ext_opcode,
+                payload,
+            } => self.handle_epon_ctc_oam(llid, flags, ext_opcode, &payload, summary),
+        }
+    }
+
+    fn handle_gpon_ploam(
+        &mut self,
+        onu_id: u8,
+        msg_id: u8,
+        data: [u8; 10],
+        meta: RangingMeta,
+        summary: &mut TickSummary,
+    ) -> Result<()> {
+        match msg_id {
+            ploam::US_SERIAL_NUMBER_ONU => {
+                let mut sn = [0u8; 8];
+                sn.copy_from_slice(&data[0..8]);
+                let is_ranging_resp = onu_id != ploam::GPON_ONU_BROADCAST
+                    && self
+                        .onus
+                        .get(&u16::from(onu_id))
+                        .map(|o| matches!(o.state, OnuState::Ranging | OnuState::Discovered))
+                        .unwrap_or(false);
+
+                if !is_ranging_resp {
+                    let assigned = self.register_or_reuse_onu(sn, None)?;
+                    summary.newly_discovered.push(assigned);
+
+                    // 发送 Assign_ONU-ID (repeat = 3)
+                    let mut assign_data = [0u8; 10];
+                    assign_data[0] = assigned as u8;
+                    assign_data[1..9].copy_from_slice(&sn);
+                    let assign = ControlMsg::GponPloam {
+                        onu_id: ploam::GPON_ONU_BROADCAST,
+                        msg_id: ploam::DS_ASSIGN_ONU_ID,
+                        data: assign_data,
+                    };
+                    self.hal.send_control(self.pon_port, &assign, 3)?;
+
+                    // 开放定向测距窗口
+                    if let Some(rec) = self.onus.get_mut(&assigned) {
+                        rec.state = OnuState::Ranging;
+                        rec.last_seen_secs = self.now_secs;
+                    }
+                    self.hal
+                        .open_discovery_window(self.pon_port, Some(assigned))?;
+                } else {
+                    let assigned = u16::from(onu_id);
+                    let eqd = compute_effective_eqd(&meta, self.family());
+                    self.activate_gpon_onu(assigned, meta.rtt_bits, eqd, summary)?;
+                }
+            }
+            ploam::US_DYING_GASP => {
+                let target = u16::from(onu_id);
+                if let Some(alarm) = self.report_dying_gasp(target)? {
+                    summary.offline_cleaned.push(target);
+                    summary.alarms_raised.push(alarm);
+                }
+            }
+            ploam::US_ACK => {
+                if let Some(rec) = self.onus.get_mut(&u16::from(onu_id)) {
+                    rec.last_seen_secs = self.now_secs;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn activate_gpon_onu(
+        &mut self,
+        onu_id: u16,
+        rtt_bits: u32,
+        eqd: u32,
+        summary: &mut TickSummary,
+    ) -> Result<()> {
+        let plan = self
+            .onus
+            .get(&onu_id)
+            .ok_or_else(|| OltError::Protocol(format!("未知 GPON ONU {}", onu_id)))?
+            .plan;
+
+        // 1. 下发 Ranging_Time (msg_id = 0x04, repeat = 3)
+        let mut rt_data = [0u8; 10];
+        rt_data[0] = 0x01;
+        rt_data[1..5].copy_from_slice(&eqd.to_be_bytes());
+        self.hal.send_control(
+            self.pon_port,
+            &ControlMsg::GponPloam {
+                onu_id: onu_id as u8,
+                msg_id: ploam::DS_RANGING_TIME,
+                data: rt_data,
+            },
+            3,
+        )?;
+
+        // 2. 下发 Configure_Port-ID (OMCI GEM = onu_id)
+        let mut cfg_port = [0u8; 10];
+        cfg_port[0] = 0x01; // Activate
+        cfg_port[1] = (plan.omci_gem_id >> 4) as u8;
+        cfg_port[2] = ((plan.omci_gem_id & 0x0F) << 4) as u8;
+        self.hal.send_control(
+            self.pon_port,
+            &ControlMsg::GponPloam {
+                onu_id: onu_id as u8,
+                msg_id: ploam::DS_CONFIGURE_PORT_ID,
+                data: cfg_port,
+            },
+            1,
+        )?;
+
+        // 3. 下发 Assign_Alloc-ID (业务 T-CONT Alloc-ID)
+        let mut alloc_data = [0u8; 10];
+        alloc_data[0] = (plan.alloc_id >> 4) as u8;
+        alloc_data[1] = ((plan.alloc_id & 0x0F) << 4) as u8;
+        alloc_data[2] = 0x01; // GEM payload
+        self.hal.send_control(
+            self.pon_port,
+            &ControlMsg::GponPloam {
+                onu_id: onu_id as u8,
+                msg_id: ploam::DS_ASSIGN_ALLOC_ID,
+                data: alloc_data,
+            },
+            1,
+        )?;
+
+        self.enable_onu_tables_and_provision_omci(onu_id, rtt_bits, eqd, summary)
+    }
+
+    fn handle_xgpon_ploam(
+        &mut self,
+        onu_id: u16,
+        msg_type: u8,
+        body: [u8; 36],
+        meta: RangingMeta,
+        summary: &mut TickSummary,
+    ) -> Result<()> {
+        match msg_type {
+            ploam::US_SERIAL_NUMBER_ONU => {
+                let mut sn = [0u8; 8];
+                sn.copy_from_slice(&body[0..8]);
+                let is_ranging_resp = onu_id != ploam::XGPON_ONU_BROADCAST
+                    && self
+                        .onus
+                        .get(&onu_id)
+                        .map(|o| matches!(o.state, OnuState::Ranging | OnuState::Discovered))
+                        .unwrap_or(false);
+
+                if !is_ranging_resp {
+                    let assigned = self.register_or_reuse_onu(sn, None)?;
+                    summary.newly_discovered.push(assigned);
+
+                    let mut assign_body = [0u8; 36];
+                    assign_body[0..2].copy_from_slice(&assigned.to_be_bytes());
+                    assign_body[2..10].copy_from_slice(&sn);
+                    let assign = ControlMsg::XgponPloam {
+                        onu_id: ploam::XGPON_ONU_BROADCAST,
+                        msg_type: ploam::DS_ASSIGN_ONU_ID,
+                        seq_no: 1,
+                        body: assign_body,
+                        mic: [0u8; 8],
+                    };
+                    self.hal.send_control(self.pon_port, &assign, 3)?;
+
+                    if let Some(rec) = self.onus.get_mut(&assigned) {
+                        rec.state = OnuState::Ranging;
+                        rec.last_seen_secs = self.now_secs;
+                    }
+                    self.hal
+                        .open_discovery_window(self.pon_port, Some(assigned))?;
+                } else {
+                    let eqd = compute_effective_eqd(&meta, self.family());
+                    self.activate_xgpon_onu(onu_id, meta.rtt_bits, eqd, summary)?;
+                }
+            }
+            ploam::US_XGPON_REGISTRATION | ploam::US_ACK => {
+                if let Some(rec) = self.onus.get_mut(&onu_id) {
+                    rec.last_seen_secs = self.now_secs;
+                }
+            }
+            ploam::US_DYING_GASP | ploam::US_XGPON_DYING_GASP => {
+                if let Some(alarm) = self.report_dying_gasp(onu_id)? {
+                    summary.offline_cleaned.push(onu_id);
+                    summary.alarms_raised.push(alarm);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn activate_xgpon_onu(
+        &mut self,
+        onu_id: u16,
+        rtt_bits: u32,
+        eqd: u32,
+        summary: &mut TickSummary,
+    ) -> Result<()> {
+        let plan = self
+            .onus
+            .get(&onu_id)
+            .ok_or_else(|| OltError::Protocol(format!("未知 XG(S)-PON ONU {}", onu_id)))?
+            .plan;
+
+        // 1. 48B Ranging_Time
+        let mut rt_body = [0u8; 36];
+        rt_body[0] = 0x01;
+        rt_body[1..5].copy_from_slice(&eqd.to_be_bytes());
+        self.hal.send_control(
+            self.pon_port,
+            &ControlMsg::XgponPloam {
+                onu_id,
+                msg_type: ploam::DS_RANGING_TIME,
+                seq_no: 2,
+                body: rt_body,
+                mic: [0u8; 8],
+            },
+            3,
+        )?;
+
+        // 2. 48B Assign_Alloc-ID
+        let mut alloc_body = [0u8; 36];
+        alloc_body[0..2].copy_from_slice(&plan.alloc_id.to_be_bytes());
+        alloc_body[2] = 0x01;
+        self.hal.send_control(
+            self.pon_port,
+            &ControlMsg::XgponPloam {
+                onu_id,
+                msg_type: ploam::DS_ASSIGN_ALLOC_ID,
+                seq_no: 3,
+                body: alloc_body,
+                mic: [0u8; 8],
+            },
+            1,
+        )?;
+
+        self.enable_onu_tables_and_provision_omci(onu_id, rtt_bits, eqd, summary)
+    }
+
+    /// 通用 GPON / XG(S)-PON 激活后三表放通 + BWmap 刷新 + G.988 OMCI 自动透明桥接下发。
+    fn enable_onu_tables_and_provision_omci(
+        &mut self,
+        onu_id: u16,
+        rtt_bits: u32,
+        eqd: u32,
+        summary: &mut TickSummary,
+    ) -> Result<()> {
+        let family = self.family();
+        let (plan, serial_str) = {
+            let rec = self
+                .onus
+                .get_mut(&onu_id)
+                .ok_or_else(|| OltError::Protocol(format!("未知 ONU {}", onu_id)))?;
+            rec.rtt_bits = rtt_bits;
+            rec.eqd = eqd;
+            rec.state = OnuState::Active;
+            rec.last_seen_secs = self.now_secs;
+            (rec.plan, rec.serial_str.clone())
+        };
+
+        // 放通三大硬件表：
+        // 1) 上行 T-CONT -> ONU-ID（默认 OMCI T-CONT 与业务 T-CONT）
+        self.hal.bind_alloc(self.pon_port, onu_id, onu_id, true)?;
+        self.hal
+            .bind_alloc(self.pon_port, plan.alloc_id, onu_id, true)?;
+        // 2) 下行 GEM -> ONU-ID（明文默认 aes_en=false）
+        self.hal
+            .bind_gem_ds(self.pon_port, plan.omci_gem_id, onu_id, false)?;
+        self.hal
+            .bind_gem_ds(self.pon_port, plan.traffic_gem_id, onu_id, false)?;
+        // 3) 上行 GEM 路由：OMCI -> 0x0701, 业务 -> 0x0702
+        self.hal
+            .bind_gem_route(self.pon_port, plan.omci_gem_id, GemRoute::Omci)?;
+        self.hal
+            .bind_gem_route(self.pon_port, plan.traffic_gem_id, GemRoute::EthData)?;
+
+        self.policy.clear_link_alarms_on_recovery(onu_id);
+        self.refresh_bwmap_and_gems()?;
+
+        // 执行免白名单即插即用 G.988 OMCI 透明桥接建链
+        let report = self.omci_master.provision_transparent_bridge(
+            self.omci_transport.as_ref(),
+            family,
+            onu_id,
+            plan.bridge_spec,
+        )?;
+        self.apply_omci_report(onu_id, &serial_str, report, summary);
+        summary.newly_provisioned.push(onu_id);
+        Ok(())
+    }
+
+    fn apply_omci_report(
+        &mut self,
+        onu_id: u16,
+        serial_str: &str,
+        report: ProvisionReport,
+        summary: &mut TickSummary,
+    ) {
+        if let Some(rec) = self.onus.get_mut(&onu_id) {
+            rec.state = OnuState::OmciProvisioned;
+            rec.tcont_instance = Some(report.bound_tcont_instance);
+            rec.bridged_unis = report.bridged_unis;
+            rec.unlocked_unis = report.unlocked_unis;
+            rec.provision_steps = report.steps_executed;
+            if let Some(diag) = report.optical_diag {
+                rec.ani_g_instance = diag.ani_g_instance;
+            }
+        }
+        if let Some(diag) = report.optical_diag {
+            let raised = self
+                .policy
+                .record_optical_sample(onu_id, serial_str, diag, self.now_secs);
+            summary.optical_polled.push(onu_id);
+            summary.alarms_raised.extend(raised);
+        }
+    }
+
+    fn handle_epon_mpcp(
+        &mut self,
+        opcode: u16,
+        timestamp: u32,
+        llid: u16,
+        payload: &[u8],
+        meta: RangingMeta,
+        summary: &mut TickSummary,
+    ) -> Result<()> {
+        match opcode {
+            epon_proto::MPCP_REGISTER_REQ => {
+                let mut mac = [0u8; 6];
+                if payload.len() >= 6 {
+                    mac.copy_from_slice(&payload[0..6]);
+                }
+                let sn = synthesize_epon_serial(mac, payload);
+                let assigned_llid = self.register_or_reuse_onu(sn, Some(mac))?;
+                summary.newly_discovered.push(assigned_llid);
+
+                if let Some(rec) = self.onus.get_mut(&assigned_llid) {
+                    rec.state = OnuState::Ranging;
+                    rec.rtt_bits = meta.rtt_bits;
+                    rec.last_seen_secs = self.now_secs;
+                }
+
+                // 下发 MPCP REGISTER 分配单播 LLID
+                let mut reg_payload = Vec::with_capacity(10);
+                reg_payload.extend_from_slice(&assigned_llid.to_be_bytes());
+                reg_payload.extend_from_slice(&mac);
+                reg_payload.push(0x01); // Flag = Register
+                let reg_msg = ControlMsg::EponMpcp {
+                    opcode: epon_proto::MPCP_REGISTER,
+                    timestamp,
+                    llid: assigned_llid,
+                    payload: reg_payload,
+                };
+                self.hal.send_control(self.pon_port, &reg_msg, 1)?;
+
+                // 立即发首帧单播 GATE 以便 ONU 回送 REGISTER_ACK
+                let gate = ControlMsg::EponMpcp {
+                    opcode: epon_proto::MPCP_GATE,
+                    timestamp: timestamp.wrapping_add(16),
+                    llid: assigned_llid,
+                    payload: vec![0x01, 0x00, 0x00, 0x04, 0x00],
+                };
+                self.hal.send_control(self.pon_port, &gate, 1)?;
+            }
+            epon_proto::MPCP_REGISTER_ACK => {
+                let Some(plan) = self.onus.get(&llid).map(|o| o.plan) else {
+                    return Ok(());
+                };
+                if let Some(rec) = self.onus.get_mut(&llid) {
+                    rec.state = OnuState::Active;
+                    rec.rtt_bits = meta.rtt_bits;
+                    rec.eqd = meta.eqd;
+                    rec.last_seen_secs = self.now_secs;
+                }
+
+                // 放通 EPON LLID 与数据面通道
+                self.hal.bind_alloc(self.pon_port, llid, llid, true)?;
+                self.hal
+                    .bind_gem_ds(self.pon_port, plan.traffic_gem_id, llid, false)?;
+                self.hal.bind_gem_route(
+                    self.pon_port,
+                    plan.traffic_gem_id,
+                    GemRoute::EthData,
+                )?;
+                self.policy.clear_link_alarms_on_recovery(llid);
+                self.refresh_bwmap_and_gems()?;
+
+                // 下发 CTC OAM 透明桥接/隔离策略 + 光模块 DDM 查询
+                self.send_epon_ctc_provisioning(llid, plan)?;
+            }
+            epon_proto::MPCP_REPORT => {
+                if let Some(rec) = self.onus.get_mut(&llid) {
+                    rec.last_seen_secs = self.now_secs;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn send_epon_ctc_provisioning(&self, llid: u16, plan: OnuResourcePlan) -> Result<()> {
+        // 1. CTC Set: UNI VLAN 模式（0x00=透明透传, 0x01=PVID 打标）
+        let mut vlan_payload = vec![
+            epon_proto::CTC_BRANCH_EXT,
+            (epon_proto::CTC_LEAF_VLAN_MODE >> 8) as u8,
+            (epon_proto::CTC_LEAF_VLAN_MODE & 0xFF) as u8,
+        ];
+        match plan.bridge_spec.vlan_mode {
+            VlanTagMode::Transparent => {
+                vlan_payload.push(0x01); // len=1
+                vlan_payload.push(0x00); // Transparent
+            }
+            VlanTagMode::TagPvid { vlan_id, pbit } => {
+                let tci: u16 = ((u16::from(pbit) & 0x07) << 13) | (vlan_id & 0x0FFF);
+                vlan_payload.push(0x05); // len=5 (mode + TPID + TCI)
+                vlan_payload.push(0x01); // Tag mode
+                vlan_payload.extend_from_slice(&0x8100u16.to_be_bytes());
+                vlan_payload.extend_from_slice(&tci.to_be_bytes());
+            }
+        }
+        self.hal.send_control(
+            self.pon_port,
+            &ControlMsg::EponCtcOam {
+                llid,
+                flags: 0x0050,
+                ext_opcode: epon_proto::CTC_EXT_SET_REQ,
+                payload: vlan_payload,
+            },
+            1,
+        )?;
+
+        // 2. CTC Set: 解锁以太网 UNI 接口（admin_state = 1 解锁）
+        self.hal.send_control(
+            self.pon_port,
+            &ControlMsg::EponCtcOam {
+                llid,
+                flags: 0x0050,
+                ext_opcode: epon_proto::CTC_EXT_SET_REQ,
+                payload: vec![
+                    epon_proto::CTC_BRANCH_STD,
+                    (epon_proto::CTC_LEAF_UNI_ADMIN >> 8) as u8,
+                    (epon_proto::CTC_LEAF_UNI_ADMIN & 0xFF) as u8,
+                    0x01,
+                    0x01,
+                ],
+            },
+            1,
+        )?;
+
+        // 3. 若处于监控隔离模式，下发 CTC 端口防环/隔离属性
+        if self.policy.client_isolate_enabled() {
+            self.hal.send_control(
+                self.pon_port,
+                &ControlMsg::EponCtcOam {
+                    llid,
+                    flags: 0x0050,
+                    ext_opcode: epon_proto::CTC_EXT_SET_REQ,
+                    payload: vec![
+                        epon_proto::CTC_BRANCH_EXT,
+                        (epon_proto::CTC_LEAF_PORT_ISOLATE >> 8) as u8,
+                        (epon_proto::CTC_LEAF_PORT_ISOLATE & 0xFF) as u8,
+                        0x01,
+                        0x01,
+                    ],
+                },
+                1,
+            )?;
+        }
+
+        // 4. CTC Get: 请求光模块 DDM (0xC7 / 0x0005)
+        self.hal.send_control(
+            self.pon_port,
+            &ControlMsg::EponCtcOam {
+                llid,
+                flags: 0x0050,
+                ext_opcode: epon_proto::CTC_EXT_GET_REQ,
+                payload: vec![
+                    epon_proto::CTC_BRANCH_EXT,
+                    (epon_proto::CTC_LEAF_OPTICAL_DDM >> 8) as u8,
+                    (epon_proto::CTC_LEAF_OPTICAL_DDM & 0xFF) as u8,
+                ],
+            },
+            1,
+        )?;
+        Ok(())
+    }
+
+    fn handle_epon_ctc_oam(
+        &mut self,
+        llid: u16,
+        flags: u16,
+        ext_opcode: u8,
+        payload: &[u8],
+        summary: &mut TickSummary,
+    ) -> Result<()> {
+        if (flags & epon_proto::OAM_FLAG_DYING_GASP) != 0 {
+            if let Some(alarm) = self.report_dying_gasp(llid)? {
+                summary.offline_cleaned.push(llid);
+                summary.alarms_raised.push(alarm);
+            }
+            return Ok(());
+        }
+        if (flags & epon_proto::OAM_FLAG_LINK_FAULT) != 0 {
+            if let Some(alarm) = self.report_los(llid)? {
+                summary.offline_cleaned.push(llid);
+                summary.alarms_raised.push(alarm);
+            }
+            return Ok(());
+        }
+
+        match ext_opcode {
+            epon_proto::CTC_EXT_SET_RESP => {
+                // payload: [branch, leaf_hi, leaf_lo, status(0x80=OK)]
+                if payload.len() >= 4 && payload[3] == 0x80 {
+                    let branch = payload[0];
+                    let leaf = u16::from_be_bytes([payload[1], payload[2]]);
+                    let mut became_provisioned = false;
+                    if let Some(rec) = self.onus.get_mut(&llid) {
+                        rec.last_seen_secs = self.now_secs;
+                        if branch == epon_proto::CTC_BRANCH_EXT
+                            && leaf == epon_proto::CTC_LEAF_VLAN_MODE
+                        {
+                            rec.ctc_vlan_applied = true;
+                            rec.provision_steps
+                                .push("EPON CTC VLAN 透明桥接策略下发成功".to_string());
+                        }
+                        if branch == epon_proto::CTC_BRANCH_STD
+                            && leaf == epon_proto::CTC_LEAF_UNI_ADMIN
+                        {
+                            if rec.bridged_unis.is_empty() {
+                                rec.bridged_unis.push((UniKind::PptpEth, 0x0001));
+                            }
+                            if rec.unlocked_unis.is_empty() {
+                                rec.unlocked_unis.push((UniKind::PptpEth, 0x0001));
+                            }
+                            rec.provision_steps
+                                .push("EPON CTC UNI 端口解锁成功".to_string());
+                        }
+                        if rec.ctc_vlan_applied
+                            && !rec.unlocked_unis.is_empty()
+                            && !matches!(rec.state, OnuState::OmciProvisioned)
+                        {
+                            rec.state = OnuState::OmciProvisioned;
+                            became_provisioned = true;
+                        }
+                    }
+                    if became_provisioned {
+                        summary.newly_provisioned.push(llid);
+                    }
+                }
+            }
+            epon_proto::CTC_EXT_GET_RESP => {
+                // 解析 CTC 0xC7/0x0005 光模块 DDM 10 字节载荷：
+                // [branch(0xC7), leaf_hi(0x00), leaf_lo(0x05), width(10),
+                //  temp_i16(1/256 C), vcc_u16(0.1 mV), bias_u16(2 uA),
+                //  tx_u16(0.1 uW), rx_u16(0.1 uW)]
+                if payload.len() >= 14
+                    && payload[0] == epon_proto::CTC_BRANCH_EXT
+                    && u16::from_be_bytes([payload[1], payload[2]])
+                        == epon_proto::CTC_LEAF_OPTICAL_DDM
+                {
+                    let d = &payload[4..14];
+                    let temp_c = f64::from(i16::from_be_bytes([d[0], d[1]])) / 256.0;
+                    let vcc_v = f64::from(u16::from_be_bytes([d[2], d[3]])) * 0.0001;
+                    let bias_ma = f64::from(u16::from_be_bytes([d[4], d[5]])) * 0.002;
+                    let tx_mw = f64::from(u16::from_be_bytes([d[6], d[7]])) * 0.0001;
+                    let rx_mw = f64::from(u16::from_be_bytes([d[8], d[9]])) * 0.0001;
+                    let tx_dbm = if tx_mw > 0.0 {
+                        Some(10.0 * tx_mw.log10())
+                    } else {
+                        None
+                    };
+                    let rx_dbm = if rx_mw > 0.0 {
+                        Some(10.0 * rx_mw.log10())
+                    } else {
+                        None
+                    };
+                    let diag = AniGOpticalDiag {
+                        ani_g_instance: 0x0001,
+                        rx_power_dbm: rx_dbm,
+                        tx_power_dbm: tx_dbm,
+                        bias_current_ma: Some(bias_ma),
+                        temperature_c: Some(temp_c),
+                        voltage_v: Some(vcc_v),
+                    };
+                    if let Some(serial_str) = self.onus.get(&llid).map(|o| o.serial_str.clone()) {
+                        let raised = self.policy.record_optical_sample(
+                            llid,
+                            &serial_str,
+                            diag,
+                            self.now_secs,
+                        );
+                        summary.optical_polled.push(llid);
+                        summary.alarms_raised.extend(raised);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 登记任意品牌从光猫（零厂商 OUI/SN 白名单过滤！）；若该序列号曾在线则复用原 ONU-ID。
+    fn register_or_reuse_onu(
+        &mut self,
+        serial_bytes: [u8; 8],
+        epon_mac: Option<[u8; 6]>,
+    ) -> Result<u16> {
+        let family = self.family();
+        if let Some(&existing_id) = self.serial_index.get(&serial_bytes) {
+            let plan = self.policy.plan_onu_resources(family, existing_id)?;
+            if let Some(rec) = self.onus.get_mut(&existing_id) {
+                rec.state = OnuState::Discovered;
+                rec.plan = plan;
+                rec.epon_mac = epon_mac.or(rec.epon_mac);
+                rec.last_seen_secs = self.now_secs;
+            }
+            return Ok(existing_id);
+        }
+
+        let max_id: u16 = match family {
+            PonFamily::Gpon | PonFamily::GponSym => 127,
+            PonFamily::XgPon | PonFamily::XgsPon => 1020,
+            PonFamily::Epon1G | PonFamily::Epon10G => 255,
+        };
+
+        let mut candidate = self.next_onu_id;
+        let mut attempts = 0u16;
+        while self.onus.contains_key(&candidate) {
+            candidate = if candidate >= max_id { 1 } else { candidate + 1 };
+            attempts += 1;
+            if attempts > max_id {
+                return Err(OltError::Protocol("从光猫编号池已满".to_string()));
+            }
+        }
+        self.next_onu_id = if candidate >= max_id { 1 } else { candidate + 1 };
+
+        let plan = self.policy.plan_onu_resources(family, candidate)?;
+        let vendor_oui = format_vendor_oui(&serial_bytes);
+        let serial_str = format_serial_string(&serial_bytes);
+
+        self.onus.insert(
+            candidate,
+            OnuRecord {
+                onu_id: candidate,
+                serial: OnuSerial(serial_bytes),
+                serial_str,
+                vendor_oui,
+                epon_mac,
+                state: OnuState::Discovered,
+                plan,
+                rtt_bits: 0,
+                eqd: 0,
+                ani_g_instance: 0x8001,
+                tcont_instance: None,
+                bridged_unis: Vec::new(),
+                unlocked_unis: Vec::new(),
+                ctc_vlan_applied: false,
+                last_seen_secs: self.now_secs,
+                provision_steps: Vec::new(),
+            },
+        );
+        self.serial_index.insert(serial_bytes, candidate);
+        Ok(candidate)
+    }
+
+    fn reprogram_onu_policy(&mut self, onu_id: u16) -> Result<()> {
+        let family = self.family();
+        let Some((plan, serial_str)) = self
+            .onus
+            .get(&onu_id)
+            .map(|o| (o.plan, o.serial_str.clone()))
+        else {
+            return Ok(());
+        };
+        match family {
+            PonFamily::Gpon | PonFamily::GponSym | PonFamily::XgPon | PonFamily::XgsPon => {
+                let mut dummy = TickSummary::default();
+                let report = self.omci_master.provision_transparent_bridge(
+                    self.omci_transport.as_ref(),
+                    family,
+                    onu_id,
+                    plan.bridge_spec,
+                )?;
+                self.apply_omci_report(onu_id, &serial_str, report, &mut dummy);
+            }
+            PonFamily::Epon1G | PonFamily::Epon10G => {
+                self.send_epon_ctc_provisioning(onu_id, plan)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 掉线清理：撤回硬件 Alloc/GEM 路由表、刷新 BWmap 与内核 `fttr_gem_list`。
+    fn cleanup_offline_onu(&mut self, onu_id: u16, offline_state: OnuState) -> Result<()> {
+        let Some(plan) = self.onus.get(&onu_id).map(|o| o.plan) else {
+            return Ok(());
+        };
+        if let Some(rec) = self.onus.get_mut(&onu_id) {
+            rec.state = offline_state;
+            rec.last_seen_secs = self.now_secs;
+        }
+        let family = self.family();
+        if !matches!(family, PonFamily::Epon1G | PonFamily::Epon10G) {
+            let _ = self.hal.bind_alloc(self.pon_port, onu_id, onu_id, false);
+            let _ = self
+                .hal
+                .bind_gem_route(self.pon_port, plan.omci_gem_id, GemRoute::Drop);
+        }
+        let _ = self
+            .hal
+            .bind_alloc(self.pon_port, plan.alloc_id, onu_id, false);
+        let _ = self
+            .hal
+            .bind_gem_route(self.pon_port, plan.traffic_gem_id, GemRoute::Drop);
+
+        self.refresh_bwmap_and_gems()?;
+        Ok(())
+    }
+
+    /// 按所有在线从光猫重算并下发 BWmap/GATE 授权表，同时同步活跃 GEM 至内核 `fttr_gem_list`。
+    fn refresh_bwmap_and_gems(&self) -> Result<()> {
+        let family = self.family();
+        let active_onus: Vec<&OnuRecord> = self
+            .onus
+            .values()
+            .filter(|o| matches!(o.state, OnuState::Active | OnuState::OmciProvisioned))
+            .collect();
+
+        let mut grants = Vec::new();
+        let mut active_gems = Vec::new();
+        let mut cursor: u32 = 128; // 留出帧头保护间隔
+        let guard_gap: u32 = 64;
+
+        let default_data_grant: u32 = match family {
+            PonFamily::Gpon => 1024,
+            PonFamily::GponSym | PonFamily::XgPon => 2048,
+            PonFamily::XgsPon => 4096,
+            PonFamily::Epon1G => 1024,
+            PonFamily::Epon10G => 4096,
+        };
+        let data_grant = self.policy.grant_size_bytes(family, default_data_grant);
+
+        for onu in &active_onus {
+            active_gems.push(onu.plan.traffic_gem_id);
+
+            match family {
+                PonFamily::Gpon | PonFamily::GponSym | PonFamily::XgPon | PonFamily::XgsPon => {
+                    // 默认 OMCI / PLOAM 授权
+                    let omci_size = 192u32;
+                    grants.push(GrantEntry {
+                        alloc_or_llid: onu.onu_id,
+                        start_time: cursor,
+                        grant_size: omci_size,
+                        flags: grant_flags::FIRST_OF_BURST
+                            | grant_flags::PLOAM_EN
+                            | grant_flags::DBR_EN,
+                    });
+                    cursor = cursor.saturating_add(omci_size + 16);
+
+                    // 业务 T-CONT 数据授权
+                    grants.push(GrantEntry {
+                        alloc_or_llid: onu.plan.alloc_id,
+                        start_time: cursor,
+                        grant_size: data_grant,
+                        flags: grant_flags::LAST_OF_BURST | grant_flags::DBR_EN,
+                    });
+                    cursor = cursor.saturating_add(data_grant + guard_gap);
+                }
+                PonFamily::Epon1G | PonFamily::Epon10G => {
+                    grants.push(GrantEntry {
+                        alloc_or_llid: onu.onu_id,
+                        start_time: cursor,
+                        grant_size: data_grant,
+                        flags: grant_flags::FIRST_OF_BURST | grant_flags::LAST_OF_BURST,
+                    });
+                    cursor = cursor.saturating_add(data_grant + guard_gap);
+                }
+            }
+        }
+
+        if let Some(last) = grants.last_mut() {
+            last.flags |= grant_flags::END_OF_FRAME | grant_flags::END_OF_MAP;
+        }
+        self.hal.program_bwmap(self.pon_port, &grants)?;
+        let _ = self.policy.sync_active_gems(&active_gems);
+        Ok(())
+    }
+}
+
+fn compute_effective_eqd(meta: &RangingMeta, family: PonFamily) -> u32 {
+    if meta.eqd > 0 {
+        return meta.eqd;
+    }
+    let frame_bits: u32 = match family {
+        PonFamily::Gpon => 19_440 * 8,
+        PonFamily::GponSym | PonFamily::XgPon => 38_880 * 8,
+        PonFamily::XgsPon => 155_520 * 8,
+        PonFamily::Epon1G | PonFamily::Epon10G => 0,
+    };
+    if frame_bits == 0 {
+        return 0;
+    }
+    let target_eqd = frame_bits.saturating_mul(2);
+    target_eqd.saturating_sub(meta.rtt_bits)
+}
+
+fn synthesize_epon_serial(mac: [u8; 6], payload: &[u8]) -> [u8; 8] {
+    // 若 REGISTER_REQ 扩展载荷携带 4 字节 ASCII 厂商标识（仿真或扩展 OAM），优先拼装便于统一展示；
+    // 否则按 [b'E', b'P', mac[0..6]] 生成唯一 8 字节标识，绝不做任何 OUI 白名单过滤。
+    if payload.len() >= 10
+        && payload[6..10]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric())
+    {
+        return [
+            payload[6],
+            payload[7],
+            payload[8],
+            payload[9],
+            mac[2],
+            mac[3],
+            mac[4],
+            mac[5],
+        ];
+    }
+    [b'E', b'P', mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]]
+}
+
+pub fn format_vendor_oui(sn: &[u8; 8]) -> String {
+    if sn[0..4].iter().all(|&b| b.is_ascii_graphic()) {
+        String::from_utf8_lossy(&sn[0..4]).into_owned()
+    } else {
+        format!("{:02X}{:02X}{:02X}{:02X}", sn[0], sn[1], sn[2], sn[3])
+    }
+}
+
+pub fn format_serial_string(sn: &[u8; 8]) -> String {
+    let oui = format_vendor_oui(sn);
+    format!(
+        "{}{:02X}{:02X}{:02X}{:02X}",
+        oui, sn[4], sn[5], sn[6], sn[7]
+    )
+}
+
+pub fn parse_pon_family(s: &str) -> Result<PonFamily> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "gpon" => Ok(PonFamily::Gpon),
+        "gpon-sym" | "gponsym" | "gpon_sym" => Ok(PonFamily::GponSym),
+        "xgpon" | "xg-pon" => Ok(PonFamily::XgPon),
+        "xgspon" | "xgs-pon" => Ok(PonFamily::XgsPon),
+        "epon" | "1g-epon" | "epon1g" => Ok(PonFamily::Epon1G),
+        "10gepon" | "10g-epon" | "epon10g" => Ok(PonFamily::Epon10G),
+        other => Err(OltError::InvalidArg(format!(
+            "不支持的 PON 制式 '{}'，可选: gpon, gpon-sym, xgpon, xgspon, epon, 10gepon",
+            other
+        ))),
+    }
+}
+
+pub fn family_code(f: PonFamily) -> &'static str {
+    match f {
+        PonFamily::Gpon => "gpon",
+        PonFamily::GponSym => "gpon-sym",
+        PonFamily::XgPon => "xgpon",
+        PonFamily::XgsPon => "xgspon",
+        PonFamily::Epon1G => "epon1g",
+        PonFamily::Epon10G => "epon10g",
+    }
+}
+
+pub fn family_label_zh(f: PonFamily) -> &'static str {
+    match f {
+        PonFamily::Gpon => "GPON（2.5G下行 / 1.25G上行）",
+        PonFamily::GponSym => "对称 GPON（2.5G下行 / 2.5G上行）",
+        PonFamily::XgPon => "XG-PON（10G下行 / 2.5G上行）",
+        PonFamily::XgsPon => "XGS-PON（10G下行 / 10G上行）",
+        PonFamily::Epon1G => "1G-EPON（千兆对称）",
+        PonFamily::Epon10G => "10G-EPON（万兆光接入）",
+    }
+}
+
+pub fn onu_state_label_zh(s: &OnuState) -> &'static str {
+    match s {
+        OnuState::Offline => "离线",
+        OnuState::Discovered => "已发现",
+        OnuState::Ranging => "测距中",
+        OnuState::Active => "光路已激活",
+        OnuState::OmciProvisioned => "桥接业务已下发",
+        OnuState::Los => "光路断纤（LOS）",
+        OnuState::DyingGasp => "远端掉电（Dying Gasp）",
+    }
+}
+
+/// 格式化 `OltError` 为干净中文说明。
+pub fn format_olt_error_zh(err: &OltError) -> String {
+    match err {
+        OltError::Io(m) => format!("系统输入输出错误: {}", m),
+        OltError::Bus(m) => format!("总线通信异常: {}", m),
+        OltError::Timeout(m) => format!("操作超时: {}", m),
+        OltError::SafetyInterlock(m) => format!("光功率安全联锁拦截: {}", m),
+        OltError::Protocol(m) => format!("协议交互异常: {}", m),
+        OltError::InvalidArg(m) => format!("参数无效: {}", m),
+    }
+}
+
+/// 零外部依赖纯 Rust JSON 构造器（RFC 8259 转义）。
+struct JsonWriter {
+    buf: String,
+    need_comma: Vec<bool>,
+}
+
+impl JsonWriter {
+    fn new() -> Self {
+        Self {
+            buf: String::with_capacity(256),
+            need_comma: Vec::new(),
+        }
+    }
+
+    fn before_value(&mut self) {
+        if let Some(flag) = self.need_comma.last_mut() {
+            if *flag {
+                self.buf.push(',');
+            } else {
+                *flag = true;
+            }
+        }
+    }
+
+    fn begin_obj(&mut self) {
+        self.before_value();
+        self.buf.push('{');
+        self.need_comma.push(false);
+    }
+
+    fn end_obj(&mut self) {
+        self.need_comma.pop();
+        self.buf.push('}');
+    }
+
+    fn begin_arr(&mut self) {
+        self.before_value();
+        self.buf.push('[');
+        self.need_comma.push(false);
+    }
+
+    fn end_arr(&mut self) {
+        self.need_comma.pop();
+        self.buf.push(']');
+    }
+
+    fn key(&mut self, k: &str) {
+        self.before_value();
+        self.write_escaped_str(k);
+        self.buf.push(':');
+        if let Some(flag) = self.need_comma.last_mut() {
+            *flag = false;
+        }
+    }
+
+    fn kv_str(&mut self, k: &str, v: &str) {
+        self.key(k);
+        self.write_escaped_str(v);
+        if let Some(flag) = self.need_comma.last_mut() {
+            *flag = true;
+        }
+    }
+
+    fn kv_u64(&mut self, k: &str, v: u64) {
+        self.key(k);
+        let _ = write!(self.buf, "{}", v);
+        if let Some(flag) = self.need_comma.last_mut() {
+            *flag = true;
+        }
+    }
+
+    fn kv_f64(&mut self, k: &str, v: f64) {
+        self.key(k);
+        if v.is_finite() {
+            let _ = write!(self.buf, "{:.2}", v);
+        } else {
+            self.buf.push_str("null");
+        }
+        if let Some(flag) = self.need_comma.last_mut() {
+            *flag = true;
+        }
+    }
+
+    fn kv_bool(&mut self, k: &str, v: bool) {
+        self.key(k);
+        self.buf.push_str(if v { "true" } else { "false" });
+        if let Some(flag) = self.need_comma.last_mut() {
+            *flag = true;
+        }
+    }
+
+    fn write_escaped_str(&mut self, s: &str) {
+        self.buf.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => self.buf.push_str("\\\""),
+                '\\' => self.buf.push_str("\\\\"),
+                '\n' => self.buf.push_str("\\n"),
+                '\r' => self.buf.push_str("\\r"),
+                '\t' => self.buf.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    let _ = write!(self.buf, "\\u{:04x}", c as u32);
+                }
+                c => self.buf.push(c),
+            }
+        }
+        self.buf.push('"');
+    }
+
+    fn finish(self) -> String {
+        self.buf
+    }
+}

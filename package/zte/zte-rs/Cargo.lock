@@ -35,6 +35,7 @@ dependencies = [
  "zwrt-fw",
  "zwrt-init",
  "zwrt-netd",
+ "zwrt-olt",
  "zwrt-sandbox",
  "zwrt-sysupgrade",
  "zwrt-txcfg",
@@ -184,6 +185,10 @@ version = "2.0.1"
 dependencies = [
  "zte-sys",
 ]
+
+[[package]]
+name = "zwrt-olt"
+version = "2.0.1"
 
 [[package]]
 name = "zwrt-sandbox"
