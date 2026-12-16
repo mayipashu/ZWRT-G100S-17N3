@@ -62,6 +62,7 @@ test "$FAIL" != driver
     source = init.read_text().replace("/usr/sbin/zte-pon-mgr", "./helper")
     source = source.replace("/usr/sbin/zte-ponctl", "./bootctl").replace("/dev/zte-pon", "/dev/null")
     source = source.replace("/var/run", "./run").replace("/sys/class/net/", "./net/")
+    source = source.replace("/tmp/sysinfo/board_name", "./board").replace("/usr/sbin/zte-pon-calibrate", "./calibrate")
     source += """
 procd_add_config_trigger() { echo "trigger $*"; }
 procd_add_reload_trigger() { echo "fallback $*"; }
@@ -87,4 +88,13 @@ start_service
                                          env=dict(os.environ, ZTE_PON_ALREADY_APPLIED=str(int(installed))))
         assert result.strip() == ("trigger config.change pon ./helper apply" if installed else "fallback pon")
         assert (work / "bootcalls").read_text() == "apply\n"
+    # On N6, a stale or failed state cannot authorize starting the daemon.
+    (work / "board").write_text("zte,g100p-17n6\n")
+    (work / "run/zte-pon-calib.state").write_text("calib_status=failed\n")
+    (work / "calibrate").write_text("#!/bin/sh\nexit 1\n")
+    (work / "calibrate").chmod(0o700)
+    (work / "init").write_text(source.replace("service_triggers\nstart_service", "logger() { :; }\nstart_service"))
+    failure = subprocess.run(["sh", "init"], cwd=work, capture_output=True)
+    assert failure.returncode == 1 and (work / "bootcalls").read_text() == "apply\nstop\n"
+    print("PASS: N6 initial calibration failure prevents daemon startup")
     print("PASS: failed PON stop/apply results, single procd trigger, normal and already-applied startup")

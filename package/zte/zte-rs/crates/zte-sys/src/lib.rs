@@ -4,6 +4,7 @@
 
 pub mod json;
 pub mod libc_ffi;
+pub mod pon;
 pub mod sysfs;
 pub mod uapi_npu;
 pub mod uapi_pon;

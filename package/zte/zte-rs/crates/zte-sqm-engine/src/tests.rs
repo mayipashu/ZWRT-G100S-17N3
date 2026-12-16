@@ -1480,3 +1480,150 @@ fn test_real_shipped_custom_oaf_cfg_utf8_no_panic() {
     assert!(built_active.cmd_text.contains("8211"));
     assert!(built_active.cmd_text.contains("emby.lan"));
 }
+
+#[test]
+fn n6_selects_only_exact_mode_and_crc_across_factory_copies() {
+    use crate::pon_calibrate::sources::{find_bin_in_mounts, CalibMount};
+    let root = TempDirGuard::new("n6-profiles");
+    let mounts: Vec<_> = ["parameter tags", "usercfg"]
+        .into_iter()
+        .map(|part| {
+            let dir = root.path().join(part);
+            fs::create_dir_all(&dir).unwrap();
+            CalibMount {
+                dir,
+                part_idx: "test".into(),
+                part_name: part.into(),
+                mounted: false,
+            }
+        })
+        .collect();
+    let make_blob = |label: &str| {
+        let mut bytes = vec![0; 1024];
+        bytes[0x28..0x2f].copy_from_slice(b"GN28L96");
+        bytes[0x30..0x30 + label.len()].copy_from_slice(label.as_bytes());
+        bytes.extend_from_slice(&crc32_ieee(&bytes).to_le_bytes());
+        bytes
+    };
+    let modes = [
+        ("10g-epon", "bob_GN28L96_epons.bin", "XESPON"),
+        ("xgspon", "bob_GN28L96_gpons.bin", "XGSPON"),
+        ("xgpon", "bob_GN28L96_gpon.bin", "XGPON"),
+    ];
+    for (_, file, label) in modes {
+        fs::write(mounts[0].dir.join(file), make_blob(label)).unwrap();
+    }
+    fs::write(mounts[0].dir.join("bob.bin"), make_blob("XGPON")).unwrap();
+    for (raw, file, label) in modes {
+        let mode = pon_mode_from_str(raw);
+        let primary = mounts[0].dir.join(file);
+        let backup = mounts[1].dir.join(file);
+        assert_eq!(
+            find_bin_in_mounts(&mounts, mode, true).unwrap().src_path,
+            primary
+        );
+        fs::remove_file(&primary).unwrap();
+        assert!(find_bin_in_mounts(&mounts, mode, true).is_none());
+        fs::write(&primary, make_blob("")).unwrap();
+        assert!(find_bin_in_mounts(&mounts, mode, true).is_none());
+        fs::write(&primary, &make_blob(label)[..1024]).unwrap();
+        assert!(find_bin_in_mounts(&mounts, mode, true).is_none());
+        let wrong = if label == "XGPON" { "XGSPON" } else { "XGPON" };
+        fs::write(&primary, make_blob(wrong)).unwrap();
+        assert!(find_bin_in_mounts(&mounts, mode, true).is_none());
+        let mut corrupt = make_blob(label);
+        corrupt[648] ^= 1;
+        fs::write(&primary, corrupt).unwrap();
+        assert!(find_bin_in_mounts(&mounts, mode, true).is_none());
+        fs::write(&backup, make_blob(label)).unwrap();
+        assert_eq!(
+            find_bin_in_mounts(&mounts, mode, true).unwrap().src_path,
+            backup
+        );
+    }
+    for raw in ["epon", "10gepon_asym", "gpon"] {
+        assert!(find_bin_in_mounts(&mounts, pon_mode_from_str(raw), true).is_none());
+    }
+}
+
+#[test]
+fn calibration_state_preserves_canonical_requested_mode() {
+    use crate::pon_calibrate::sources::write_calib_state_file;
+    let root = TempDirGuard::new("n6-state");
+    fs::create_dir_all(root.path().join("var/run")).unwrap();
+    for mode in [
+        "10gepon_asym",
+        "10gepon_sym",
+        "epon",
+        "gpon",
+        "xgpon",
+        "xgspon",
+    ] {
+        write_calib_state_file(
+            Some(root.path()),
+            pon_mode_from_str(mode),
+            "applied",
+            "GN28L96",
+            "bin",
+            "mock",
+            "usercfg",
+            "test",
+            0,
+            854,
+            &[0; 4],
+            &[0; 10],
+            false,
+        );
+        let state = fs::read_to_string(root.path().join("var/run/zte-pon-calib.state")).unwrap();
+        assert!(state
+            .lines()
+            .any(|l| l == format!("calib_requested_mode={mode}")));
+    }
+}
+
+#[test]
+fn optical_bus_selection_excludes_gpio_expanders_and_fttr() {
+    let root = TempDirGuard::new("optical");
+    let dir = root.path().join("sys/bus/i2c/devices");
+    for (i, name) in [(2, "i2c-gpio"), (1, "14f04000.i2c"), (4, "pca9535")] {
+        let bus = dir.join(format!("i2c-{i}"));
+        fs::create_dir_all(&bus).unwrap();
+        fs::write(bus.join("name"), name).unwrap();
+    }
+    assert_eq!(find_pon_i2c_bus(Some(root.path())), None);
+    fs::create_dir_all(dir.join("i2c-0")).unwrap();
+    fs::write(dir.join("i2c-0/name"), "14f04000.i2c").unwrap();
+    assert_eq!(find_pon_i2c_bus(Some(root.path())), None);
+    fs::write(dir.join("i2c-0/name"), "14f03000.i2c").unwrap();
+    assert_eq!(find_pon_i2c_bus(Some(root.path())), Some(0));
+    fs::create_dir_all(dir.join("0-0021")).unwrap();
+    assert_eq!(find_pon_i2c_bus(Some(root.path())), None);
+}
+
+#[test]
+fn gn28l96_wrong_or_missing_chip_id_never_programs_luts_even_with_force() {
+    let mut blob = vec![0; 1024];
+    let crc = crc32_ieee(&blob);
+    blob.extend_from_slice(&crc.to_le_bytes());
+    for id in [*b"GN28L95", *b"GN28L97", [0; 7]] {
+        let mut chip = MockBosaChip::new(true);
+        chip.pages.entry(0xff).or_insert([0; 128])[..7].copy_from_slice(&id);
+        assert!(program_gn28l96_bin(&mut chip, &blob, crc, true).is_err());
+        assert!(!chip.write_log.is_empty());
+        assert!(chip
+            .write_log
+            .iter()
+            .all(|&(a, _, r, _)| a == BOSA_I2C_ADDR_A2 && r == 0x7f));
+        assert_eq!(chip.page, 0);
+    }
+}
+
+#[test]
+fn invalid_crc_rejected_before_even_selecting_an_i2c_page() {
+    let mut chip = MockBosaChip::new(false);
+    chip.pages.entry(0xff).or_insert([0; 128])[..7].copy_from_slice(b"GN28L96");
+    for len in [0, 1024, 1028] {
+        assert!(program_gn28l96_bin(&mut chip, &vec![0; len], 0, true).is_err());
+        assert!(chip.write_log.is_empty());
+    }
+}

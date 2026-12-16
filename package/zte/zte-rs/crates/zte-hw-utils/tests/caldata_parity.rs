@@ -390,3 +390,37 @@ fn test_cli_arg_parsing_and_end_to_end_files() {
     let _ = std::fs::remove_file(&out_p);
     let _ = std::fs::remove_file(&e4k_p);
 }
+
+#[test]
+fn mt7993_uses_complete_jffs2_prefix_only() {
+    let mut bytes = vec![0x42; 8192];
+    bytes[..2].copy_from_slice(&[0x93, 0x79]);
+    assert!(is_mtk_eeprom_magic(&bytes));
+    assert!(extract_caldata_from_buffer(&bytes, "caldata", || None).is_none());
+    for size in [7679, 7680, 8192] {
+        let mut img = vec![0xff; 4096];
+        push_jffs2_dirent(&mut img, 1, 7, "caldata");
+        push_jffs2_inode(
+            &mut img,
+            7,
+            1,
+            size,
+            0,
+            size,
+            JFFS2_COMPR_NONE,
+            &bytes[..size as usize],
+        );
+        let result = extract_caldata_from_buffer(&img, "caldata", || None);
+        if size < 7680 {
+            assert!(result.is_none());
+        } else {
+            let (buf, kind, _) = result.unwrap();
+            assert_eq!(kind, ExtractKind::Jffs2);
+            assert_eq!(buf, &bytes[..size as usize]);
+            assert_eq!(
+                zte_hw_utils::caldata::eeprom::mt76_eeprom_len(&buf),
+                Some(7680)
+            );
+        }
+    }
+}

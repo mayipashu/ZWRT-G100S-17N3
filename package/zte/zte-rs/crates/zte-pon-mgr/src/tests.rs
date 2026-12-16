@@ -29,7 +29,8 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = unsafe { libc_ffi::getpid() };
-        let path = std::env::temp_dir().join(format!("zte-pon-mgr-test-{tag}-{pid}-{id}"));
+        // Keep temporary AF_UNIX addresses below Darwin's 104-byte limit.
+        let path = std::env::temp_dir().join(format!("pm-{pid}-{id}-{}", &tag[..tag.len().min(5)]));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp test dir");
         Self { path }
@@ -1136,4 +1137,146 @@ fn test_events_with_unix_socket() {
     let (rc, stdout, stderr) = dispatch(&ctx, &args(&["zte-pon-mgr", "events"]), true);
     assert_eq!(rc, 0, "stderr: {stderr}");
     assert!(stdout.contains("events --after 0"));
+}
+
+#[test]
+fn n6_preserves_symmetric_modes_even_before_first_calibration() {
+    use crate::hardware::{clamp_supported_pon_mode, has_symmetric_10g_optics, needs_calibration};
+    let td = TempDir::new("n6-modes");
+    let ctx = td.ctx();
+    let uci = UciStore::new(&ctx);
+    assert!(!has_symmetric_10g_optics(&ctx, &uci));
+    td.write("/var/run/zte-pon-calib.state", b"calib_chip=GN28L96\n");
+    assert!(has_symmetric_10g_optics(&ctx, &uci));
+    td.write("/var/run/zte-pon-calib.state", b"");
+    td.write(
+        "/proc/device-tree/compatible",
+        b"zte,g100p-17n6\0zte,zx279133\0",
+    );
+    assert!(has_symmetric_10g_optics(&ctx, &uci));
+    for (alias, expected) in [
+        ("10g-epon", "10gepon_sym"),
+        ("4", "10gepon_sym"),
+        ("xgs-pon", "xgspon"),
+    ] {
+        assert_eq!(clamp_supported_pon_mode(&ctx, &uci, alias), expected);
+    }
+    for mode in [
+        "epon",
+        "10gepon_asym",
+        "10gepon_sym",
+        "gpon",
+        "xgpon",
+        "xgspon",
+    ] {
+        let state = format!("calib_status=applied\ncalib_chip=GN28L96\ncalib_format=bin\ncalib_requested_mode={mode}\n");
+        for requested in [
+            "epon",
+            "10gepon_asym",
+            "10gepon_sym",
+            "gpon",
+            "xgpon",
+            "xgspon",
+        ] {
+            assert_eq!(
+                needs_calibration(&state, requested, true),
+                mode != requested
+            );
+        }
+        assert!(needs_calibration(
+            &state.replace("applied", "failed"),
+            mode,
+            true
+        ));
+        assert!(needs_calibration(
+            &state.replace("GN28L96", "GN28L95"),
+            mode,
+            true
+        ));
+    }
+}
+
+#[test]
+fn sync_factory_never_persists_device_id_or_overwrites_uci() {
+    use crate::hardware::sync_factory_defaults;
+    let td = TempDir::new("factory-sn");
+    let ctx = td.ctx();
+    let mut uci = UciStore::new(&ctx);
+    td.write("/tmp/zte-pon-factory", b"factory_sn=TEST123456789ABCD\n");
+    let err = sync_factory_defaults(&ctx, &mut uci, false).unwrap_err();
+    assert!(err.contains("光猫管理 -> 光猫配置 -> 基础接入与认证"));
+    assert!(err.contains("12") && err.contains("16") && !err.contains("TEST"));
+    assert_eq!(uci.get("pon.main.serial_number"), None);
+    td.write(
+        "/tmp/zte-pon-factory",
+        b"factory_sn=TEST123456789ABCD\nfactory_vendor_id=MOCK\nfactory_vssn=89ABCDEF\n",
+    );
+    sync_factory_defaults(&ctx, &mut uci, false).unwrap();
+    assert_eq!(
+        uci.get("pon.main.serial_number").as_deref(),
+        Some("MOCK89ABCDEF")
+    );
+    td.write("/tmp/zte-pon-factory", b"factory_sn_invalid=1\n");
+    sync_factory_defaults(&ctx, &mut uci, false).unwrap();
+    assert_eq!(
+        uci.get("pon.main.serial_number").as_deref(),
+        Some("MOCK89ABCDEF")
+    );
+}
+
+#[test]
+fn n6_apply_forces_mode_change_and_stops_on_missing_calibration() {
+    let td = TempDir::new("n6-apply");
+    let ctx = td.ctx();
+    td.write("/dev/zte-pon", b"");
+    td.write(
+        "/proc/device-tree/compatible",
+        b"zte,g100p-17n6\0zte,zx279133\0",
+    );
+    td.write(
+        "/etc/config/pon",
+        b"config pon 'main'\n option mode 'xgspon'\n option enabled '1'\n",
+    );
+    td.write(
+        "/var/run/zte-pon-calib.state",
+        b"calib_status=applied\ncalib_chip=GN28L96\ncalib_format=bin\ncalib_requested_mode=xgpon\n",
+    );
+    let stop = td.path.join("stop");
+    let flags = td.path.join("flags");
+    td.write_exec(
+        "/usr/sbin/zte-ponctl",
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in stop) echo stop > '{}' ;; esac\nexit 0\n",
+            stop.display()
+        ),
+    );
+    td.write_exec(
+        "/usr/sbin/zte-pon-calibrate",
+        &format!("#!/bin/sh\necho \"$*\" > '{}'\nexit 1\n", flags.display()),
+    );
+    let (rc, _, err) = dispatch(&ctx, &args(&["zte-pon-mgr", "apply"]), true);
+    assert_ne!(rc, 0);
+    assert!(err.contains("xgspon"), "{err}");
+    assert_eq!(fs::read_to_string(&flags).unwrap().trim(), "--force");
+    assert!(stop.exists());
+    assert_eq!(
+        UciStore::new(&ctx).get("pon.main.mode").as_deref(),
+        Some("xgspon")
+    );
+}
+
+#[test]
+fn n6_rejects_unsupported_mode_without_rewriting_uci() {
+    let td = TempDir::new("n6-no-profile");
+    let ctx = td.ctx();
+    td.write("/dev/zte-pon", b"");
+    td.write("/proc/device-tree/compatible", b"zte,g100p-17n6\0zte,zx279133\0");
+    for mode in ["gpon", "10gepon_asym", "epon"] {
+        let config = format!("config pon 'main'\n option mode '{mode}'\n option enabled '1'\n");
+        td.write("/etc/config/pon", config.as_bytes());
+        let (rc, _, err) = dispatch(&ctx, &args(&["zte-pon-mgr", "apply"]), true);
+        assert_ne!(rc, 0);
+        assert!(err.contains("校准数据"), "{err}");
+        assert_eq!(UciStore::new(&ctx).get("pon.main.mode").as_deref(), Some(mode));
+    }
 }

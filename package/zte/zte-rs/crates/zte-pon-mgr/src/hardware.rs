@@ -114,7 +114,14 @@ pub fn has_dual_bob_optics(ctx: &SysCtx) -> bool {
         .unwrap_or(false)
 }
 
+fn is_n6(ctx: &SysCtx) -> bool {
+    zte_sys::pon::is_n6(&ctx.resolve("/proc/device-tree/compatible"))
+}
+
 pub fn has_symmetric_10g_optics(ctx: &SysCtx, uci: &UciStore<'_>) -> bool {
+    if is_n6(ctx) {
+        return true;
+    }
     if uci.get("pon.main.symmetric_10g").as_deref() == Some("1") {
         return true;
     }
@@ -142,6 +149,9 @@ pub fn detect_supported_pon_modes(ctx: &SysCtx, uci: &UciStore<'_>) -> Vec<&'sta
                 return parsed;
             }
         }
+    }
+    if is_n6(ctx) {
+        return vec!["xgpon", "xgspon", "10gepon_sym"];
     }
     let dual = has_dual_bob_optics(ctx);
     let sym10g = has_symmetric_10g_optics(ctx, uci);
@@ -230,8 +240,16 @@ pub fn sync_factory_defaults(
     refresh: bool,
 ) -> Result<FactoryVars, String> {
     let vars = load_factory_vars(ctx, refresh);
-    if vars.sn.is_empty() {
-        return Err("factory parameter partition unavailable".to_string());
+    let cur_sn = uci.get("pon.main.serial_number").unwrap_or_default();
+    if !cur_sn.is_empty() && !zte_sys::pon::valid_sn(&cur_sn) {
+        return Err(zte_sys::pon::SN_DIAGNOSTIC.to_string());
+    }
+    if cur_sn.is_empty() && vars.sn.is_empty() {
+        return Err(if vars.invalid_sn {
+            zte_sys::pon::SN_DIAGNOSTIC.to_string()
+        } else {
+            "factory parameter partition unavailable".to_string()
+        });
     }
 
     uci.ensure_pkg_file("pon");
@@ -241,7 +259,6 @@ pub fn sync_factory_defaults(
         changed = true;
     }
 
-    let cur_sn = uci.get("pon.main.serial_number").unwrap_or_default();
     // Only fill empty hardware identity fields when explicitly requested via sync-factory;
     // NEVER backfill factory RegID/LOID and NEVER overwrite LuCI-configured values.
     let eff_sn = if cur_sn.is_empty() {
@@ -419,6 +436,34 @@ pub fn stop_pon(ctx: &SysCtx, pon_dev: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn needs_calibration(state: &str, want_mode: &str, n6: bool) -> bool {
+    let field = |key| parse_kv_file_first(state, key);
+    if state.is_empty()
+        || matches!(
+            field("calib_status").as_deref(),
+            Some("failed" | "missing" | "i2c_unavailable")
+        )
+    {
+        return true;
+    }
+    if n6
+        && (field("calib_chip").as_deref() != Some("GN28L96")
+            || !matches!(
+                field("calib_status").as_deref(),
+                Some("applied" | "already_calibrated")
+            ))
+    {
+        return true;
+    }
+    if field("calib_format").as_deref() != Some("bin") {
+        return n6;
+    }
+    field("calib_requested_mode")
+        .as_deref()
+        .and_then(parse_known_pon_mode)
+        != Some(want_mode)
+}
+
 pub fn apply_pon(
     ctx: &SysCtx,
     uci: &mut UciStore<'_>,
@@ -464,6 +509,16 @@ pub fn apply_pon(
         return Ok(());
     }
 
+    let explicit_sn = uci.get("pon.main.serial_number").unwrap_or_default();
+    if !explicit_sn.is_empty() && !zte_sys::pon::valid_sn(&explicit_sn) {
+        return Err(zte_sys::pon::SN_DIAGNOSTIC.to_string());
+    }
+    if explicit_sn.is_empty()
+        && ctx.read_text(FACTORY_CACHE).is_some_and(|s| parse_factory_cache(&s).invalid_sn)
+    {
+        ctx.logger(Some("daemon.warn"), zte_sys::pon::SN_DIAGNOSTIC);
+    }
+
     if !wait_for_driver(ctx) {
         return Err("/dev/zte-pon is not available".to_string());
     }
@@ -483,6 +538,9 @@ pub fn apply_pon(
         clamp_supported_pon_mode(ctx, uci, "xgpon")
     } else if is_pon_mode_supported(ctx, uci, &raw_mode) {
         normalize_pon_mode_name(&raw_mode)
+    } else if is_n6(ctx) {
+        // A different PON mode would select a different factory LUT.
+        return Err("当前光模块没有该制式的校准数据，请选择 XG-PON、XGS-PON 或对称 10G-EPON。".to_string());
     } else {
         let clamped = clamp_supported_pon_mode(ctx, uci, &raw_mode);
         ctx.logger(
@@ -532,31 +590,16 @@ pub fn apply_pon(
     }
 
     let cal_bin = ctx.resolve(PON_CALIBRATE_BIN);
-    if auto_cal == "1" && SysCtx::is_executable_path(&cal_bin) {
-        if !ctx.is_nonempty_file(CALIB_STATE) {
-            let _ = ctx.run_quiet(&cal_bin, &[], &[]);
-        } else if let Some(calib) = ctx.read_text(CALIB_STATE) {
-            let is_bin = calib
-                .lines()
-                .any(|l| l.trim_end_matches('\r') == "calib_format=bin");
-            if is_bin {
-                let want_cal_mode = if has_gpon_i2c_bus(ctx) {
-                    match want_mode {
-                        "epon" | "10gepon_asym" | "10gepon_sym" => "epon",
-                        "gpon" => "gpon",
-                        _ => "xgpon",
-                    }
-                } else {
-                    match want_mode {
-                        "epon" | "10gepon_asym" | "10gepon_sym" => "epon",
-                        _ => "gpon",
-                    }
-                };
-                let cal_req =
-                    parse_kv_file_first(&calib, "calib_requested_mode").unwrap_or_default();
-                if cal_req != want_cal_mode {
-                    let _ = ctx.run_quiet(&cal_bin, &[], &[]);
-                }
+    if auto_cal == "1" {
+        let n6 = is_n6(ctx);
+        let state = ctx.read_text(CALIB_STATE).unwrap_or_default();
+        if needs_calibration(&state, want_mode, n6) {
+            // A hardware marker only says a LUT was loaded, not which mode it belongs to.
+            let args: &[&str] = if n6 || !state.is_empty() { &["--force"] } else { &[] };
+            let ok = SysCtx::is_executable_path(&cal_bin) && ctx.run_quiet(&cal_bin, args, &[]);
+            if n6 && !ok {
+                let _ = ctx.run_quiet(&ponctl, &["stop"], &[]);
+                return Err(format!("光模块校准失败，请检查 {want_mode} 对应的原厂校准文件和光模块型号"));
             }
         }
     }

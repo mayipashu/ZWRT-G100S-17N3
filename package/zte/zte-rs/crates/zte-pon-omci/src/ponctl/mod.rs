@@ -682,10 +682,8 @@ fn cmd_cred_update(
 
     let (uci_key, need_rereg) = match field {
         "sn" => {
-            if !val.is_empty() && parse_sn_8b(val).is_none() {
-                eprintln!(
-                    "zte-ponctl: invalid SN '{val}' (expect 12-char ASCII+Hex or 16-char Hex)"
-                );
+            if !val.is_empty() && (!zte_sys::pon::valid_sn(val) || parse_sn_8b(val).is_none()) {
+                eprintln!("zte-ponctl: {}", zte_sys::pon::SN_DIAGNOSTIC);
                 return 1;
             }
             (Some("serial_number"), true)
@@ -960,7 +958,10 @@ pub fn main_zte_ponctl(args: &[String]) -> i32 {
                 return 1;
             };
             let bus = arg2.and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1);
-            match calib_bin::calibrate_bin_run(blob_path, bus, reinit_flag) {
+            let mut cfg = load_uci_cfg_or_default(Some(pon_cfg_path), Some("/etc/config/zte-pon"), None);
+            let mode = zte_sys::pon::parse_mode(&cfg.mode_str).unwrap_or(u8::MAX);
+            scrub_uci_secrets(&mut cfg);
+            match calib_bin::calibrate_bin_run(blob_path, bus, reinit_flag, mode) {
                 Ok(_) => 0,
                 Err(code) => code,
             }

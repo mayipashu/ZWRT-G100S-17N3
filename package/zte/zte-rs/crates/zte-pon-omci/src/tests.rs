@@ -929,6 +929,7 @@ fn test_ponctl_json_formatting_security_redaction_and_helpers() {
 
     let fac = FactoryInfo {
         param_part: String::from("mtd4"),
+        invalid_sn: false,
         model: String::from("G100S-17N3"),
         hw_ver: String::from("V1.1"),
         sn: String::from("ZTEG12345678"),

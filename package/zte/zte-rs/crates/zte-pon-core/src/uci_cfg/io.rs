@@ -3,7 +3,9 @@
 //! for `uci_cfg` (cleanly separated from pure parsers).
 
 use crate::crypto::secure_zero;
-use crate::sys_linux::{i2c_rdwr_read_chunk, mknod_blk, mount_jffs2_ro, umount_path, EPERM};
+use crate::sys_linux::{i2c_rdwr_read_chunk, EPERM};
+#[cfg(target_os = "linux")]
+use crate::sys_linux::{mknod_blk, mount_jffs2_ro, umount_path};
 use crate::types::{FactoryInfo, UciCfg, ZTE_PON_CALIB_LOCK, ZTE_PON_FACTORY_CACHE};
 use crate::uci_cfg::paramtag::parse_paramtag_buf;
 use crate::uci_cfg::parser::{
@@ -312,34 +314,9 @@ pub fn is_calib_lock_active() -> bool {
     err == EPERM
 }
 
-/// Scans `/sys/bus/i2c/devices/i2c-*` for a PON/GPIO I2C controller bus index (fallback 0).
+/// Prefer hardware I2C0; GPIO expanders are not optical adapters.
 pub fn find_pon_i2c_bus() -> Option<i32> {
-    let dir = sysfs::resolve_path("/sys/bus/i2c/devices");
-    let entries = fs::read_dir(dir).ok()?;
-    let mut fallback: Option<i32> = None;
-
-    for ent in entries.flatten() {
-        let fname = ent.file_name().to_string_lossy().into_owned();
-        let idx_str = match fname.strip_prefix("i2c-") {
-            Some(s) => s,
-            None => continue,
-        };
-        let idx: i32 = match idx_str.parse() {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let name_path = ent.path().join("name");
-        if let Ok(name) = fs::read_to_string(name_path) {
-            let first = name.lines().next().unwrap_or("");
-            if first.contains("pon") || first.contains("gpio") {
-                return Some(idx);
-            }
-        }
-        if idx == 0 {
-            fallback = Some(0);
-        }
-    }
-    fallback
+    zte_sys::pon::optical_i2c_bus(&sysfs::resolve_path("/sys/bus/i2c/devices"))
 }
 
 /// Reads raw 10-byte SFF-8472 A2h DDM block (`0x51` reg `0x60..0x69`) from upstream BOSA.

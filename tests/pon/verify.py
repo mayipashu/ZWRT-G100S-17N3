@@ -89,11 +89,18 @@ def verify():
             (b"xgpon\0" b"10gepon\0", ["xgpon", "10gepon_asym"]),
             (b"gpon,xgpon,invalid,gpon,xgspon", ["gpon", "xgpon", "xgspon"]),
             (b"epon,10gepon_sym", ["epon", "10gepon_sym"]),
+            (b"xgpon\0xgspon\0" b"10g-epon\0", ["xgpon", "xgspon", "10gepon_sym"]),
         ]:
             modes.write_bytes(raw)
             result = subprocess.check_output(["sh", MGR, "capabilities"], env=env)
             assert json.loads(result)["supported_modes"] == expected
         modes.unlink()
+        state = work / "calibration"
+        state.write_text("calib_chip=GN28L96\ncalib_requested_mode=10gepon_sym\n")
+        manager = MGR.read_text().replace("/var/run/zte-pon-calib.state", str(state))
+        caps = json.loads(subprocess.check_output(["sh", "-c", manager, "mgr", "capabilities"], env=env))
+        assert caps["symmetric_10g"] and {"xgspon", "10gepon_sym"} <= set(caps["supported_modes"])
+        print("PASS: GN28L96 symmetric capabilities and distinct mode names")
         uci_bin = work / "uci-bin"
         uci_bin.mkdir()
         fake_uci = uci_bin / "uci"

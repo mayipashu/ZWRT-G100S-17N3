@@ -37,7 +37,7 @@ use zte_sys::json::JsonWriter;
 /* --- Subcommands: DDM, Factory TAGH0201, Binary Verify/Program, UX3326S FTTR --- */
 
 fn cmd_ddm(bus_opt: Option<i32>, as_json: bool) -> i32 {
-    let bus = bus_opt.or_else(|| find_pon_i2c_bus(None)).unwrap_or(0);
+    let Some(bus) = bus_opt.or_else(|| find_pon_i2c_bus(None)) else { return 1 };
     let mut a2_60 = [0u8; 10];
     let mut page = [0u8; 1];
     let mut have_page = false;
@@ -228,11 +228,35 @@ fn cmd_verify_bin(blob_path: &str) -> i32 {
     }
 }
 
-fn run_bin_calib_file(blob_path: &str, bus: i32, force: bool) -> Result<ProgramOutcome, String> {
+fn run_bin_calib_file(
+    blob_path: &str,
+    bus: i32,
+    force: bool,
+    mode: u8,
+    n6: bool,
+) -> Result<ProgramOutcome, String> {
     let data = fs::read(blob_path).map_err(|e| format!("cannot open {blob_path}: {e}"))?;
-    let val = validate_bosa_1k_blob(blob_path, &data).map_err(|e| format!("{e}"))?;
-    let mut dev =
-        LinuxI2cDev::open(bus).map_err(|e| format!("cannot open /dev/i2c-{bus}: {e}"))?;
+    let val = format::validate_bin_for_mode(blob_path, &data, mode, n6).map_err(|e| {
+        format!(
+            "{} calibration profile rejected: {e}",
+            zte_sys::pon::mode_name(mode)
+        )
+    })?;
+    // A per-chip marker cannot prove which symmetric/asymmetric LUT was loaded.
+    let force = force
+        || (!val.is_gn28l95
+            && !fs::read_to_string(resolve_sys_path(None, ZTE_PON_CALIB_STATE)).is_ok_and(|s| {
+                let requested = format!("calib_requested_mode={}", zte_sys::pon::mode_name(mode));
+                s.lines().any(|line| line == requested)
+                    && s.lines().any(|line| line == "calib_chip=GN28L96")
+                    && s.lines().any(|line| {
+                        matches!(
+                            line,
+                            "calib_status=applied" | "calib_status=already_calibrated"
+                        )
+                    })
+            }));
+    let mut dev = LinuxI2cDev::open(bus).map_err(|e| format!("cannot open /dev/i2c-{bus}: {e}"))?;
     let res = if val.is_gn28l95 {
         program_gn28l95_bin(&mut dev, &data, val.crc32, force)
     } else {
@@ -358,6 +382,8 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
         i += 1;
     }
 
+    let n6 = zte_sys::pon::is_n6(&resolve_sys_path(None, "/proc/device-tree/compatible"));
+    let pon_mode = detect_pon_mode(None);
     if let Some(ref sc) = subcmd {
         match sc.as_str() {
             "ddm" | "read-ddm" => return cmd_ddm(bus_arg, as_json),
@@ -374,9 +400,12 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
                     eprintln!("zte-pon-calibrate: calibrate-bin requires <blob_path> [bus]");
                     return 2;
                 };
-                let bus = bus_arg.or_else(|| find_pon_i2c_bus(None)).unwrap_or(0);
+                let Some(bus) = bus_arg.or_else(|| find_pon_i2c_bus(None)) else {
+                    eprintln!("zte-pon-calibrate: optical I2C bus not found");
+                    return 1;
+                };
                 let _lock = CalibLockGuard::acquire(None);
-                return match run_bin_calib_file(path, bus, force) {
+                return match run_bin_calib_file(path, bus, force, pon_mode, n6) {
                     Ok(_) => 0,
                     Err(e) => {
                         eprintln!("zte-pon-calibrate: {e}");
@@ -404,7 +433,10 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
         sleep_us(100_000);
     }
 
-    let bus = bus_arg.or_else(|| find_pon_i2c_bus(None)).unwrap_or(0);
+    let Some(bus) = bus_arg.or_else(|| find_pon_i2c_bus(None)) else {
+        eprintln!("zte-pon-calibrate: optical I2C bus not found");
+        return 1;
+    };
     let mnt_set = CalibMountSet::mount_all(None);
     let zero_apd = [0u8; 4];
     let zero_a2 = [0u8; 10];
@@ -412,7 +444,8 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
     if mnt_set.mounts.is_empty() {
         eprintln!("zte-pon-calibrate: no calibration MTD partition available");
         write_calib_state_file(
-            None, "missing", "unknown", "none", "missing", "missing", "none", bus, 0, &zero_apd,
+            None,
+            pon_mode, "missing", "unknown", "none", "missing", "missing", "none", bus, 0, &zero_apd,
             &zero_a2, false,
         );
         return 1;
@@ -420,7 +453,9 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
 
     // 1. Scan OEM BOB_CHIP_SELECT and *_MCU_MODE across mounted partitions
     let mut cfg = CalibCfgMap::default();
-    scan_oem_bob_config(&mnt_set.mounts, &mut cfg);
+    if !n6 {
+        scan_oem_bob_config(&mnt_set.mounts, &mut cfg);
+    }
 
     // 2. EEPROM self-load mode (`*_MCU_MODE == 0` -> skip host LUT writes)
     let eeprom_chip = match (
@@ -453,6 +488,7 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
         };
         write_calib_state_file(
             None,
+            pon_mode,
             "already_calibrated",
             chip,
             "eeprom",
@@ -469,7 +505,6 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
     }
 
     // 3. Two-pass source routing: exact BOB_CHIP_SELECT first, then auto-detect
-    let pon_mode = detect_pon_mode(None);
     let mut tgt = match cfg.chip_sel {
         2 => find_ux_ini_in_mounts(&mnt_set.mounts, true),
         0 => find_ux_ini_in_mounts(&mnt_set.mounts, false),
@@ -477,12 +512,14 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
         1 => find_gn_ascii_in_mounts(&mnt_set.mounts, false),
         _ => None,
     };
-    if tgt.is_none() {
+    if n6 {
+        tgt = find_bin_in_mounts(&mnt_set.mounts, pon_mode, true);
+    } else if tgt.is_none() {
         tgt = find_ux_ini_in_mounts(&mnt_set.mounts, true)
             .or_else(|| find_ux_ini_in_mounts(&mnt_set.mounts, false))
             .or_else(|| find_gn_ascii_in_mounts(&mnt_set.mounts, true))
             .or_else(|| find_gn_ascii_in_mounts(&mnt_set.mounts, false))
-            .or_else(|| find_bin_in_mounts(&mnt_set.mounts, pon_mode));
+            .or_else(|| find_bin_in_mounts(&mnt_set.mounts, pon_mode, false));
     }
 
     let Some(tgt) = tgt else {
@@ -492,6 +529,7 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
         );
         write_calib_state_file(
             None,
+            pon_mode,
             "missing",
             "unknown",
             "none",
@@ -512,7 +550,7 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
 
     // 4. Binary 1028B / 1024B path (F7005MV3 GN28L96 / G7615 GN28L95)
     if tgt.kind == CalibTargetKind::Bin {
-        return match run_bin_calib_file(&src_str, bus, force) {
+        return match run_bin_calib_file(&src_str, bus, force, pon_mode, n6) {
             Ok(bres) => {
                 let st = if bres.already_calibrated {
                     "already_calibrated"
@@ -521,6 +559,7 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
                 };
                 write_calib_state_file(
                     None,
+                    pon_mode,
                     st,
                     &bres.chip,
                     "bin",
@@ -537,13 +576,11 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
             }
             Err(e) => {
                 eprintln!("zte-pon-calibrate: {e}");
-                let chip = if src_str.contains("95") {
-                    "GN28L95"
-                } else {
-                    "GN28L96"
-                };
+                // A filename is not positive hardware identification.
+                let chip = "unknown";
                 write_calib_state_file(
                     None,
+                    pon_mode,
                     "failed",
                     chip,
                     "bin",
@@ -568,6 +605,7 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
             eprintln!("zte-pon-calibrate: cannot open /dev/i2c-{bus}: {e}");
             write_calib_state_file(
                 None,
+                pon_mode,
                 "i2c_unavailable",
                 "unknown",
                 "none",
@@ -600,6 +638,7 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
         Ok(out) if out.already_calibrated => {
             write_calib_state_file(
                 None,
+                pon_mode,
                 "already_calibrated",
                 chip_used,
                 fmt_used,
@@ -617,6 +656,7 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
         Ok(out) if out.wrote > 0 => {
             write_calib_state_file(
                 None,
+                pon_mode,
                 "applied",
                 chip_used,
                 fmt_used,
@@ -638,6 +678,7 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
             );
             write_calib_state_file(
                 None,
+                pon_mode,
                 "failed",
                 chip_used,
                 fmt_used,
@@ -656,6 +697,7 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
             eprintln!("zte-pon-calibrate: {chip_used} calibration failed: {e}");
             write_calib_state_file(
                 None,
+                pon_mode,
                 "failed",
                 chip_used,
                 fmt_used,

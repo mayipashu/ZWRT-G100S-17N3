@@ -560,21 +560,19 @@ pub fn program_gn28l95_bin(
 
 /* --- 5. Semtech GN28L96 Binary 1028B/1024B Programmer --- */
 
-fn detect_gn28l96_chip_name(i2c: &mut dyn BosaI2c) -> String {
-    if select_page_51(i2c, 0xff, 5000).is_ok() {
-        let mut raw = [0u8; 7];
-        if i2c.read(BOSA_I2C_ADDR_A2, 0x80, &mut raw).is_ok() {
-            let s: String = raw
-                .iter()
-                .filter(|&&b| (0x21..=0x7e).contains(&b))
-                .map(|&b| b as char)
-                .collect();
-            if s.len() >= 5 {
-                return s;
-            }
-        }
+fn detect_gn28l96_chip_name(i2c: &mut dyn BosaI2c) -> io::Result<String> {
+    select_page_51(i2c, 0xff, 5000)?;
+    let mut raw = [0u8; 7];
+    let read = i2c.read(BOSA_I2C_ADDR_A2, 0x80, &mut raw);
+    select_page_51(i2c, 0x00, 5000)?;
+    read?;
+    if &raw != b"GN28L96" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GN28L96 chip ID mismatch",
+        ));
     }
-    "GN28L96".to_string()
+    Ok("GN28L96".to_string())
 }
 
 pub fn program_gn28l96_bin(
@@ -583,10 +581,12 @@ pub fn program_gn28l96_bin(
     crc32: u32,
     force: bool,
 ) -> io::Result<ProgramOutcome> {
-    if blob.len() < 1024 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "short blob"));
+    if blob.len() != 1028 || blob[1024..] != crc32.to_le_bytes()
+        || crate::common::crc32_ieee(&blob[..1024]) != crc32
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid GN28L96 CRC trailer"));
     }
-    let chip_name = detect_gn28l96_chip_name(i2c);
+    let chip_name = detect_gn28l96_chip_name(i2c)?;
     let mut out = ProgramOutcome {
         chip: chip_name,
         crc32,

@@ -1144,3 +1144,83 @@ int main(int argc, char **argv) {
     drop(writer);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn factory_device_id_never_reaches_pon_config() {
+    for invalid in [
+        "TEST123456789ABCD", // 17-character DeviceID suffix
+        "TEST0000000G",
+        "TEST0000000",
+        "TEST12345678:1234",
+        "0x5445535412345678",
+        "TEST1234 5678",
+        "TEST12345678\u{1}",
+        "TEST12345678\0TAIL",
+    ] {
+        let mut buf = b"TAGH0201".to_vec();
+        buf.resize(20, 0);
+        push_tlv(&mut buf, 512, invalid.as_bytes());
+        let fac = parse_paramtag_buf(&buf).unwrap();
+        assert!(fac.invalid_sn);
+        assert!(fac.sn.is_empty());
+        let cache = format_factory_cache(&fac);
+        assert!(!cache.contains(invalid));
+        let parsed = parse_factory_cache_str(&cache).unwrap();
+        assert!(parsed.invalid_sn);
+        let mut cfg = UciCfg::default();
+        finalize_uci_cfg(&mut cfg, Some(&parsed), None, |_| false);
+        assert!(cfg.sn.is_empty());
+        // Old cache entries must be guarded even when the tag parser was bypassed.
+        let stale = parse_factory_cache_str(&format!("factory_sn={invalid}\n")).unwrap();
+        assert!(stale.sn.is_empty());
+        let mut unsanitized = stale;
+        unsanitized.sn = invalid.into();
+        finalize_uci_cfg(&mut cfg, Some(&unsanitized), None, |_| false);
+        assert!(cfg.sn.is_empty());
+
+        parse_uci_text(
+            "config pon 'main'\n option serial_number 'TEST11223344'\n",
+            &mut cfg,
+            false,
+        );
+        finalize_uci_cfg(&mut cfg, Some(&fac), None, |_| false);
+        assert_eq!(cfg.sn, "TEST11223344");
+        assert_eq!(cfg.sn_bytes, *b"TEST\x11\x22\x33\x44");
+    }
+}
+
+#[test]
+fn factory_exact_tag_priority_and_split_serial_fallback() {
+    for (raw, expected) in [
+        ("TEST123456789ABCD", "MOCK89abcdef"),
+        ("TEST12345678", "TEST12345678"),
+        ("5445535412345678", "5445535412345678"),
+    ] {
+        let mut buf = b"TAGH0201".to_vec();
+        buf.resize(20, 0);
+        push_tlv(&mut buf, 512, raw.as_bytes());
+        push_tlv(&mut buf, 2176, b"MOCK");
+        push_tlv(&mut buf, 2177, b"89abcdef");
+        let fac = parse_paramtag_buf(&buf).unwrap();
+        assert!(!fac.invalid_sn);
+        let mut cfg = UciCfg::default();
+        finalize_uci_cfg(&mut cfg, Some(&fac), None, |_| false);
+        assert_eq!(cfg.sn, expected);
+        assert_eq!(cfg.sn_bytes, parse_sn_8b(expected).unwrap());
+    }
+    for (vendor, tail) in [
+        ("MOCKX", "12345678"),
+        ("MOCK", "123456789"),
+        ("MOCK", "1234567X"),
+        ("MOCK", "1234 5678"),
+        ("RCOM", "12345678"),
+        ("MOCK", "00000000"),
+    ] {
+        let mut buf = b"TAGH0201".to_vec();
+        buf.resize(20, 0);
+        push_tlv(&mut buf, 512, b"TEST123456789ABCD");
+        push_tlv(&mut buf, 2176, vendor.as_bytes());
+        push_tlv(&mut buf, 2177, tail.as_bytes());
+        assert!(parse_paramtag_buf(&buf).unwrap().sn.is_empty());
+    }
+}

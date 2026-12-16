@@ -13,7 +13,9 @@ use crate::pon_shm::samplers::{
     sample_zx201_into, store_fttr_into, PortPrev,
 };
 use crate::pon_shm::seqlock::{compute_static_hash, init_stage_shm, read_epon_fec, ShmWriter};
-use crate::sys_linux::{sockaddr_nl, MSG_DONTWAIT, NETLINK_ROUTE, RTMGRP_LINK};
+use crate::sys_linux::MSG_DONTWAIT;
+#[cfg(target_os = "linux")]
+use crate::sys_linux::{sockaddr_nl, NETLINK_ROUTE, RTMGRP_LINK};
 use crate::types::{
     auth_meaning_str, enh_mode_to_str, mode_is_epon, mode_to_str, onu_state_str, PonRuntimeState,
     ZTE_POND_VERSION, ZTE_PON_CALIB_STATE,
@@ -22,9 +24,9 @@ use crate::uci_cfg::{find_mtd_dev, is_calib_lock_active, read_bosa_ddm_raw};
 use crate::ux3326s_fttr::{collect_status as fttr_collect_status, read_zx201_links, ZTE_ZX201_SPI_ROOT};
 use std::fs;
 use std::os::raw::{c_int, c_void};
-use zte_sys::libc_ffi::{
-    self, copy_str_to_buf, cstr_from_buf, AF_NETLINK, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_RAW,
-};
+use zte_sys::libc_ffi::{self, copy_str_to_buf, cstr_from_buf};
+#[cfg(target_os = "linux")]
+use zte_sys::libc_ffi::{AF_NETLINK, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_RAW};
 use zte_sys::sysfs;
 use zte_sys::uapi_pon::{
     zte_pon_info, zte_pon_l2br_status, ZTE_PON_IOC_GET_INFO, ZTE_PON_IOC_GET_L2BR,
@@ -731,7 +733,8 @@ impl ShmEngine {
 
     fn sample_optical(&mut self, ctx: &PonRuntimeState, do_slow: bool) {
         if do_slow || self.stage.opt_calib_part[0] == 0 {
-            copy_str_to_buf(&mut self.stage.opt_chip, "GN28L95");
+            let n6 = zte_sys::pon::is_n6(&sysfs::resolve_path("/proc/device-tree/compatible"));
+            copy_str_to_buf(&mut self.stage.opt_chip, if n6 { "unknown" } else { "GN28L95" });
             let found_part = find_mtd_dev("GN25L95_datas")
                 .or_else(|| find_mtd_dev("parameter tags"))
                 .or_else(|| find_mtd_dev("usercfg"));

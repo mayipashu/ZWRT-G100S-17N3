@@ -69,7 +69,20 @@ mod tests {
         assert!(f7715.wifi.standard.contains("BE3600"));
         assert_eq!(f7715.thermal_cpu.max_cpu_mhz, 1200);
 
-        assert!(find_board("zte,g100p-17n6").is_some());
+        let n6 = find_board("zte,g100p-17n6").unwrap();
+        assert_eq!(n6.board_vid, 11);
+        assert_eq!((n6.ram_mb, n6.flash.flash_mb, n6.flash.ubi_mb), (512, 512, 464));
+        assert_eq!((n6.flash.kernel_offset, n6.flash.ubi_offset), (0x01c0_0000, 0x02c0_0000));
+        assert_eq!((n6.flash.kernel_mb, n6.flash.peb_kib), (16, 256));
+        assert_eq!(n6.flash.compat_version, "2.0");
+        assert_eq!(n6.optical.upstream_bosa_chip, "GN28L96");
+        assert_eq!(n6.optical.upstream_i2c_bus, 0);
+        assert_eq!(n6.optical.fttr_bosa_chip, Some("UX3326S"));
+        assert_eq!(n6.wifi.chipset, "MT7993");
+        assert_eq!(n6.wifi.caldata_source, "jffs2:mtd:wlan:/caldata");
+        assert_eq!(n6.wifi.eeprom_file, "mediatek/mt7996/g100s-17n3-eeprom.bin");
+        assert!(!n6.wifi.woe_tcf_supported);
+        assert_eq!(n6.thermal_cpu.max_cpu_mhz, 1200);
         let g7615v2 = find_board("zte,g7615v2").expect("g7615v2");
         assert_eq!(g7615v2.board_vid, 77);
         assert_eq!(g7615v2.wifi.chipset, "MT7916");

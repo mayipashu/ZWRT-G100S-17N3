@@ -92,7 +92,7 @@ migrate_legacy_pon_uci() {
 }
 
 start_service() {
-	local enabled auto_cal pon_dev
+	local enabled auto_cal pon_dev n6=0
 
 	# Pure-Ethernet routers without PON DT node skip silently
 	has_pon_hardware || return 0
@@ -111,16 +111,24 @@ start_service() {
 		return 0
 	fi
 
-	if [ -d "/sys/class/net/$pon_dev" ]; then
+	[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" != zte,g100p-17n6 ] || n6=1
+	if [ "$n6" = 0 ] && [ -d "/sys/class/net/$pon_dev" ]; then
 		ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
 	fi
-
 	auto_cal="$(uci -q get pon.main.auto_calibrate || echo 1)"
-	if [ "${ZTE_PON_ALREADY_APPLIED:-0}" != 1 ] && [ "$auto_cal" = "1" ] && [ -x /usr/sbin/zte-pon-calibrate ] && [ ! -s "$CALIB_STATE" ]; then
+	if [ "${ZTE_PON_ALREADY_APPLIED:-0}" != 1 ] && [ "$auto_cal" = "1" ] &&
+	   { [ "$n6" = 1 ] || { [ -x /usr/sbin/zte-pon-calibrate ] && [ ! -s "$CALIB_STATE" ]; }; }; then
 		local cal_err
 		if ! cal_err="$(/usr/sbin/zte-pon-calibrate 2>&1 >/dev/null)"; then
 			logger -t zte-pon-calibrate -p daemon.err "${cal_err:-BOSA calibration failed}"
+			if [ "$n6" = 1 ]; then
+				/usr/sbin/zte-ponctl stop >/dev/null 2>&1 || true
+				return 1
+			fi
 		fi
+	fi
+	if [ "$n6" = 1 ] && [ -d "/sys/class/net/$pon_dev" ]; then
+		ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
 	fi
 
 	if [ "${ZTE_PON_ALREADY_APPLIED:-0}" != 1 ] && [ -x /usr/sbin/zte-ponctl ]; then

@@ -1553,6 +1553,38 @@ mod tests {
     }
 
     #[test]
+    fn n6_and_n3_are_not_interchangeable_even_with_compat_2_0() {
+        let shared_mtd = MTD_G100S_464M.replace("00020000", "00040000");
+        let n6 = "zte,g100p-17n6";
+        let n3 = "zte,g100s-17n3";
+        for (local, other) in [(n6, n3), (n3, n6)] {
+            let fx = TestFixture::new("same-layout", local, &shared_mtd, 260_000, "2.0.0");
+            let ops = MockOtaOps::new(1000);
+            let url =
+                "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.1/firmware.bin";
+            ops.manifests.borrow_mut().insert(
+                crate::config::DEFAULT_MANIFEST_URL.to_string(),
+                Ok(sample_manifest(
+                    "2.0.1",
+                    other,
+                    "2.0",
+                    512,
+                    &"a".repeat(64),
+                    url,
+                )),
+            );
+            let chk =
+                parse_json(&check(Some(&fx.root), &ops, CheckRequest::default()).unwrap()).unwrap();
+            assert_eq!(
+                chk.get("check").and_then(|c| c.get_bool("board_supported")),
+                Some(false)
+            );
+            assert!(download(Some(&fx.root), &ops, DownloadRequest::default()).is_err());
+            assert!(ops.flash_calls.borrow().is_empty());
+        }
+    }
+
+    #[test]
     fn cross_board_and_compat_mismatch_rejected() {
         // Running on G100P (compat 1.0), manifest only provides G100S (compat 2.0)
         let fx = TestFixture::new(

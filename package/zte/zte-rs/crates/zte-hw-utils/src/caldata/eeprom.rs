@@ -10,12 +10,18 @@ pub const ZTE_WIFI_2G_MAC_OFFSET: u64 = 16;
 pub const ZTE_WIFI_5G_MAC_OFFSET: u64 = 32;
 
 /// Check whether `buf` begins with a known MediaTek little-endian EEPROM chip ID
-/// (`0x7916`, `0x7915`, `0x7981`, `0x7986`).
+/// (`0x7916`, `0x7915`, `0x7981`, `0x7986`, `0x7993`).
 #[inline]
 pub fn is_mtk_eeprom_magic(buf: &[u8]) -> bool {
     buf.len() >= 4
         && buf[1] == 0x79
-        && matches!(buf[0], 0x16 | 0x15 | 0x81 | 0x86)
+        && matches!(buf[0], 0x16 | 0x15 | 0x81 | 0x86 | 0x93)
+}
+
+/// MT7993 has a larger mt76 EEPROM prefix than the older devices.
+pub fn mt76_eeprom_len(buf: &[u8]) -> Option<usize> {
+    let len = if buf.starts_with(&[0x93, 0x79]) { 7680 } else { 4096 };
+    (buf.len() >= len && is_mtk_eeprom_magic(buf)).then_some(len)
 }
 
 /// Determine trimmed raw EEPROM length from a factory partition image.

@@ -280,11 +280,13 @@ load_factory_vars() {
 sync_factory_defaults() {
 	local refresh="${1:-0}" changed=0 cur_sn eff_sn vid eqid
 	load_factory_vars "$refresh"
-	[ -n "$FACTORY_SN" ] || fail "factory parameter partition unavailable"
+	cur_sn="$(uci -q get pon.main.serial_number || true)"
+	if [ -z "$cur_sn" ] && ! printf '%s\n' "$FACTORY_SN" | LC_ALL=C grep -Eq '^([A-Za-z0-9]{4}[[:xdigit:]]{8}|[[:xdigit:]]{16})$'; then
+		fail "出厂 PON SN 无效，请在 光猫管理 -> 光猫配置 -> 基础接入与认证 填写 12 位（4 位 ASCII 字母或数字 + 8 位十六进制）或 16 位纯十六进制的 PON SN。"
+	fi
 
 	[ -f /etc/config/pon ] || touch /etc/config/pon
 	uci -q get pon.main >/dev/null 2>&1 || { uci set pon.main='pon'; changed=1; }
-	cur_sn="$(uci -q get pon.main.serial_number || true)"
 
 	# Only fill empty hardware identity fields when explicitly requested via sync-factory;
 	# NEVER backfill factory RegID/LOID and NEVER overwrite LuCI-configured values.
@@ -381,7 +383,7 @@ parse_known_pon_mode() {
 	case "$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')" in
 		0|epon|epon-1g|1gepon) printf 'epon' ;;
 		1|10gepon|10gepon_asym|10gepon-asym|epon-10g|xepon) printf '10gepon_asym' ;;
-		4|10gepon_sym|10gepon-sym) printf '10gepon_sym' ;;
+		4|10gepon_sym|10gepon-sym|10g-epon) printf '10gepon_sym' ;;
 		6|gpon|2.5g-gpon) printf 'gpon' ;;
 		7|xgpon|xg-pon|10gpon) printf 'xgpon' ;;
 		8|xgspon|xgs-pon) printf 'xgspon' ;;
@@ -404,12 +406,6 @@ pon_mode_to_id() {
 	esac
 }
 
-has_gpon_i2c_bus() {
-	local dt_dir=""
-	dt_dir="$(find_pon_dt_dir || true)"
-	[ -n "$dt_dir" ] && [ -e "$dt_dir/zte,gpon-i2c" ]
-}
-
 has_dual_bob_optics() {
 	local dt_dir=""
 	dt_dir="$(find_pon_dt_dir || true)"
@@ -430,7 +426,7 @@ has_symmetric_10g_optics() {
 	if [ -r "$CALIB_STATE" ]; then
 		chip="$(sed -n 's/^calib_chip=//p' "$CALIB_STATE" 2>/dev/null | head -n 1)"
 		case "$chip" in
-			GN28L98*|HN28L99*|UX3362*) return 0 ;;
+			GN28L96*|GN28L98*|HN28L99*|UX3362*) return 0 ;;
 		esac
 	fi
 	return 1
@@ -643,6 +639,8 @@ apply_pon() {
 		want_mode="$(clamp_supported_pon_mode "xgpon")"
 	elif is_pon_mode_supported "$raw_mode"; then
 		want_mode="$(normalize_pon_mode_name "$raw_mode")"
+	elif [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = zte,g100p-17n6 ]; then
+		fail "当前光模块没有该制式的校准数据，请选择 XG-PON、XGS-PON 或对称 10G-EPON。"
 	else
 		want_mode="$(clamp_supported_pon_mode "$raw_mode")"
 		logger -t zte-pon -p daemon.warn "Unsupported PON mode '$raw_mode' for current optical hardware; clamped pon.main.mode to '$want_mode'" 2>/dev/null || true
@@ -673,21 +671,9 @@ apply_pon() {
 		if [ ! -s "$CALIB_STATE" ]; then
 			/usr/sbin/zte-pon-calibrate >/dev/null 2>&1 || true
 		elif grep -q '^calib_format=bin$' "$CALIB_STATE" 2>/dev/null; then
-			local want_cal_mode="gpon" cal_req=""
-			if has_gpon_i2c_bus; then
-				case "$want_mode" in
-					epon|10gepon_asym|10gepon_sym) want_cal_mode="epon" ;;
-					gpon) want_cal_mode="gpon" ;;
-					*) want_cal_mode="xgpon" ;;
-				esac
-			else
-				case "$want_mode" in
-					epon|10gepon_asym|10gepon_sym) want_cal_mode="epon" ;;
-				esac
-			fi
-			cal_req="$(sed -n 's/^calib_requested_mode=//p' "$CALIB_STATE" 2>/dev/null | head -n 1)"
-			if [ "$cal_req" != "$want_cal_mode" ]; then
-				/usr/sbin/zte-pon-calibrate >/dev/null 2>&1 || true
+			if ! grep -Fxq "calib_requested_mode=$want_mode" "$CALIB_STATE" ||
+			   ! grep -Eq '^calib_status=(applied|already_calibrated)$' "$CALIB_STATE"; then
+				/usr/sbin/zte-pon-calibrate --force >/dev/null 2>&1 || true
 			fi
 		fi
 	fi

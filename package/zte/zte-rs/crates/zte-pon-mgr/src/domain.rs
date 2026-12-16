@@ -8,17 +8,7 @@ pub const MAX_L2_PON_BRIDGES: usize = 4;
 
 /// Normalize any known PON mode token into canonical UCI mode name.
 pub fn parse_known_pon_mode(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "0" | "epon" | "epon-1g" | "1gepon" => Some("epon"),
-        "1" | "10gepon" | "10gepon_asym" | "10gepon-asym" | "epon-10g" | "xepon" => {
-            Some("10gepon_asym")
-        }
-        "4" | "10gepon_sym" | "10gepon-sym" => Some("10gepon_sym"),
-        "6" | "gpon" | "2.5g-gpon" => Some("gpon"),
-        "7" | "xgpon" | "xg-pon" | "10gpon" => Some("xgpon"),
-        "8" | "xgspon" | "xgs-pon" => Some("xgspon"),
-        _ => None,
-    }
+    zte_sys::pon::parse_mode(raw).map(zte_sys::pon::mode_name)
 }
 
 pub fn normalize_pon_mode_name(raw: &str) -> &'static str {
@@ -125,7 +115,7 @@ pub fn clamp_supported_pon_mode_from_list<'a>(raw: &str, supported: &[&'a str]) 
 
 /// Determine calibration chip symmetric-10G capability from calib_chip string.
 pub fn is_sym10g_calib_chip(chip: &str) -> bool {
-    chip.starts_with("GN28L98") || chip.starts_with("HN28L99") || chip.starts_with("UX3362")
+    chip == "GN28L96" || chip.starts_with("GN28L98") || chip.starts_with("HN28L99") || chip.starts_with("UX3362")
 }
 
 /// Truncate UTF-8 string safely to at most `max_bytes` bytes (matching `printf '%.Ns'`).
@@ -258,12 +248,14 @@ pub struct FactoryVars {
     pub hw_ver: String,
     pub sn: String,
     pub vendor_id: String,
+    pub invalid_sn: bool,
     pub regid: String,
     pub loid: String,
 }
 
 pub fn parse_factory_cache(content: &str) -> FactoryVars {
     let mut vars = FactoryVars::default();
+    let mut vssn = "";
     for line in content.lines() {
         let line = line.trim_end_matches('\r');
         if let Some((k, v)) = line.split_once('=') {
@@ -271,6 +263,8 @@ pub fn parse_factory_cache(content: &str) -> FactoryVars {
                 "factory_model" => vars.model = v.to_string(),
                 "factory_hw_ver" => vars.hw_ver = v.to_string(),
                 "factory_sn" => vars.sn = v.to_string(),
+                "factory_sn_invalid" => vars.invalid_sn = v == "1",
+                "factory_vssn" => vssn = v,
                 "factory_vendor_id" => vars.vendor_id = v.to_string(),
                 "factory_regid" => vars.regid = v.to_string(),
                 "factory_loid" => vars.loid = v.to_string(),
@@ -278,6 +272,9 @@ pub fn parse_factory_cache(content: &str) -> FactoryVars {
             }
         }
     }
+    let resolved = zte_sys::pon::factory_sn(&vars.sn, &vars.vendor_id, vssn);
+    vars.invalid_sn = resolved.is_none() && (vars.invalid_sn || !vars.sn.is_empty());
+    vars.sn = resolved.unwrap_or_default();
     vars
 }
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! `zte-wlan-caldata`: Read-only MT7916/MT7915 factory calibration extractor
+//! `zte-wlan-caldata`: Read-only MT7993/MT7916/MT7915 factory calibration extractor
 //! supporting raw EEPROM and JFFS2 partitions with CRC32 verification and
 //! in-RAM placeholder MAC seeding from `TAGH0201`.
 
@@ -9,7 +9,7 @@ pub mod sys;
 pub mod zlib;
 
 use self::eeprom::{
-    compute_raw_eeprom_len, is_mtk_eeprom_magic, maybe_patch_placeholder_mac,
+    compute_raw_eeprom_len, is_mtk_eeprom_magic, maybe_patch_placeholder_mac, mt76_eeprom_len,
 };
 use self::jffs2::extract_jffs2_file;
 use self::sys::{read_board_factory_mac, slurp_mtd_by_name, slurp_readonly, write_atomic};
@@ -96,7 +96,7 @@ where
     }
 
     // Case 1: Raw MT7916/MT7915 EEPROM image at offset 0.
-    if is_mtk_eeprom_magic(part_buf) {
+    if is_mtk_eeprom_magic(part_buf) && !part_buf.starts_with(&[0x93, 0x79]) {
         let cal_len = compute_raw_eeprom_len(part_buf);
         if cal_len < 4096 {
             return None;
@@ -113,9 +113,7 @@ where
     }
 
     let mut cal_buf = cal_buf?;
-    if cal_buf.len() < 4096 || !is_mtk_eeprom_magic(&cal_buf) {
-        return None;
-    }
+    mt76_eeprom_len(&cal_buf)?;
 
     let logs = maybe_patch_placeholder_mac(&mut cal_buf, fetch_base_mac);
     Some((cal_buf, ExtractKind::Jffs2, logs))
@@ -132,12 +130,12 @@ pub fn main_zte_wlan_caldata(args: &[String]) -> i32 {
         Ok(c) => c,
         Err(ArgError::Usage) => {
             eprintln!(
-                "Usage: {prog} [-i mtd_or_file] [-n jffs2_name] [-o full_caldata] [-e mt76_4k_eeprom]"
+                "Usage: {prog} [-i mtd_or_file] [-n jffs2_name] [-o full_caldata] [-e mt76_eeprom]"
             );
             return 2;
         }
         Err(ArgError::MissingOutput) => {
-            eprintln!("zte-wlan-caldata: missing -o <full_caldata> or -e <mt76_4k_eeprom>");
+            eprintln!("zte-wlan-caldata: missing -o <full_caldata> or -e <mt76_eeprom>");
             return 2;
         }
     };
@@ -167,7 +165,7 @@ pub fn main_zte_wlan_caldata(args: &[String]) -> i32 {
     let Some((cal_buf, kind, logs)) =
         extract_caldata_from_buffer(&part_buf, &cfg.jffs2_name, read_board_factory_mac)
     else {
-        eprintln!("zte-wlan-caldata: no valid MT7916 caldata found in {in_desc}");
+        eprintln!("zte-wlan-caldata: no valid MediaTek caldata found in {in_desc}");
         return 1;
     };
 
@@ -204,19 +202,20 @@ pub fn main_zte_wlan_caldata(args: &[String]) -> i32 {
     }
 
     if let Some(mt76_path) = &cfg.mt76_eeprom_path {
-        if write_atomic(mt76_path, &cal_buf[..4096]).is_err() {
+        let Some(len) = mt76_eeprom_len(&cal_buf) else { return 1 };
+        if write_atomic(mt76_path, &cal_buf[..len]).is_err() {
             return 1;
         }
         match kind {
             ExtractKind::RawEeprom => {
                 println!(
-                    "zte-wlan-caldata: extracted mt76 4K EEPROM (id=0x{:02x}{:02x}) -> {mt76_path}",
+                    "zte-wlan-caldata: extracted mt76 {len}-byte EEPROM (id=0x{:02x}{:02x}) -> {mt76_path}",
                     id_hi, id_lo
                 );
             }
             ExtractKind::Jffs2 => {
                 println!(
-                    "zte-wlan-caldata: extracted mt76 4K EEPROM from JFFS2 {} (id=0x{:02x}{:02x}) -> {mt76_path}",
+                    "zte-wlan-caldata: extracted mt76 {len}-byte EEPROM from JFFS2 {} (id=0x{:02x}{:02x}) -> {mt76_path}",
                     cfg.jffs2_name, id_hi, id_lo
                 );
             }

@@ -55,6 +55,7 @@ pub struct FactoryInfo {
     pub model: String,
     pub hw_ver: String,
     pub sn: String,
+    pub invalid_sn: bool,
     pub vendor_id: String,
     pub vssn: String,
     pub regid: String,
@@ -367,38 +368,7 @@ pub fn normalize_event_kind(kind: &str) -> &str {
 // --- Mode & Enum String Mappers (100% parity with uci_cfg.c) ---
 
 pub fn mode_from_str(s: &str) -> u8 {
-    if s.is_empty() {
-        return ZTE_PON_MODE_XGPON;
-    }
-    if s.eq_ignore_ascii_case("xgpon") || s.eq_ignore_ascii_case("10gpon") || s == "7" {
-        return ZTE_PON_MODE_XGPON;
-    }
-    if s.eq_ignore_ascii_case("xgspon") || s == "8" {
-        return ZTE_PON_MODE_XGSPON;
-    }
-    if s.eq_ignore_ascii_case("gpon") || s == "6" {
-        return ZTE_PON_MODE_GPON;
-    }
-    if s.eq_ignore_ascii_case("10gepon")
-        || s.eq_ignore_ascii_case("10gepon_asym")
-        || s.eq_ignore_ascii_case("10gepon-asym")
-        || s.eq_ignore_ascii_case("xepon")
-        || s.eq_ignore_ascii_case("epon-10g")
-        || s == "1"
-    {
-        return ZTE_PON_MODE_10GEPON_ASYM;
-    }
-    if s.eq_ignore_ascii_case("10gepon_sym") || s.eq_ignore_ascii_case("10gepon-sym") || s == "4" {
-        return ZTE_PON_MODE_10GEPON_SYM;
-    }
-    if s.eq_ignore_ascii_case("epon")
-        || s.eq_ignore_ascii_case("epon-1g")
-        || s.eq_ignore_ascii_case("1gepon")
-        || s == "0"
-    {
-        return ZTE_PON_MODE_EPON;
-    }
-    ZTE_PON_MODE_XGPON
+    zte_sys::pon::parse_mode(s).unwrap_or(ZTE_PON_MODE_XGPON)
 }
 
 pub fn mode_to_str(mode: u8) -> &'static str {

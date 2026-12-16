@@ -2140,6 +2140,19 @@ pub fn discover_ux3326_i2c_bus_full<F>(
 where
     F: FnMut(&Path, u16) -> bool,
 {
+    // N6 board wiring has not been confirmed. Never probe the upstream BOSA
+    // or GPIO expander bus when the board-specific FTTR route is absent.
+    if fs::read(dt_base_dir.join("compatible")).is_ok_and(|raw| {
+        raw.split(|&b| b == 0).next() == Some(b"zte,g100p-17n6".as_slice())
+    }) {
+        let alias = read_dt_string_file(&dt_base_dir.join("aliases/i2c1"))?;
+        if !alias.ends_with("/i2c@14f04000") {
+            return None;
+        }
+        return resolve_dt_alias_i2c1(dt_base_dir, i2c_devices_dir, dev_dir)
+            .filter(|&bus| bus == UX3326_DEFAULT_I2C_BUS);
+    }
+
     // 1. Preserve `zte,fttr-i2c` DT phandle compatibility path.
     if let Some(bus_num) = discover_ux3326_i2c_bus_in(spi_devices_dir, i2c_devices_dir, fallback_dt_paths) {
         return Some(bus_num);
@@ -3403,6 +3416,27 @@ mod tests {
             0
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n6_fttr_requires_hardware_i2c1_alias_and_never_scans_other_buses() {
+        let root = std::env::temp_dir().join(format!("zwrt-olt-n6-{}", std::process::id()));
+        fs::create_dir_all(root.join("aliases")).unwrap();
+        fs::write(root.join("compatible"), b"zte,g100p-17n6\0zte,zx279133\0").unwrap();
+        for i in 0..=2 {
+            fs::write(root.join(format!("i2c-{i}")), []).unwrap();
+        }
+        let discover = || {
+            discover_ux3326_i2c_bus_full(&root, &root, &root, &root, &[], |_, _| {
+                panic!("unexpected N6 bus probe")
+            })
+        };
+        assert_eq!(discover(), None);
+        fs::write(root.join("aliases/i2c1"), b"/soc/i2c@14f03000\0").unwrap();
+        assert_eq!(discover(), None);
+        fs::write(root.join("aliases/i2c1"), b"/soc/i2c@14f04000\0").unwrap();
+        assert_eq!(discover(), Some(1));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

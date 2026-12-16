@@ -6,7 +6,9 @@
 #![allow(dead_code)]
 
 use crate::ctx::BinCalibRes;
-use crate::os_ffi::{close, i2c_reg_read, i2c_write_reg, open_path, sleep_us, O_CLOEXEC, O_RDWR};
+use crate::os_ffi::{i2c_reg_read, i2c_write_reg, sleep_us};
+#[cfg(target_os = "linux")]
+use crate::os_ffi::{close, open_path, O_CLOEXEC, O_RDWR};
 use zte_pon_core::uci_cfg::find_pon_i2c_bus;
 use zte_pon_core::ux3326s_fttr::crc32_ieee;
 use std::fs;
@@ -130,19 +132,17 @@ fn select_page(fd: c_int, page: u8, settle_us: u64) -> Result<(), i32> {
     i2c_write_reg_delay(fd, 0x51, 0x7f, page, settle_us)
 }
 
-fn detect_chip_name(fd: c_int) -> String {
+fn detect_chip_name(fd: c_int) -> Result<String, i32> {
     let mut raw = [0u8; 7];
-    if select_page(fd, 0xff, 5000).is_ok() && i2c_reg_read(fd, 0x51, 0x80, &mut raw).is_ok() {
-        let s: String = raw
-            .iter()
-            .filter(|&&b| (0x21..=0x7e).contains(&b))
-            .map(|&b| b as char)
-            .collect();
-        if s.len() >= 5 {
-            return s;
-        }
+    select_page(fd, 0xff, 5000)?;
+    let read = i2c_reg_read(fd, 0x51, 0x80, &mut raw);
+    select_page(fd, 0x00, 5000)?;
+    read?;
+    if &raw != b"GN28L96" {
+        eprintln!("zte-ponctl: GN28L96 chip ID mismatch");
+        return Err(1);
     }
-    String::from("GN28L96")
+    Ok("GN28L96".to_string())
 }
 
 fn print_calib_out(
@@ -175,30 +175,12 @@ fn print_calib_out(
     }
 }
 
-pub fn calibrate_bin_run(
+fn validate_manual_profile(
     blob_path: &str,
-    bus_arg: i32,
-    force: bool,
-) -> Result<BinCalibRes, i32> {
-    if blob_path.is_empty() {
-        eprintln!("zte-ponctl: calibrate-bin requires <blob_path> [bus]");
-        return Err(1);
-    }
-    let mut bus = bus_arg;
-    if bus < 0 {
-        bus = find_pon_i2c_bus().unwrap_or(-1);
-    }
-    if bus < 0 {
-        bus = 0;
-    }
-
-    let blob = match fs::read(blob_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("zte-ponctl: cannot open {blob_path}: {e}");
-            return Err(1);
-        }
-    };
+    blob: &[u8],
+    mode: u8,
+    n6: bool,
+) -> Result<(bool, u32), i32> {
     if blob.len() != 1028 && blob.len() != 1024 {
         eprintln!(
             "zte-ponctl: invalid BOSA blob size {} (expected 1028 or 1024)",
@@ -218,7 +200,43 @@ pub fn calibrate_bin_run(
         }
     }
 
-    let is_l95 = is_gn28l95_blob(blob_path, &blob);
+    let is_l95 = is_gn28l95_blob(blob_path, blob);
+    if !zte_sys::pon::binary_profile_matches(blob_path, blob, mode, n6, is_l95) {
+        eprintln!("zte-ponctl: calibration profile does not match the requested PON mode");
+        return Err(1);
+    }
+
+    Ok((is_l95, actual_crc))
+}
+
+pub fn calibrate_bin_run(
+    blob_path: &str,
+    bus_arg: i32,
+    force: bool,
+    mode: u8,
+) -> Result<BinCalibRes, i32> {
+    if blob_path.is_empty() {
+        eprintln!("zte-ponctl: calibrate-bin requires <blob_path> [bus]");
+        return Err(1);
+    }
+    let mut bus = bus_arg;
+    if bus < 0 {
+        bus = find_pon_i2c_bus().unwrap_or(-1);
+    }
+    if bus < 0 {
+        eprintln!("zte-ponctl: optical I2C bus not found");
+        return Err(1);
+    }
+
+    let blob = match fs::read(blob_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("zte-ponctl: cannot open {blob_path}: {e}");
+            return Err(1);
+        }
+    };
+    let n6 = zte_sys::pon::is_n6(&zte_sys::sysfs::resolve_path("/proc/device-tree/compatible"));
+    let (is_l95, actual_crc) = validate_manual_profile(blob_path, &blob, mode, n6)?;
 
     #[cfg(not(target_os = "linux"))]
     {
@@ -255,7 +273,7 @@ pub fn calibrate_bin_run(
         let out = if is_l95 {
             program_gn28l95(fd, bus, force, &blob, actual_crc)
         } else {
-            program_gn28l96(fd, bus, force, &blob, actual_crc)
+            program_gn28l96(fd, bus, force || n6, &blob, actual_crc)
         };
         unsafe { close(fd) };
         out
@@ -429,7 +447,7 @@ fn program_gn28l96(
     actual_crc: u32,
 ) -> Result<BinCalibRes, i32> {
     const UNLOCK_SEQ: [u8; 5] = [0x5d, 0x2c, 0x6a, 0xc9, 0x8b];
-    let chip_name = detect_chip_name(fd);
+    let chip_name = detect_chip_name(fd)?;
     let mut wrote = 0u32;
     let mut a0_present = false;
     let mut apd_head = [0u8; 4];
@@ -608,5 +626,40 @@ fn program_gn28l96(
             );
             Err(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zte_sys::uapi_pon::{ZTE_PON_MODE_XGPON, ZTE_PON_MODE_XGSPON};
+
+    #[test]
+    fn manual_calibration_requires_matching_embedded_mode_and_crc() {
+        let mut data = vec![0; 1024];
+        data[0x28..0x2f].copy_from_slice(b"GN28L96");
+        data[0x30..0x36].copy_from_slice(b"XGSPON");
+        let crc = crc32_ieee(&data);
+        data.extend_from_slice(&crc.to_le_bytes());
+        let exact = "bob_GN28L96_gpons.bin";
+        let wrong = "bob_GN28L96_gpon.bin";
+        assert_eq!(
+            validate_manual_profile(exact, &data, ZTE_PON_MODE_XGSPON, true),
+            Ok((false, crc))
+        );
+        assert!(validate_manual_profile(exact, &data, ZTE_PON_MODE_XGPON, true).is_err());
+        assert!(validate_manual_profile(wrong, &data, ZTE_PON_MODE_XGPON, true).is_err());
+        assert!(validate_manual_profile(exact, &data[..1024], ZTE_PON_MODE_XGSPON, true).is_err());
+        data[999] ^= 1;
+        assert!(validate_manual_profile(exact, &data, ZTE_PON_MODE_XGSPON, true).is_err());
+    }
+
+    #[test]
+    fn n3_legacy_gn28l95_no_trailer_is_not_accepted_on_n6() {
+        let mut data = vec![0; 1024];
+        data[0x28..0x2f].copy_from_slice(b"GN28L95");
+        let file = "bob_GN28L95_gpon.bin";
+        assert!(validate_manual_profile(file, &data, ZTE_PON_MODE_XGPON, false).is_ok());
+        assert!(validate_manual_profile(file, &data, ZTE_PON_MODE_XGPON, true).is_err());
     }
 }

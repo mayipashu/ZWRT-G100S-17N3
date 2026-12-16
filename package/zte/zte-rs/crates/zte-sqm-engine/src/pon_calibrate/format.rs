@@ -6,8 +6,7 @@
 use crate::common::crc32_ieee;
 use std::fmt;
 use zte_sys::uapi_pon::{
-    ZTE_PON_MODE_10GEPON_ASYM, ZTE_PON_MODE_10GEPON_SYM, ZTE_PON_MODE_EPON, ZTE_PON_MODE_GPON,
-    ZTE_PON_MODE_XGPON, ZTE_PON_MODE_XGSPON,
+    ZTE_PON_MODE_10GEPON_ASYM, ZTE_PON_MODE_10GEPON_SYM, ZTE_PON_MODE_EPON, ZTE_PON_MODE_XGPON,
 };
 
 pub const UX3326S_FILE_SIZE: usize = 5744;
@@ -60,39 +59,7 @@ impl fmt::Display for CalibError {
 /* --- PON Mode Helpers (exact match with uci_cfg.c) --- */
 
 pub fn pon_mode_from_str(s: &str) -> u8 {
-    let t = s.trim();
-    if t.is_empty() {
-        return ZTE_PON_MODE_XGPON;
-    }
-    if t.eq_ignore_ascii_case("xgpon") || t.eq_ignore_ascii_case("10gpon") || t == "7" {
-        return ZTE_PON_MODE_XGPON;
-    }
-    if t.eq_ignore_ascii_case("xgspon") || t == "8" {
-        return ZTE_PON_MODE_XGSPON;
-    }
-    if t.eq_ignore_ascii_case("gpon") || t == "6" {
-        return ZTE_PON_MODE_GPON;
-    }
-    if t.eq_ignore_ascii_case("10gepon")
-        || t.eq_ignore_ascii_case("10gepon_asym")
-        || t.eq_ignore_ascii_case("10gepon-asym")
-        || t.eq_ignore_ascii_case("xepon")
-        || t.eq_ignore_ascii_case("epon-10g")
-        || t == "1"
-    {
-        return ZTE_PON_MODE_10GEPON_ASYM;
-    }
-    if t.eq_ignore_ascii_case("10gepon_sym") || t.eq_ignore_ascii_case("10gepon-sym") || t == "4" {
-        return ZTE_PON_MODE_10GEPON_SYM;
-    }
-    if t.eq_ignore_ascii_case("epon")
-        || t.eq_ignore_ascii_case("epon-1g")
-        || t.eq_ignore_ascii_case("1gepon")
-        || t == "0"
-    {
-        return ZTE_PON_MODE_EPON;
-    }
-    ZTE_PON_MODE_XGPON
+    zte_sys::pon::parse_mode(s).unwrap_or(ZTE_PON_MODE_XGPON)
 }
 
 #[inline]
@@ -561,11 +528,29 @@ pub fn validate_bosa_1k_blob(blob_path: &str, data: &[u8]) -> Result<Bosa1kValid
             });
         }
     }
+    if !has_crc_trailer && !is_gn28l95_blob(blob_path, data) {
+        return Err(CalibError::InvalidSize(data.len()));
+    }
     Ok(Bosa1kValidation {
         has_crc_trailer,
         crc32: actual_crc,
         is_gn28l95: is_gn28l95_blob(blob_path, data),
     })
+}
+
+/// Validate at discovery and immediately before programming: the source can change
+/// after discovery, and a bad primary copy must not mask a valid same-mode backup.
+pub(crate) fn validate_bin_for_mode(
+    path: &str,
+    data: &[u8],
+    mode: u8,
+    n6: bool,
+) -> Result<Bosa1kValidation, CalibError> {
+    let val = validate_bosa_1k_blob(path, data)?;
+    if !zte_sys::pon::binary_profile_matches(path, data, mode, n6, val.is_gn28l95) {
+        return Err(CalibError::InvalidFormat);
+    }
+    Ok(val)
 }
 
 /* --- UX3326S 5744B FTTR BOSA Validation & Bit Packing --- */
@@ -761,24 +746,7 @@ fn tagh_copy_ascii(src: &[u8], max_len: usize, allow_space: bool) -> String {
     out
 }
 
-pub fn is_valid_gpon_sn12(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() != 12 {
-        return false;
-    }
-    if !b[0..4].iter().all(|c| c.is_ascii_alphanumeric())
-        || !b[4..12].iter().all(|c| c.is_ascii_hexdigit())
-    {
-        return false;
-    }
-    if s[0..4].eq_ignore_ascii_case("RCOM") {
-        return false;
-    }
-    if s[4..12].eq_ignore_ascii_case("00000000") || s[4..12].eq_ignore_ascii_case("FFFFFFFF") {
-        return false;
-    }
-    true
-}
+pub use zte_sys::pon::valid_sn12 as is_valid_gpon_sn12;
 
 /// Parse ZTE MTD `parameter tags` binary blob (`TAGH0201` TLV stream) with exact `uci_cfg.c` parity.
 pub fn parse_paramtag_buf(buf: &[u8]) -> Result<FactoryInfo, CalibError> {
@@ -824,11 +792,11 @@ pub fn parse_paramtag_buf(buf: &[u8]) -> Result<FactoryInfo, CalibError> {
                     );
                 }
             }
-            512 => out.sn = tagh_copy_ascii(val, 19, false),
+            512 => out.sn = zte_sys::pon::identity_tag(val),
             515 | 32_775 => out.hw_ver = tagh_copy_ascii(val, 31, true),
             516 | 32_774 => out.model = tagh_copy_ascii(val, 63, true),
-            2176 => out.vendor_id = tagh_copy_ascii(val, 7, false),
-            2177 => out.vssn = tagh_copy_ascii(val, 15, false),
+            2176 => out.vendor_id = zte_sys::pon::identity_tag(val),
+            2177 => out.vssn = zte_sys::pon::identity_tag(val),
             2179 => out.regid = tagh_copy_ascii(val, 79, false),
             2180 => gpon_pw = tagh_copy_ascii(val, 23, false),
             2181 => out.loid = tagh_copy_ascii(val, 31, false),
@@ -838,16 +806,7 @@ pub fn parse_paramtag_buf(buf: &[u8]) -> Result<FactoryInfo, CalibError> {
         cur += 6 + vlen;
     }
 
-    let vendor_vssn_ok = out.vendor_id.len() == 4
-        && out.vssn.len() == 8
-        && is_valid_gpon_sn12(&format!("{}{}", out.vendor_id, out.vssn));
-
-    if (out.sn.is_empty() || !is_valid_gpon_sn12(&out.sn)) && vendor_vssn_ok {
-        out.sn = format!("{}{}", out.vendor_id, out.vssn);
-    } else if out.sn.is_empty() && !out.vendor_id.is_empty() && !out.vssn.is_empty() {
-        let vssn_trunc: String = out.vssn.chars().take(15).collect();
-        out.sn = format!("{}{vssn_trunc}", out.vendor_id);
-    }
+    out.sn = zte_sys::pon::factory_sn(&out.sn, &out.vendor_id, &out.vssn).unwrap_or_default();
 
     if out.sn.is_empty() && out.mac.is_empty() {
         return Err(CalibError::NoData);

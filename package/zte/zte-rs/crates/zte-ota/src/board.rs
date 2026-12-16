@@ -65,6 +65,9 @@ pub fn normalize_board(raw: &str) -> String {
             "zte,g100s-17n3".to_string()
         }
         "zte_g100p-17n3-256m" => "zte,g100p-17n3-256m".to_string(),
+        "zte_g100p-17n6" | "zte,zxen-g100p-17n6" | "zte_zxen-g100p-17n6" => {
+            "zte,g100p-17n6".to_string()
+        }
         "zte_f7715tv3" => "zte,f7715tv3".to_string(),
         _ => lowered,
     }
@@ -75,6 +78,7 @@ pub fn board_display_label(board: &str) -> &'static str {
     match board {
         "zte,g100s-17n3" => "ZTE G100S-17N3",
         "zte,g100p-17n3-256m" => "ZTE G100P-17N3 (256M)",
+        "zte,g100p-17n6" => "ZTE G100P-17N6 (512M)",
         "zte,f7715tv3" => "ZTE F7715TV3 (256M)",
         _ => "Unknown ZTE Device",
     }
@@ -149,6 +153,7 @@ pub fn parse_proc_mtd(text: &str) -> Vec<MtdPartition> {
 /// Infer exact MTD flash layout `compat_version` and description for a normalized board.
 ///
 /// Strict hardware mapping:
+/// - `zte,g100p-17n6`: 16 MiB kernel, 464 MiB UBI, 256 KiB PEB, no rescue => "2.0"
 /// - `zte,g100s-17n3`:
 ///   - `kernel=0x01000000` + `ubi=0x1d000000` (no `rescue`) => `"2.0"` (464 MiB UBI)
 ///   - `kernel=0x01000000` + `rescue=0x01000000` + `ubi=0x1c000000` => `"3.0"` (448 MiB UBI + Rescue)
@@ -171,6 +176,15 @@ pub fn infer_compat_version(board: &str, parts: &[MtdPartition]) -> (Option<Stri
     }
 
     match board {
+        "zte,g100p-17n6" => {
+            if rescue.is_none() && u.size == 0x1d00_0000
+                && k.erasesize == 0x40000 && u.erasesize == 0x40000
+            {
+                (Some("2.0".to_string()), "464 MiB UBI layout (compat 2.0)".to_string())
+            } else {
+                (None, "Unsupported G100P-17N6 flash layout".to_string())
+            }
+        }
         "zte,g100s-17n3" => {
             if rescue.is_none() && u.size == 0x1d00_0000 {
                 (
@@ -333,6 +347,26 @@ mod tests {
         fs::create_dir_all(dir.join("tmp/sysinfo")).unwrap();
         fs::create_dir_all(dir.join("etc")).unwrap();
         dir
+    }
+
+    #[test]
+    fn n6_requires_exact_geometry_and_no_rescue() {
+        let id = "zte,g100p-17n6";
+        assert_eq!(normalize_board("ZTE_G100P-17N6"), id);
+        assert_eq!(normalize_board("zte,zxen-g100p-17n6"), id);
+        assert!(board_display_label(id).contains("G100P-17N6"));
+        let mtd = "mtd6: 01000000 00040000 \"kernel\"\nmtd7: 1d000000 00040000 \"ubi\"\n";
+        assert_eq!(
+            infer_compat_version(id, &parse_proc_mtd(mtd)).0.as_deref(),
+            Some("2.0")
+        );
+        for bad in [
+            mtd.replace("00040000", "00020000"),
+            mtd.replace("1d000000", "0d500000"),
+            format!("{mtd}mtd8: 01000000 00040000 \"rescue\"\n"),
+        ] {
+            assert_eq!(infer_compat_version(id, &parse_proc_mtd(&bad)).0, None);
+        }
     }
 
     #[test]

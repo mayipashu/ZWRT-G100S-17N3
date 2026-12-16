@@ -3,8 +3,7 @@
 //! and OEM source routing (UX3361/UX3360 INI, GN28L97/GN28L95 ASCII, 1028B/1024B binary).
 
 use super::format::{
-    find_mtd_in_proc_text, parse_bob_config_text, parse_oem_scalar_int_text, pon_mode_from_str,
-    pon_mode_is_epon, CalibCfgMap,
+    find_mtd_in_proc_text, parse_bob_config_text, parse_oem_scalar_int_text, validate_bin_for_mode, CalibCfgMap,
 };
 use crate::common::{
     atomic_write_file, has_mock_root, mount_jffs2_ro, resolve_sys_path, sleep_us, umount_dir,
@@ -13,7 +12,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use zte_sys::libc_ffi;
-use zte_sys::uapi_pon::{ZTE_PON_MODE_10GEPON_SYM, ZTE_PON_MODE_XGPON, ZTE_PON_MODE_XGSPON};
+use zte_sys::uapi_pon::{ZTE_PON_MODE_10GEPON_ASYM, ZTE_PON_MODE_EPON, ZTE_PON_MODE_GPON, ZTE_PON_MODE_XGPON};
 use zte_sys::uci::UciPackage;
 
 pub const ZTE_PON_CALIB_LOCK: &str = "/var/lock/zte-pon-calib.lock";
@@ -90,28 +89,7 @@ impl Drop for CalibLockGuard {
 /* --- Hardware Discovery Helpers --- */
 
 pub fn find_pon_i2c_bus(root_override: Option<&Path>) -> Option<i32> {
-    let sys_dir = resolve_sys_path(root_override, "/sys/bus/i2c/devices");
-    let rd = fs::read_dir(&sys_dir).ok()?;
-    let mut fallback = None;
-    for ent in rd.flatten() {
-        let name = ent.file_name();
-        let Some(ns) = name.to_str() else { continue };
-        let Some(idx_s) = ns.strip_prefix("i2c-") else {
-            continue;
-        };
-        let Ok(idx) = idx_s.parse::<i32>() else {
-            continue;
-        };
-        if let Ok(drv_name) = fs::read_to_string(ent.path().join("name")) {
-            if drv_name.contains("pon") || drv_name.contains("gpio") {
-                return Some(idx);
-            }
-        }
-        if idx == 0 {
-            fallback = Some(0);
-        }
-    }
-    fallback
+    zte_sys::pon::optical_i2c_bus(&resolve_sys_path(root_override, "/sys/bus/i2c/devices"))
 }
 
 pub fn find_mtd_dev(root_override: Option<&Path>, part_name: &str) -> Option<(String, String)> {
@@ -129,7 +107,7 @@ pub(crate) fn detect_pon_mode(root_override: Option<&Path>) -> u8 {
             .iter()
             .find(|s| s.stype == "pon" && s.name.as_deref() == Some("main"))
         {
-            return pon_mode_from_str(sec.get("mode").unwrap_or("xgpon"));
+            return zte_sys::pon::parse_mode(sec.get("mode").unwrap_or("xgpon")).unwrap_or(u8::MAX);
         }
     }
     ZTE_PON_MODE_XGPON
@@ -430,116 +408,52 @@ pub(crate) fn find_gn_ascii_in_mounts(mounts: &[CalibMount], is_gn97: bool) -> O
     None
 }
 
-fn find_bin_calib_file(dir: &Path, pon_mode: u8) -> Option<PathBuf> {
-    let want_epon = pon_mode_is_epon(pon_mode);
-    let want_sym = pon_mode == ZTE_PON_MODE_XGSPON || pon_mode == ZTE_PON_MODE_10GEPON_SYM;
-    const EPONS: &[&str] = &[
-        "bob_GN28L96_epons.bin",
-        "bobdefault_epons.bin",
-        "bob/bob_GN28L96_epons.bin",
-    ];
-    const EPON: &[&str] = &[
-        "bob_GN28L96_epon.bin",
-        "bob_GN28L95_epon.bin",
-        "bob_GN25L95_epon.bin",
-        "BOB_GN28L96_EPON.bin",
-        "bobdefault_epon.bin",
-        "bob/bob_GN28L96_epon.bin",
-        "bob/bob_GN28L95_epon.bin",
-    ];
-    const GPONS: &[&str] = &[
-        "bob_GN28L96_gpons.bin",
-        "bobdefault_gpons.bin",
-        "bob/bob_GN28L96_gpons.bin",
-    ];
-    const GPON: &[&str] = &[
-        "bob_GN28L96_gpon.bin",
-        "bob_GN28L95_gpon.bin",
-        "bob_GN25L95_gpon.bin",
-        "BOB_GN28L96_GPON.bin",
-        "bobdefault_gpon.bin",
-        "bob/bob_GN28L96_gpon.bin",
-        "bob/bob_GN28L95_gpon.bin",
-    ];
-    const GENERIC: &[&str] = &[
-        "bob.bin",
-        "GN28L96.bin",
-        "gn28l96.bin",
-        "GN28L95.bin",
-        "gn28l95.bin",
-        "GN25L95.bin",
-        "gn25l95.bin",
-        "bobdefault.bin",
-        "bob/bob.bin",
-        "bob/GN28L96.bin",
-        "bob/GN28L95.bin",
-        "bob/GN25L95.bin",
-        "bob/bobdefault.bin",
-    ];
-
-    let lists: [&[&str]; 4] = match (want_epon, want_sym) {
-        (true, true) => [EPONS, EPON, GPONS, GPON],
-        (true, false) => [EPON, EPONS, GPON, GPONS],
-        (false, true) => [GPONS, GPON, EPONS, EPON],
-        (false, false) => [GPON, GPONS, EPON, EPONS],
-    };
-
-    for list in lists {
-        for &c in list {
-            if let Some((fp, sz)) = file_nonempty(dir, c) {
-                if sz == 1028 || sz == 1024 {
-                    return Some(fp);
+pub(crate) fn find_bin_in_mounts(mounts: &[CalibMount], mode: u8, n6: bool) -> Option<CalibTarget> {
+    let mut names = Vec::new();
+    if let Some((file, _)) = zte_sys::pon::gn28l96_profile(mode) {
+        names.push(file);
+    }
+    if !n6 {
+        match mode {
+            ZTE_PON_MODE_EPON | ZTE_PON_MODE_10GEPON_ASYM => names.extend([
+                "bob_GN28L96_epon.bin",
+                "BOB_GN28L96_EPON.bin",
+                "bob_GN28L95_epon.bin",
+                "bob_GN25L95_epon.bin",
+                "bobdefault_epon.bin",
+            ]),
+            ZTE_PON_MODE_GPON | ZTE_PON_MODE_XGPON => names.extend([
+                "BOB_GN28L96_GPON.bin",
+                "bob_GN28L95_gpon.bin",
+                "bob_GN25L95_gpon.bin",
+                "bobdefault_gpon.bin",
+            ]),
+            _ => {}
+        }
+        names.extend([
+            "bob.bin",
+            "GN28L95.bin",
+            "gn28l95.bin",
+            "GN25L95.bin",
+            "gn25l95.bin",
+            "bobdefault.bin",
+        ]);
+    }
+    for name in names {
+        for (mnt_idx, m) in mounts.iter().enumerate() {
+            for base in [m.dir.clone(), m.dir.join("bob")] {
+                let Some((path, 1024 | 1028)) = file_nonempty(&base, name) else {
+                    continue;
+                };
+                let Ok(data) = fs::read(&path) else { continue };
+                if validate_bin_for_mode(name, &data, mode, n6).is_ok() {
+                    return Some(CalibTarget {
+                        kind: CalibTargetKind::Bin,
+                        mnt_idx,
+                        src_path: path,
+                    });
                 }
             }
-        }
-    }
-    for &c in GENERIC {
-        if let Some((fp, sz)) = file_nonempty(dir, c) {
-            if sz == 1028 || sz == 1024 {
-                return Some(fp);
-            }
-        }
-    }
-
-    let pref_tag = if want_epon { "epon" } else { "gpon" };
-    let mut fallback: Option<PathBuf> = None;
-    for sub in ["", "bob"] {
-        let sdir = if sub.is_empty() {
-            dir.to_path_buf()
-        } else {
-            dir.join(sub)
-        };
-        let Ok(rd) = fs::read_dir(&sdir) else { continue };
-        for ent in rd.flatten() {
-            let name = ent.file_name();
-            let Some(ns) = name.to_str() else { continue };
-            if !ns.to_ascii_lowercase().ends_with(".bin") {
-                continue;
-            }
-            let fp = ent.path();
-            if let Ok(md) = fs::metadata(&fp) {
-                if md.is_file() && (md.len() == 1028 || md.len() == 1024) {
-                    if ns.to_ascii_lowercase().contains(pref_tag) {
-                        return Some(fp);
-                    }
-                    if fallback.is_none() {
-                        fallback = Some(fp);
-                    }
-                }
-            }
-        }
-    }
-    fallback
-}
-
-pub(crate) fn find_bin_in_mounts(mounts: &[CalibMount], pon_mode: u8) -> Option<CalibTarget> {
-    for (m_idx, m) in mounts.iter().enumerate() {
-        if let Some(fp) = find_bin_calib_file(&m.dir, pon_mode) {
-            return Some(CalibTarget {
-                kind: CalibTargetKind::Bin,
-                mnt_idx: m_idx,
-                src_path: fp,
-            });
         }
     }
     None
@@ -548,6 +462,7 @@ pub(crate) fn find_bin_in_mounts(mounts: &[CalibMount], pon_mode: u8) -> Option<
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_calib_state_file(
     root_override: Option<&Path>,
+    mode: u8,
     status: &str,
     chip: &str,
     fmt: &str,
@@ -560,8 +475,9 @@ pub(crate) fn write_calib_state_file(
     a2_60: &[u8; 10],
     echo_stdout: bool,
 ) {
+    let requested_mode = zte_sys::pon::mode_name(mode);
     let body = format!(
-        "calib_status={status}\ncalib_chip={chip}\ncalib_format={fmt}\n\
+        "calib_requested_mode={requested_mode}\ncalib_status={status}\ncalib_chip={chip}\ncalib_format={fmt}\n\
          calib_part={}\ncalib_part_name={}\ncalib_source={}\n\
          calib_bus={bus}\ncalib_bytes={wrote}\n\
          apd_lut_head=0x{:02x} 0x{:02x} 0x{:02x} 0x{:02x}\n\

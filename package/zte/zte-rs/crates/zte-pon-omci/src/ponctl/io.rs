@@ -7,11 +7,12 @@ use crate::ctx::{FactoryInfo, UciCfg, ZTE_PON_CALIB_STATE, ZTE_PON_SOCK_PATH};
 use zte_pon_core::crypto::secure_zero;
 use zte_pon_core::uci_cfg::{find_mtd_dev, find_pon_i2c_bus, is_calib_lock_active, parse_mac_str};
 use crate::os_ffi::{
-    close, connect, copy_str_to_buf, i2c_reg_read, ifreq_buf, ioctl_ptr, open_path, read,
-    setsockopt, sockaddr_un, socket, socklen_t, timeval, write, AF_INET, AF_UNIX, ARPHRD_ETHER,
-    EINTR, EIO, ENODEV, O_CLOEXEC, O_RDONLY, O_RDWR, SIOCGIFHWADDR, SIOCSIFHWADDR,
-    SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, SO_RCVTIMEO, SO_SNDTIMEO,
+    close, connect, copy_str_to_buf, i2c_reg_read, ioctl_ptr, open_path, read, setsockopt,
+    sockaddr_un, socket, socklen_t, timeval, write, AF_INET, AF_UNIX, EINTR, EIO, ENODEV,
+    O_CLOEXEC, O_RDONLY, O_RDWR, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, SO_RCVTIMEO, SO_SNDTIMEO,
 };
+#[cfg(target_os = "linux")]
+use crate::os_ffi::{ifreq_buf, ARPHRD_ETHER, SIOCGIFHWADDR, SIOCSIFHWADDR};
 use crate::ponctl::format::{
     format_kernel_datapath_json, parse_lan_index, NetdevStat, OpticalTelemetry, SysfsExtra,
 };
@@ -134,6 +135,9 @@ fn mw_to_dbm(mw: f64) -> f64 {
 
 pub fn read_optical_telemetry(bus_override: i32) -> OpticalTelemetry {
     let mut opt = OpticalTelemetry::default();
+    if zte_sys::pon::is_n6(&resolve_path("/proc/device-tree/compatible")) {
+        opt.chip = "unknown".to_string();
+    }
 
     let mtd_found = find_mtd_dev("GN25L95_datas")
         .or_else(|| find_mtd_dev("GN25L95-datas"))
@@ -347,6 +351,13 @@ pub fn open_pon_rdonly(dev_path: &str) -> Result<(c_int, zte_pon_info), i32> {
 }
 
 pub fn send_kernel_cfg(dev_path: &str, kcfg: &zte_pon_config) -> i32 {
+    if kcfg.flags & zte_sys::uapi_pon::ZTE_PON_CFG_F_SET_CRED != 0 {
+        let sn = zte_sys::libc_ffi::cstr_from_buf(&kcfg.sn);
+        if kcfg.sn[0] != 0 && !zte_sys::pon::valid_sn(sn) {
+            eprintln!("zte-ponctl: {}", zte_sys::pon::SN_DIAGNOSTIC);
+            return 1;
+        }
+    }
     let fd = match open_path(dev_path, O_RDONLY | O_CLOEXEC, 0) {
         Ok(fd) => fd,
         Err(e) => {

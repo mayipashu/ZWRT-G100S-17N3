@@ -45,24 +45,13 @@ fn tagh_copy_ascii(src: &[u8], max_len: usize, allow_space: bool) -> String {
     out
 }
 
-pub fn is_valid_gpon_sn12(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() != 12 {
-        return false;
-    }
-    if !b[0..4].iter().all(|c| c.is_ascii_alphanumeric()) {
-        return false;
-    }
-    if !b[4..12].iter().all(|c| c.is_ascii_hexdigit()) {
-        return false;
-    }
-    if s[0..4].eq_ignore_ascii_case("RCOM") {
-        return false;
-    }
-    if s[4..12].eq_ignore_ascii_case("00000000") || s[4..12].eq_ignore_ascii_case("FFFFFFFF") {
-        return false;
-    }
-    true
+pub use zte_sys::pon::valid_sn12 as is_valid_gpon_sn12;
+
+pub(super) fn resolve_factory_sn(info: &mut FactoryInfo) {
+    // Stock TR-069 DeviceID/barcode can overwrite tag 512. Retain the reason, not the value.
+    let resolved = zte_sys::pon::factory_sn(&info.sn, &info.vendor_id, &info.vssn);
+    info.invalid_sn = resolved.is_none() && (info.invalid_sn || !info.sn.is_empty());
+    info.sn = resolved.unwrap_or_default();
 }
 
 pub fn is_valid_vendor_vssn(vendor_id: &str, vssn: &str) -> bool {
@@ -126,7 +115,7 @@ pub fn parse_paramtag_buf(buf: &[u8]) -> Result<FactoryInfo, i32> {
                 }
             }
             512 => {
-                out.sn = tagh_copy_ascii(val, 19, false);
+                out.sn = zte_sys::pon::identity_tag(val);
             }
             515 | 32775 => {
                 out.hw_ver = tagh_copy_ascii(val, 31, true);
@@ -135,10 +124,10 @@ pub fn parse_paramtag_buf(buf: &[u8]) -> Result<FactoryInfo, i32> {
                 out.model = tagh_copy_ascii(val, 63, true);
             }
             2176 => {
-                out.vendor_id = tagh_copy_ascii(val, 7, false);
+                out.vendor_id = zte_sys::pon::identity_tag(val);
             }
             2177 => {
-                out.vssn = tagh_copy_ascii(val, 15, false);
+                out.vssn = zte_sys::pon::identity_tag(val);
             }
             2179 => {
                 out.regid = tagh_copy_ascii(val, 79, false);
@@ -159,18 +148,8 @@ pub fn parse_paramtag_buf(buf: &[u8]) -> Result<FactoryInfo, i32> {
         cur += 6 + vlen;
     }
 
-    // G7615 CU (V1.1): tag 512 may hold a 19-char barcode while tags 2176+2177 hold the GPON SN.
-    if (out.sn.is_empty() || !is_valid_gpon_sn12(&out.sn))
-        && is_valid_vendor_vssn(&out.vendor_id, &out.vssn)
-    {
-        out.sn = format!("{}{}", &out.vendor_id[..4], &out.vssn[..8]);
-    } else if out.sn.is_empty() && !out.vendor_id.is_empty() && !out.vssn.is_empty() {
-        let v: String = out.vendor_id.chars().take(4).collect();
-        let s: String = out.vssn.chars().take(15).collect();
-        out.sn = format!("{v}{s}");
-    }
-
-    if out.sn.is_empty() && out.mac.is_empty() {
+    resolve_factory_sn(&mut out);
+    if out.sn.is_empty() && !out.invalid_sn && out.mac.is_empty() {
         secure_zero(&mut gpon_pw_buf);
         return Err(-ENODATA);
     }

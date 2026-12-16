@@ -390,8 +390,12 @@ pub fn finalize_uci_cfg(
     // Only provide hardware identity defaults (SN / hw_ver / model) when UCI
     // leaves them empty. Never backfill factory RegID/LOID/LOID password.
     if let Some(f) = fac.filter(|f| f.valid) {
-        if cfg.sn.is_empty() && !f.sn.is_empty() {
-            cfg.sn = trunc_bytes(&f.sn, 19);
+        if cfg.sn.is_empty() {
+            if zte_sys::pon::valid_sn(&f.sn) && parse_sn_8b(&f.sn).is_some() {
+                cfg.sn.clone_from(&f.sn);
+            } else if f.invalid_sn || !f.sn.is_empty() {
+                eprintln!("zte-pon: {}", zte_sys::pon::SN_DIAGNOSTIC);
+            }
         }
         if cfg.hw_ver.is_empty() && !f.hw_ver.is_empty() {
             cfg.hw_ver = trunc_bytes(&f.hw_ver, 14);
@@ -460,7 +464,6 @@ pub fn parse_mtd_proc_text(text: &str, part_name: &str) -> Option<(String, Strin
 /// Parses `/tmp/zte-pon-factory` cache key=value text.
 pub fn parse_factory_cache_str(text: &str) -> Option<FactoryInfo> {
     let mut out = FactoryInfo::default();
-    let mut saw_sn = false;
 
     for raw in text.lines() {
         let line = raw.trim_end_matches(['\r', '\n']);
@@ -472,10 +475,8 @@ pub fn parse_factory_cache_str(text: &str) -> Option<FactoryInfo> {
             "factory_param_part" => out.param_part = trunc_bytes(v, 31),
             "factory_model" => out.model = trunc_bytes(v, 63),
             "factory_hw_ver" => out.hw_ver = trunc_bytes(v, 31),
-            "factory_sn" => {
-                out.sn = trunc_bytes(v, 19);
-                saw_sn = !out.sn.is_empty();
-            }
+            "factory_sn" => out.sn = v.to_string(),
+            "factory_sn_invalid" => out.invalid_sn = v == "1",
             "factory_vendor_id" => out.vendor_id = trunc_bytes(v, 7),
             "factory_vssn" => out.vssn = trunc_bytes(v, 15),
             "factory_regid" => out.regid = trunc_bytes(v, 79),
@@ -486,7 +487,8 @@ pub fn parse_factory_cache_str(text: &str) -> Option<FactoryInfo> {
         }
     }
 
-    if saw_sn || !out.mac.is_empty() {
+    super::paramtag::resolve_factory_sn(&mut out);
+    if !out.sn.is_empty() || out.invalid_sn || !out.mac.is_empty() {
         out.valid = true;
         Some(out)
     } else {
@@ -501,6 +503,7 @@ pub fn format_factory_cache(info: &FactoryInfo) -> String {
          factory_model={}\n\
          factory_hw_ver={}\n\
          factory_sn={}\n\
+         factory_sn_invalid={}\n\
          factory_vendor_id={}\n\
          factory_vssn={}\n\
          factory_regid={}\n\
@@ -511,6 +514,7 @@ pub fn format_factory_cache(info: &FactoryInfo) -> String {
         info.model,
         info.hw_ver,
         info.sn,
+        u8::from(info.invalid_sn),
         info.vendor_id,
         info.vssn,
         info.regid,
