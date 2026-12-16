@@ -1,0 +1,124 @@
+name: Warm Build Cache (toolchain only)
+
+# 只编 tools + toolchain，把 staging_dir/host*、toolchain-*、dl、ccache 存进缓存。
+# 冷编译最慢的一步就是工具链；预热后 serdes-debug.yml 等构建可直接吃缓存。
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-cache-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  warm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
+            git gnutls-dev gperf haveged help2man intltool kmod libelf-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm mkisofs \
+            ninja-build openssl p7zip p7zip-full patch pkgconf python3 python3-nacl libjson-c-dev device-tree-compiler python3-pip python3-ply \
+            python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools \
+            subversion swig texinfo uglifyjs upx-ucl unzip wget xmlto xxd xz-utils zlib1g-dev zstd
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+
+      - name: Install the Go bootstrap SDK
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.6'
+          cache: false
+
+      - name: Prepare cache directories
+        run: mkdir -p .ccache tmp
+
+      - name: Restore build cache
+        id: cache-restore
+        uses: actions/cache/restore@v5
+        with:
+          key: zwrt-v231-warm-${{ github.sha }}
+          restore-keys: |
+            zwrt-v231-
+
+      - name: Prepare restored cache stamps
+        run: |
+          mkdir -p .ccache tmp
+          echo 1 > tmp/.build
+          if [ -d staging_dir ]; then
+            find staging_dir -type d -name stamp -not -path '*target*' -exec sh -c 'find "$1" -type f -exec touch {} +' _ {} \; 2>/dev/null || true
+            find staging_dir -maxdepth 1 -type d -exec touch {} + 2>/dev/null || true
+          fi
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          python3 -B scripts/zwrt/prepare-ksmbd.py --root "$PWD"
+          tools/g100s-17n3/prepare-cpufreq.sh
+          tools/g100s-17n3/prepare-luci-wireless.sh
+          tools/g100s-17n3/prepare-luci-theme.sh
+          tools/g100s-17n3/prepare-ttyd.sh
+          go_root=$(go env GOROOT)
+          printf 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$go_root" > "$RUNNER_TEMP/go.config"
+          tools/g100s-17n3/prepare-dual-profile.sh "$RUNNER_TEMP/g100.config" "$RUNNER_TEMP/go.config"
+          cp "$RUNNER_TEMP/g100.config" .config
+          echo 'CONFIG_CCACHE=y' >> .config
+          make defconfig
+
+      - name: Download toolchain sources
+        run: |
+          set -euo pipefail
+          for i in 1 2 3; do
+            make tools/download toolchain/download -j4 && break
+            sleep 5
+          done
+          find dl -size -1024c -type f -exec rm -f {} \; 2>/dev/null || true
+
+      - name: Build tools and toolchain
+        run: |
+          set -euo pipefail
+          make tools/install -j4 || make tools/install -j1 V=s
+          make toolchain/install -j4 || make toolchain/install -j1 V=s
+          mkdir -p tmp && echo 1 > tmp/.build
+
+      - name: Save build cache
+        if: ${{ success() && steps.cache-restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          key: zwrt-v231-warm-${{ github.sha }}
+          path: |
+            dl
+            .ccache
+            staging_dir/host
+            staging_dir/hostpkg
+            staging_dir/toolchain-*
+
+      - name: Cache size report
+        if: always()
+        run: |
+          du -sh dl .ccache staging_dir/host staging_dir/hostpkg staging_dir/toolchain-* 2>/dev/null || true
+          du -sh staging_dir 2>/dev/null || true
