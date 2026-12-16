@@ -1147,9 +1147,130 @@ async function runLiveRenderSuite() {
 	assert.match(detailText, /142 \/ 5120/, 'accel detail modal must show ZFP V4.0 zcam_used / zcam_capacity when present');
 	assert.match(detailText, /原生组播卸载/, 'accel detail modal must show native multicast offload row when present');
 	assert.match(detailText, /已开启 · 4 个活跃组/);
+	assert.equal(typeof dom3.window.__zwrtOpenOta, 'function', 'homepage must expose window.__zwrtOpenOta');
 	viewDef3._zwrtCleanup();
+	assert.equal(dom3.window.__zwrtOpenOta, undefined, 'cleanup must remove window.__zwrtOpenOta');
 
-	console.log('ALL FerroOS 3.0 HOMEPAGE CHECKS PASSED (static + packaging + contracts + live DOM + ZFP4 + rate/RTT + OTA lifecycle + Cmd+K + theme + XSS)');
+	// ── Preload Global Auto-Popup OTA Modal (preload/zte_ota_notify.js) ───
+	const notifyPath = path.join(homePkgDir, 'htdocs/luci-static/resources/preload/zte_ota_notify.js');
+	assert.equal(fs.existsSync(notifyPath), true, 'preload/zte_ota_notify.js must exist');
+	execFileSync(process.execPath, ['--check', notifyPath], { stdio: 'pipe' });
+	const notifySrc = fs.readFileSync(notifyPath, 'utf8');
+	assert.equal(/`/.test(notifySrc), false, 'zte_ota_notify.js must avoid template literals');
+	assert.equal(/\.(?:inner|outer)HTML\s*=|insertAdjacentHTML|document\.write|\beval\s*\(/.test(notifySrc), false, 'zte_ota_notify.js must never use unsafe DOM sinks');
+	assert.equal(/poll\.add\s*\(/.test(notifySrc), false, 'zte_ota_notify.js must not register background poll.add');
+	assert.equal(/\bel\(\s*['"]header['"]/.test(notifySrc), false, 'zte_ota_notify.js must not emit <header>');
+
+	function runNotifyScenario(opts) {
+		const domN = createFakeDom();
+		const ind = domN.document.createElement('div');
+		ind.setAttribute('id', 'indicators');
+		domN.document.body.appendChild(ind);
+		if (opts.hidden) domN.document.hidden = true;
+		if (opts.loginPage) {
+			const lf = domN.document.createElement('form');
+			lf.setAttribute('id', 'zwrtLoginForm');
+			domN.document.body.appendChild(lf);
+		}
+		const storage = Object.assign({}, opts.storage || {});
+		domN.window.localStorage = {
+			getItem: k => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null),
+			setItem: (k, v) => { storage[k] = String(v); },
+			removeItem: k => { delete storage[k]; }
+		};
+		const rpcCalls = [];
+		const baseclass = { extend: obj => obj };
+		const ctx = vm.createContext({
+			baseclass,
+			rpc: {
+				declare(spec) {
+					return function(...args) {
+						rpcCalls.push(spec.method);
+						if (spec.method === 'status') return Promise.resolve(opts.status);
+						if (spec.method === 'check') return opts.checkReject ? Promise.reject(new Error('403')) : Promise.resolve({ ok: true });
+						return Promise.resolve({});
+					};
+				}
+			},
+			L: { url: p => '/cgi-bin/luci/' + p, env: { sessionid: opts.unauth ? '' : 'sess123' } },
+			window: domN.window,
+			document: domN.document,
+			Date,
+			setTimeout: () => 1,
+			clearTimeout: () => {}
+		});
+		const cleaned = notifySrc.replace(/^'require [^']+';\s*$/gm, '');
+		const mod = vm.runInContext('(function(){\n' + cleaned + '\n})()', ctx);
+		const inst = Object.create(mod);
+		inst.__init__();
+		return { domN, storage, rpcCalls, inst };
+	}
+
+	// 1) Auto-pops modal + top badge on eligible update (and sanitizes XSS notes)
+	const updPayload = {
+		ok: true, available: true, phase: 'idle',
+		current_version: '3.0.1', latest_version: '3.0.2', update_available: true,
+		config: { enabled: true },
+		check: {
+			checked_at: Math.floor(Date.now() / 1000),
+			update_available: true, latest_version: '3.0.2',
+			board_supported: true, compat_matched: true, min_version_ok: true,
+			notes: '多镜像自动容灾 <img src=x onerror=alert(1)>'
+		}
+	};
+	const s1 = runNotifyScenario({ status: updPayload });
+	await flushMicrotasks();
+	assert.deepEqual(s1.rpcCalls, ['status']);
+	const modal1 = s1.domN.document.getElementById('ferroosOtaNotifyDialog');
+	assert.ok(modal1, 'eligible update must auto-open modal');
+	assert.match(modal1.textContent, /v3\.0\.1/);
+	assert.match(modal1.textContent, /v3\.0\.2/);
+	assert.match(modal1.textContent, /多镜像自动容灾/);
+	assert.ok(s1.domN.document.getElementById('ferroosOtaTopBadge'), 'non-home page must render top OTA badge');
+
+	// Clicking 稍后提醒 sets 6h snooze and closes modal
+	const snoozeBtn = modal1.querySelectorAll('button').find(b => b.textContent === '稍后提醒');
+	assert.ok(snoozeBtn);
+	snoozeBtn.click();
+	assert.equal(s1.domN.document.getElementById('ferroosOtaNotifyDialog'), null);
+	assert.ok(Number(s1.storage.ferroos_ota_snooze_until) > Date.now() + 5 * 3600 * 1000);
+
+	// 2) Snoozed or ignored same version suppresses modal but keeps top badge
+	const s2 = runNotifyScenario({ status: updPayload, storage: { ferroos_ota_ignored_ver: '3.0.2' } });
+	await flushMicrotasks();
+	assert.equal(s2.domN.document.getElementById('ferroosOtaNotifyDialog'), null, 'ignored version must suppress auto-popup');
+	assert.ok(s2.domN.document.getElementById('ferroosOtaTopBadge'), 'ignored version must still keep top badge');
+
+	// Next version (3.0.3) re-enables auto-popup automatically
+	const s3 = runNotifyScenario({
+		status: Object.assign({}, updPayload, { latest_version: '3.0.3', check: Object.assign({}, updPayload.check, { latest_version: '3.0.3' }) }),
+		storage: { ferroos_ota_ignored_ver: '3.0.2' }
+	});
+	await flushMicrotasks();
+	assert.ok(s3.domN.document.getElementById('ferroosOtaNotifyDialog'), 'newer version must override old ignored version');
+
+	// 3) Hidden tab, login page, or active download suppresses auto-popup
+	const sHidden = runNotifyScenario({ status: updPayload, hidden: true });
+	await flushMicrotasks();
+	assert.deepEqual(sHidden.rpcCalls, [], 'hidden tab must defer OTA status check');
+
+	const sLogin = runNotifyScenario({ status: updPayload, loginPage: true });
+	await flushMicrotasks();
+	assert.deepEqual(sLogin.rpcCalls, [], 'login page must never call OTA RPC');
+
+	const sDownloading = runNotifyScenario({ status: Object.assign({}, updPayload, { phase: 'downloading' }) });
+	await flushMicrotasks();
+	assert.equal(sDownloading.domN.document.getElementById('ferroosOtaNotifyDialog'), null, 'active download must not auto-popup');
+
+	// 4) Stale check triggers non-blocking check and swallows read-only rejection
+	const sStale = runNotifyScenario({
+		status: { ok: true, available: true, phase: 'idle', update_available: false, config: { enabled: true }, check: { checked_at: 0 } },
+		checkReject: true
+	});
+	await flushMicrotasks();
+	assert.deepEqual(sStale.rpcCalls, ['status', 'check']);
+
+	console.log('ALL FerroOS 3.0.2 HOMEPAGE & AUTO-POPUP OTA CHECKS PASSED');
 }
 
 runLiveRenderSuite().catch(err => {

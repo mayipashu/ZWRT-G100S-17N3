@@ -161,8 +161,14 @@ function openDialog(dlg) {
 	if (!dlg)
 		return;
 	if (typeof dlg.showModal === 'function') {
-		if (!dlg.open)
-			dlg.showModal();
+		if (!dlg.open) {
+			try {
+				dlg.showModal();
+			} catch (e) {
+				dlg.setAttribute('open', '');
+				dlg.open = true;
+			}
+		}
 	} else {
 		dlg.setAttribute('open', '');
 		dlg.open = true;
@@ -2195,7 +2201,7 @@ return view.extend({
 
 			/* Mirror Source Selector & Keep Config Checkbox */
 			var sources = [
-				{ id: 'auto', label: '自动加速' },
+				{ id: 'auto', label: '自动加速（多镜像）' },
 				{ id: 'direct', label: 'GitHub 直连' },
 				{ id: 'proxy', label: '国内镜像' }
 			];
@@ -3156,6 +3162,8 @@ return view.extend({
 			if (typeof window !== 'undefined') {
 				if (window.__zwrtOpenFinder === openFinder)
 					delete window.__zwrtOpenFinder;
+				if (window.__zwrtOpenOta === openOtaDialog)
+					delete window.__zwrtOpenOta;
 				window.removeEventListener('resize', onResize);
 				window.removeEventListener('pagehide', cleanup);
 				window.removeEventListener('beforeunload', cleanup);
@@ -3177,6 +3185,7 @@ return view.extend({
 		}
 
 		if (typeof window !== 'undefined') {
+			window.__zwrtOpenOta = openOtaDialog;
 			if (embeddedShell)
 				window.__zwrtOpenFinder = openFinder;
 			window.addEventListener('resize', onResize);
@@ -3198,6 +3207,17 @@ return view.extend({
 			applyHomeData(initHome);
 		else
 			pollHomeOnce();
+
+		if (typeof window !== 'undefined' && window.location && window.location.hash === '#ota') {
+			try {
+				if (window.history && typeof window.history.replaceState === 'function')
+					window.history.replaceState(null, '', (window.location.pathname || '') + (window.location.search || ''));
+			} catch (e) {}
+			setTimeout(function() {
+				if (!state.disposed)
+					openOtaDialog();
+			}, 0);
+		}
 
 		if (typeof poll !== 'undefined' && typeof poll.add === 'function')
 			poll.add(pollHomeOnce, 2);
