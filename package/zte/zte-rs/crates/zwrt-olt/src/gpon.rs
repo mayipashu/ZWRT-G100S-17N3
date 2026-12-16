@@ -490,7 +490,15 @@ impl GponMacHal {
         self.bus.write32(
             regs::pon_reg(reg::TDBA_CPU_CTRL, pon),
             (ctrl & !reg::TDBA_SN_FIELDS) | trigger,
-        )
+        )?;
+        // Let the 2-frame (250 us) quiet window transmit and any Serial_Number_ONU burst latch
+        // into GURX_UPPPFDTS before returning to an immediate poll_control().
+        #[cfg(not(test))]
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let _ = self.wait_sn_idle(pon)?;
+        }
+        Ok(())
     }
 
     /// Commits a pre-encoded slice of `GponBwmapEntry` entries to the inactive Ping-Pong map
@@ -749,7 +757,11 @@ impl GponMacHal {
         self.update_fields(pon, reg::TDBA_SU_CFG2, 0x000f_ffff, remaining)?;
         self.update_fields(pon, reg::TDBA_SU_CFG3, 0x000f_ffff, during_sn)?;
 
-        // Initial Ping-Pong BWmap bootstrap (`BwMapInitToHW`)
+        // Sub_DbaManagerEnable: Drv_Tcont_FuncSet(link, 1) enables `dba_tcont_en.tcont_func_en[0]`
+        // (preserving silicon default `reg2asc_last_gapmode1_cut[1] = 1`) before BwMapInitToHW.
+        self.update_fields(pon, reg::TDBA_TCONT_EN, 1 << 0, 1 << 0)?;
+
+        // Initial Ping-Pong BWmap bootstrap (`BwMapInitToHW` + `Drv_Tdmdba_SetMapCfg`)
         let cpu_ctrl = regs::pon_reg(reg::TDBA_CPU_CTRL, pon);
         let cbac = regs::pon_reg(reg::TDBA_CBAC, pon);
         let tmctrl = regs::pon_reg(reg::TDBA_TMCTRL, pon);
@@ -764,11 +776,8 @@ impl GponMacHal {
         self.bus
             .pon_indir_write(IndirBase::GponTdba, pon, reg::SUB_TDBA_MAPB, 0, &empty)?;
 
-        // BwMapInitToHW initializes both cyccon fields to zero.
-        self.bus.write32(regs::pon_reg(reg::TDBA_CYCMAPA_G, pon), 0)?;
-        self.bus.write32(regs::pon_reg(reg::TDBA_CYCMAPB_G, pon), 0)?;
-
-        // Wait for cbardy_g[16] == 1, then enable CBA (cbae[0] = 1)
+        // Wait for cbardy_g[16] == 1, enable CBA (cbae[0] = 1), then zero both cyccon fields
+        // matching Drv_Tdmdba_SetMapCfg inside BwMapInitToHW.
         let mut ready = false;
         for _ in 0..5_000 {
             let v = fabric::reject_all_ones_spi(self.bus.read32(cbac)?, cbac, "Stage D TDBA CBA 等待")?;
@@ -781,11 +790,14 @@ impl GponMacHal {
             return Err(OltError::Timeout("GPON TDBA CBA 未就绪 (cbardy_g=0)".to_string()));
         }
         self.bus.write32(cbac, 1)?;
+        self.bus.write32(regs::pon_reg(reg::TDBA_CYCMAPA_G, pon), 0)?;
+        self.bus.write32(regs::pon_reg(reg::TDBA_CYCMAPB_G, pon), 0)?;
         self.bus.write32(cpu_ctrl, 0)?; // release force_bwm
 
-        // Drv_G_DbaClockStart: periodical mode, toggle tmren without seeding timer_cnt.
+        // Sub_DbaManagerEnable: DbaClockEnable (tmren 0 -> 1) then Drv_CbaModeSet(link, 1).
         self.bus.write32(tmctrl, reg::TDBA_TMCTRL_RST)?;
         self.bus.write32(tmctrl, reg::TDBA_TMCTRL_EN)?;
+        self.bus.write32(cbac, 1)?;
         fabric::check_chip_alive(self.bus.as_ref(), "Stage D GPON TDBA/BWmap 配置后")?;
         Ok(())
     }
@@ -1489,6 +1501,7 @@ mod tests {
         assert_eq!(bus.peek_reg(reg::GURX_DELCFG), 0x2fab_5983);
         assert_eq!(bus.peek_reg(reg::GURX_WINCFG), 0x301d_211d);
         assert_eq!(bus.peek_reg(reg::GURX_PONRST), 0xa62e_9939);
+        assert_eq!(bus.peek_reg(reg::TDBA_TCONT_EN), 0x0000_0003);
         assert_eq!(bus.peek_reg(reg::TDBA_TMCTRL), 1);
 
         // Laser-off invariant after init: BIT0=1 (pondis_soft), BIT1=0 (txen)
@@ -1616,14 +1629,16 @@ mod tests {
                     (0x030ac9, 0),
                     (0x030ac8, 0x112c6c),
                     (0x030ac9, 0x970b),
+                    (0x030ad3, 3),
                     (0x030aca, 1),
                     (0x030a44, 0),
+                    (0x030a44, 1),
                     (0x030a40, 0),
                     (0x030a42, 0),
-                    (0x030a44, 1),
                     (0x030aca, 0),
                     (0x030a45, 0),
                     (0x030a45, 1),
+                    (0x030a44, 1),
                 ],
                 "{family:?}"
             );

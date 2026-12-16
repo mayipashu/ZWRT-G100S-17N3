@@ -1086,9 +1086,11 @@ impl InMemoryBus {
         st.regs.insert(regs::pub_fabric::MOPC_INIT_DONE, 1);
         st.regs.insert(gpon::GURX_INIT_DONE, gpon::GURX_INIT_DONE_MASK);
         st.regs.insert(gpon::GURX_PON_201, 0x07f9_03fd); // FPP REG 0x553 reset fields
-        // DBA ready status bits
+        // DBA ready status bits & silicon reset defaults (`reg2asc_last_gapmode1_cut[1]=1`)
         st.regs.insert(gpon::TDBA_CBAC, 1 << 16); // cbardy_g = 1
+        st.regs.insert(gpon::TDBA_TCONT_EN, 1 << 1); // tcont_func_en = 0 at reset
         st.regs.insert(xgpon::ODBA_CBAC, 1 << 16); // cbardy = 1
+        st.regs.insert(xgpon::ODBA_TCONT_EN, 1 << 1); // tcont_func_en = 0 at reset
         Self {
             state: Mutex::new(st),
             laser_allowed: AtomicBool::new(false),

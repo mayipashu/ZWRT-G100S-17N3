@@ -475,6 +475,10 @@ impl XgponMacHal {
             .write32(regs::pon_reg(reg::ODBA_SU_CFG3, pon), 1 << 20)?;
         self.bus
             .write32(regs::pon_reg(reg::ODBA_PLOAM, pon), (1 << 4) | 1)?;
+        // Sub_DbaManagerEnable: enable T-CONT/DBA function (`tcont_func_en[0] = 1`,
+        // preserving silicon default `reg2asc_last_gapmode1_cut[1] = 1`).
+        self.bus
+            .modify32(regs::pon_reg(reg::ODBA_TCONT_EN, pon), 0, 1 << 0)?;
 
         let cpu_ctrl = regs::pon_reg(reg::ODBA_CPU_CTRL, pon);
         let cbac = regs::pon_reg(reg::ODBA_CBAC, pon);

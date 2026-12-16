@@ -274,6 +274,15 @@ pub struct TickSummary {
     pub alarms_raised: Vec<AlarmRecord>,
 }
 
+fn merge_tick_summary(dst: &mut TickSummary, src: TickSummary) {
+    dst.control_msgs_processed += src.control_msgs_processed;
+    dst.newly_discovered.extend(src.newly_discovered);
+    dst.newly_provisioned.extend(src.newly_provisioned);
+    dst.optical_polled.extend(src.optical_polled);
+    dst.offline_cleaned.extend(src.offline_cleaned);
+    dst.alarms_raised.extend(src.alarms_raised);
+}
+
 /// Options for the explicit on-demand foreground `serve` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServeOptions {
@@ -529,7 +538,6 @@ pub struct OltEngine {
     last_optical_poll_secs: u64,
     optical_poll_interval_secs: u64,
     poll_tick: u64,
-    idle_ticks: u32,
 }
 
 impl OltEngine {
@@ -563,7 +571,6 @@ impl OltEngine {
             last_optical_poll_secs: 0,
             optical_poll_interval_secs: 30,
             poll_tick: 0,
-            idle_ticks: 0,
         }
     }
 
@@ -667,6 +674,10 @@ impl OltEngine {
     }
 
     /// Computes the next polling interval in milliseconds (`150 ms` during fast ranging).
+    ///
+    /// While the downstream laser is enabled, never back off to 10 s / 30 s between discovery
+    /// cycles: keeping `STEADY_POLL_MS` (2 s) guarantees every ONU in `O3-serial-number` receives
+    /// multiple SN quiet windows well inside the ITU-T G.984.3 10 s `TO1` timer.
     pub fn recommended_poll_interval_ms(&self) -> u64 {
         if !self.laser_enabled {
             return IDLE_POLL_SLOW_MS;
@@ -674,13 +685,7 @@ impl OltEngine {
         if self.has_ranging_onus() {
             return FAST_RANGING_POLL_MS;
         }
-        if self.online_onu_count() > 0 || self.idle_ticks < 5 {
-            STEADY_POLL_MS
-        } else if self.idle_ticks < 15 {
-            IDLE_POLL_MED_MS
-        } else {
-            IDLE_POLL_SLOW_MS
-        }
+        STEADY_POLL_MS
     }
 
     /// Coordinates PON LED with `/var/run/zte-leds-muted`:
@@ -1022,34 +1027,19 @@ impl OltEngine {
                     // This call programs the MAC; a hardware timeout here is not ONU silence.
                     self.hal.open_discovery_window(self.pon_port, Some(onu_id))?;
                     let follow = self.tick(now_secs)?;
-                    summary.control_msgs_processed += follow.control_msgs_processed;
-                    summary.newly_discovered.extend(follow.newly_discovered);
-                    summary.newly_provisioned.extend(follow.newly_provisioned);
-                    summary.optical_polled.extend(follow.optical_polled);
-                    summary.offline_cleaned.extend(follow.offline_cleaned);
-                    summary.alarms_raised.extend(follow.alarms_raised);
+                    merge_tick_summary(&mut summary, follow);
                 }
-            } else if self.poll_tick % 3 == 1 {
-                self.send_broadcast_overhead()?;
+            } else {
+                // Broadcast Upstream_Overhead + Extended_Burst_Length every 3 steady ticks (~6 s)
+                // to wake newly attached O2 ONUs without perturbing O3 ONUs on every tick, while
+                // opening an SN quiet window on EVERY steady tick (~2 s) so O3 ONUs always receive
+                // multiple SN grants inside their 10 s ITU-T G.984.3 TO1 timer.
+                if self.poll_tick % 3 == 1 {
+                    self.send_broadcast_overhead()?;
+                }
                 self.hal.open_discovery_window(self.pon_port, None)?;
                 let follow = self.tick(now_secs)?;
-                summary.control_msgs_processed += follow.control_msgs_processed;
-                summary.newly_discovered.extend(follow.newly_discovered);
-                summary.newly_provisioned.extend(follow.newly_provisioned);
-                summary.optical_polled.extend(follow.optical_polled);
-                summary.offline_cleaned.extend(follow.offline_cleaned);
-                summary.alarms_raised.extend(follow.alarms_raised);
-            }
-
-            let active = summary.control_msgs_processed > 0
-                || !summary.newly_discovered.is_empty()
-                || !summary.newly_provisioned.is_empty()
-                || self.has_ranging_onus()
-                || self.online_onu_count() > 0;
-            if active {
-                self.idle_ticks = 0;
-            } else if self.idle_ticks < 32 {
-                self.idle_ticks += 1;
+                merge_tick_summary(&mut summary, follow);
             }
         }
 
@@ -1113,7 +1103,28 @@ impl OltEngine {
 
     fn execute_discover_action(&mut self, now_secs: u64) -> Result<TickSummary> {
         self.trigger_discovery()?;
-        self.tick(now_secs)
+        let mut summary = self.tick(now_secs)?;
+        if matches!(
+            self.family(),
+            PonFamily::Gpon | PonFamily::GponSym | PonFamily::XgPon | PonFamily::XgsPon
+        ) && summary.control_msgs_processed == 0
+            && summary.newly_discovered.is_empty()
+        {
+            // A slave ONU waking from O2 -> PHY operational -> O3 after Upstream_Overhead
+            // may need >100 ms before answering an SN grant. Probe two follow-up pure quiet
+            // windows (~500 ms total, well inside the 5 s discover IPC timeout).
+            for _ in 0..2 {
+                #[cfg(not(test))]
+                thread::sleep(Duration::from_millis(250));
+                self.hal.open_discovery_window(self.pon_port, None)?;
+                let follow = self.tick(now_secs)?;
+                merge_tick_summary(&mut summary, follow);
+                if summary.control_msgs_processed > 0 || !summary.newly_discovered.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(summary)
     }
 
     /// Runs the on-demand foreground service loop until `stop_flag` becomes `true` (or `max_steps` reached).
@@ -4086,6 +4097,68 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_discovery_cadence_opens_quiet_window_every_steady_tick_within_to1() {
+        use crate::bus::BusOp;
+
+        let spi = Arc::new(InMemoryBus::new_zx279201());
+        let i2c = Arc::new(MockUx3326I2c::with_gpio6_bus(spi.clone()));
+        i2c.seed_ddm_6d([0x28, 0x80, 0x80, 0xe8, 0x18, 0x6a, 0x4e, 0x20, 0x00, 0x64]);
+        let guard = LaserSafetyGuard::arm(spi.clone(), 0, None, None).unwrap();
+        let xcvr = Ux3326Transceiver::new(i2c, Some(make_test_cal())).with_sleep_enabled(false);
+        spi.set_laser_allowed(true);
+        let hal = Box::new(GponMacHal::new(spi.clone(), PonFamily::Gpon).unwrap());
+        let policy = MonitoringPolicy::new(
+            PolicyConfig::transparent(),
+            Box::new(MemoryFttrSysfs::new()),
+        );
+        let mut engine = OltEngine::new(0, hal, Box::new(DummyOmci), policy)
+            .with_ux3326(xcvr, Some(spi.clone()))
+            .with_safety_guard(guard);
+        engine.start(true).unwrap();
+
+        // After 20 consecutive idle ticks with 0 online ONUs, polling must NEVER back off
+        // past STEADY_POLL_MS (2 s), every tick must trigger an SN quiet window (`0x030aca`),
+        // and Upstream_Overhead + EBL must broadcast every 3rd tick (~6 s) so O3 ONUs
+        // always receive multiple uninterrupted quiet windows within their 10 s TO1 timer.
+        spi.clear_ops();
+        let mut sn_triggers = 0usize;
+        let mut overhead_txs = 0usize;
+        for step in 1u64..=20 {
+            spi.clear_ops();
+            let (_summary, next_ms) = engine.ranging_step(step * 2).unwrap();
+            assert_eq!(next_ms, STEADY_POLL_MS, "step {step} backed off past 2 s");
+            let ops = spi.ops();
+            let triggers = ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        BusOp::Write {
+                            addr: gpon_reg::TDBA_CPU_CTRL,
+                            val,
+                        } if (val & gpon_reg::TDBA_SN_START) != 0
+                    )
+                })
+                .count();
+            assert_eq!(triggers, 1, "step {step} must emit an SN quiet window");
+            sn_triggers += triggers;
+
+            let ploam_ctls = ops
+                .iter()
+                .filter(|op| matches!(op, BusOp::Write { addr: gpon_reg::GDTX_DPLM_CTL, .. }))
+                .count();
+            if step % 3 == 1 {
+                assert_eq!(ploam_ctls, 2, "step {step} must broadcast Upstream_Overhead + EBL");
+                overhead_txs += 1;
+            } else {
+                assert_eq!(ploam_ctls, 0, "step {step} must issue a pure quiet window");
+            }
+        }
+        assert_eq!(sn_triggers, 20);
+        assert_eq!(overhead_txs, 7);
     }
 }
 
