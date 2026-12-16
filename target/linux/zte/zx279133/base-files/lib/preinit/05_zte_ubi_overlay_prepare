@@ -36,7 +36,9 @@ do_zte_ubi_overlay_prepare() {
 	fi
 	[ "$board" = "zte,zx279133-sr1010" ] && return 0
 
-	mtd_idx="$(sed -n 's/^mtd\([0-9]\+\):.*"\(ubi\|rootfs_data\)"$/\1/p' /proc/mtd 2>/dev/null | head -n1)"
+	mtd_idx="$(awk -F '[:"]' '$1 ~ /^mtd[0-9]+$/ && ($3 == "ubi" || $3 == "rootfs_data") {
+		print substr($1, 4); exit
+	}' /proc/mtd 2>/dev/null)"
 	[ -n "$mtd_idx" ] || return 0
 
 	command -v ubiattach >/dev/null 2>&1 || return 0
@@ -81,7 +83,7 @@ do_zte_ubi_overlay_prepare() {
 	# Never fall through to destructive ubiformat/flash_erase/ubirmvol on
 	# shared-UBI boards whose permanent SquashFS rootfs resides inside `ubi`.
 	case "$board" in
-		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,f7005mv3|zte,zx279133-sr1010-max|zte,g7615|zte,g7615-cu|zte,g7615-ct)
+		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6|zte,f7005mv3|zte,zx279133-sr1010-max|zte,g7615|zte,g7615-cu|zte,g7615-ct)
 			echo "zx279133-preinit: shared-UBI board $board without visible rootfs volume; refusing destructive recovery" > /dev/kmsg
 			zte_ubi_ensure_nodes
 			return 0

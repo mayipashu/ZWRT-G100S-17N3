@@ -1,5 +1,5 @@
 #!/bin/sh
-grep -qE 'zte,(g100s-17n3|g100p-17n3-256m)' /proc/device-tree/compatible 2>/dev/null || exit 0
+grep -qE 'zte,(g100s-17n3|g100p-17n3-256m|g100p-17n6)' /proc/device-tree/compatible 2>/dev/null || exit 0
 
 # Record 448 MiB UBI + 16 MiB rescue compat_version=3.0
 if grep -q '^mtd[0-9]\+: 1c000000 .* "ubi"$' /proc/mtd 2>/dev/null && \

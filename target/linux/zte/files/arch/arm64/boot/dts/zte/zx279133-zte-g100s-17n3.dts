@@ -56,7 +56,7 @@
 		};
 
 		/* Wi-Fi WOE 直写 DDR 区（32 MiB，no-map） */
-#ifndef G100_FLASH_256M
+#if !defined(G100_FLASH_256M) && !defined(G100_NO_TCF)
 		/* TCF descriptors are not TX payloads or the BA reorder pool.
 		 * Keep every existing DMA carveout and the 256M NAND DTB intact.
 		 */
@@ -565,7 +565,7 @@
 #endif /* G100_FLASH_256M */
 
 &woe {
-#ifdef G100_FLASH_256M
+#if defined(G100_FLASH_256M) || defined(G100_NO_TCF)
 	memory-region = <&woe_ddr_reserved>;
 #else
 	memory-region = <&woe_ddr_reserved>, <&woe_tcf_reserved>;

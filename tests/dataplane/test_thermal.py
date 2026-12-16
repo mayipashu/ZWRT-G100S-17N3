@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Compile both G100 device trees and inspect their merged cooling policy.
+"""Compile all G100 device trees and inspect their merged cooling policy.
 
 Use LINUX_DIR for upstream dt-bindings. Without a Linux tree, fixtures supply
 only unrelated generic IRQ/GPIO/button/LED constants; vendor clock/reset
@@ -16,7 +16,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 ZTE = ROOT / 'target/linux/zte'
 DTS = ZTE / 'files/arch/arm64/boot/dts/zte'
-G100 = ('zx279133-zte-g100s-17n3.dts', 'zx279133-zte-g100p-17n3-256m.dts')
+G100 = ('zx279133-zte-g100s-17n3.dts', 'zx279133-zte-g100p-17n3-256m.dts',
+        'zx279133-zte-g100p-17n6.dts')
 GENERIC = {
     'input/input.h': '#define KEY_RESTART 408\n#define KEY_RFKILL 247',
     'leds/common.h': '#define LED_COLOR_ID_GREEN 2\n#define LED_COLOR_ID_RED 1\n' +

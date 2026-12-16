@@ -42,7 +42,7 @@ zte,zx279133-sr1010|zte,zx279133-sr1010-max)
 	ucidef_set_led_netdev "lan3" "LAN3" "sr1010:lan3" "$lan3_dev" "link"
 	ucidef_set_led_netdev "lan4" "LAN4" "sr1010:lan4" "$lan4_dev" "link"
 	;;
-zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m)
+zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6)
 	# green:pon and red:los are driven dynamically by zte-pond;
 	# green:wlan uses DTS linux,default-trigger="phy0radio" so both 2.4G and 5G
 	# control it without S96led dark-on-boot reset or 20 Hz bitbang I2C traffic.

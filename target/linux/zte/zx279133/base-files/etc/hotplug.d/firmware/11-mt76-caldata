@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Extract per-unit MT7993 factory RF calibration (/caldata[0:7680]) and
 # factory Wi-Fi MACs (/paramtag tags 0x0101/0x0102) from read-only JFFS2
-# mtd:wlan on ZTE ZXEN G100S-17N3, with safe ROM EEPROM fallback.
+# mtd:wlan on G100 boards, with safe ROM EEPROM fallback.
 
 [ -e "/lib/firmware/$FIRMWARE" ] && exit 0
 
@@ -16,7 +16,7 @@ esac
 . /lib/functions/caldata.sh
 
 case "$(board_name)" in
-zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m) ;;
+zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6) ;;
 *) exit 0 ;;
 esac
 

@@ -389,7 +389,7 @@ define KernelPackage/fs-ksmbd
   FILES:= \
 	 $(LINUX_DIR)/fs/smb/server/ksmbd.ko
   # The G100 init script loads the server only for a usable share.
-  AUTOLOAD:=$(if $(filter y,$(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100s-17n3) $(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100p-17n3-256m) $(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100s-17n3) $(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n3-256m)),,$(call AutoLoad,41,ksmbd))
+  AUTOLOAD:=$(if $(filter y,$(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100s-17n3) $(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100p-17n3-256m) $(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100p-17n6) $(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100s-17n3) $(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n3-256m) $(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n6)),,$(call AutoLoad,41,ksmbd))
 endef
 
 define KernelPackage/fs-ksmbd/description

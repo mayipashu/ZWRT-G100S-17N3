@@ -9,7 +9,7 @@
  
  #include <fcntl.h>
  #include <stdio.h>
-@@ -32,10 +34,48 @@
+@@ -32,10 +34,49 @@
  static struct uloop_process upgrade_proc;
  unsigned int debug = 2;
  
@@ -32,6 +32,7 @@
 +	close(fd);
 +	if (n <= 0 || (strcmp(board, "zte,g100s-17n3") &&
 +		       strcmp(board, "zte,zxen-g100s-17n3") &&
++		       strcmp(board, "zte,g100p-17n6") &&
 +		       strcmp(board, "zte,g100p-17n3-256m")))
 +		return false;
 +
@@ -58,7 +59,7 @@
  	uloop_end();
  }
  
-@@ -57,7 +97,9 @@
+@@ -57,7 +98,9 @@
  	}
  
  	uloop_process_add(&upgrade_proc);

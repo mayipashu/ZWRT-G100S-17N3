@@ -100,7 +100,7 @@ config wifi-iface 'default_radio{i}'
             "wireless.default_radio1.uapsd": "0",
         }
 
-        for board in ("g100s-17n3", "g100p-17n3-256m"):
+        for board in ("g100s-17n3", "g100p-17n3-256m", "g100p-17n6"):
             initial(board)
             run()
             assert get("wireless.radio1.htmode") == "EHT160"

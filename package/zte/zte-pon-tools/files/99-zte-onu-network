@@ -19,6 +19,7 @@ zte,g100s-17n3|zte,zxen-g100s-17n3)
 	uci -q set network.lan.ipaddr=192.168.100.1
 	;;
 *)
+	# Both G100P profiles, including zte,g100p-17n6, use the standard LAN address.
 	uci -q set network.lan.ipaddr=192.168.1.1
 	;;
 esac

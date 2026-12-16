@@ -114,6 +114,7 @@ int main(void)
                       src.index("static void zx201_cleanup_rj45_notifier(")]
         self.assertIn("of_machine_is_compatible(\"zte,g100s-17n3\")", src)
         self.assertIn("of_machine_is_compatible(\"zte,g100p-17n3-256m\")", src)
+        self.assertIn('of_machine_is_compatible("zte,g100p-17n6")', src)
         self.assertNotIn("ZX201_PON_", program)
         cleanup = function(src, "static void zx201_cleanup_rj45_notifier(")
         self.assertLess(cleanup.index("unregister_netdevice_notifier"),

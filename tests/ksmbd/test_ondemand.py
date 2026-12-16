@@ -129,6 +129,7 @@ start_service
         stub.chmod(0o700)
         for name, enabled, action, expected in (("zte,g100p-17n3-256m", "1", "add", ["reload"]),
                                                ("zte,g100s-17n3", "1", "remove", ["reload"]),
+                                               ("zte,g100p-17n6", "1", "add", ["reload"]),
                                                ("zte,g100s-17n3", "0", "add", []),
                                                ("zte,g7615", "1", "add", [])):
             self.board.write_text(name + "\n")
@@ -137,10 +138,10 @@ start_service
             self.assertEqual(result, expected)
 
     @unittest.skipUnless(shutil.which("make"), "host make required")
-    def test_no_kernel_autoload_on_either_g100(self):
+    def test_no_kernel_autoload_on_any_g100(self):
         fs = (ROOT / "package/kernel/linux/modules/fs.mk").read_text()
         line = next(line.strip() for line in fs.splitlines() if "AutoLoad,41,ksmbd" in line)
-        for board, expected in (("g100s-17n3", ""), ("g100p-17n3-256m", ""), ("g7615", "ksmbd")):
+        for board, expected in (("g100s-17n3", ""), ("g100p-17n3-256m", ""), ("g100p-17n6", ""), ("g7615", "ksmbd")):
             script = f'CONFIG_TARGET_zte_zx279133_DEVICE_zte_{board}=y\nAutoLoad=$(2)\n{line}\nall:\n\t@echo "$(AUTOLOAD)"\n'
             out = subprocess.run(["make", "-f", "-"], input=script, text=True,
                                  capture_output=True, cwd=self.d, check=True)

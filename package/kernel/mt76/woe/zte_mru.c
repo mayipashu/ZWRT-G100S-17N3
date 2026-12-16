@@ -18,7 +18,8 @@ static bool zte_mru_supported(struct mt7996_dev *dev)
 {
 	return is_mt7990(&dev->mt76) && dev->has_eht &&
 	       (of_machine_is_compatible("zte,g100s-17n3") ||
-		of_machine_is_compatible("zte,g100p-17n3-256m"));
+		of_machine_is_compatible("zte,g100p-17n3-256m") ||
+		of_machine_is_compatible("zte,g100p-17n6"));
 }
 
 static bool zte_mru_ready(struct mt7996_dev *dev)

@@ -49,6 +49,8 @@ class RecoveryGuard(unittest.TestCase):
         check(True)
         b.write_bytes(b"zte,g100p-17n3-256m\0zte,zx279133\0")
         check(True)
+        b.write_bytes(b"zte,g100p-17n6\0zte,zx279133\0")
+        check(True)
         m.chmod(0o666)
         check(False)
         m.chmod(0o600)
@@ -80,6 +82,7 @@ tar() { return "$RC"; }
 do_mount_root
 """
         for board, status, expected in (("zte,g100s-17n3", 0, "ok"), ("zte,g100p-17n3-256m", 1, "failed"),
+                                        ("zte,g100p-17n6", 0, "ok"), ("zte,g100p-17n6", 1, "failed"),
                                         ("zte,g7615", 1, None)):
             marker.unlink(missing_ok=True)
             (self.d / "tmp/sysinfo/board_name").write_text(board + "\n")

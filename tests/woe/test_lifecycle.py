@@ -40,11 +40,28 @@ class WoeLifecycleTests(unittest.TestCase):
         init = DRIVER.split("void mt7996_zte_woe_init(", 1)[1].split("\n}", 1)[0]
         check_order(self, init, "!is_mt7990(mdev)", 'of_machine_is_compatible("zte,g100s-17n3")',
                     'of_machine_is_compatible("zte,g100p-17n3-256m")',
+                    'of_machine_is_compatible("zte,g100p-17n6")',
                     "woe_init_all(i, mt76_chip(mdev)", "token_start < 1024",
                     "token_start <= ctx->bands[0].token_end", "zte_woe_register_wifi_ops",
                     "mdev->token_size = 1024", "fail:", "zte_woe_unregister_wifi_ops")
         self.assertNotIn("module_param(zte_woe_rx_bind", DRIVER)
         self.assertNotIn("zte_woe_bind_rx_ring(", DRIVER)
+
+    def test_n6_paired_woe_without_tcf(self):
+        from test_backend import build_sources, body
+        with tempfile.TemporaryDirectory() as tmp:
+            build_sources(Path(tmp))
+            src = (Path(tmp) / "zx279133-woe.c").read_text()
+        paired = src.split("w->paired_ports =", 1)[1].split(";", 1)[0]
+        for board in ("zte,g100s-17n3", "zte,g100p-17n3-256m", "zte,g100p-17n6"):
+            self.assertIn(board, paired)
+            self.assertIn(board, (WOE / "zte_mru.c").read_text())
+        selection = body(src, "static int zx133_tcf_region(")
+        check_order(self, selection, '!of_property_read_bool(np, "zte,g100s-tcf")',
+                    "return 0;", '!of_machine_is_compatible("zte,g100s-17n3")', "return -EINVAL;")
+        self.assertNotIn("g100p-", selection)
+        self.assertRegex(DRIVER, r'if \(of_machine_is_compatible\("zte,g100s-17n3"\)\) \{\s*'
+                                r'int mode = zte_woe_tcf_start\(zte_tcf\);')
 
     def test_both_queues_before_enable(self):
         self.assertEqual(ADDED.count("mt7996_zte_woe_attach_queues("), 1)

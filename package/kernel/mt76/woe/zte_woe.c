@@ -1753,7 +1753,8 @@ void mt7996_zte_woe_init(struct mt7996_dev *dev)
 	/* A multi-profile APK can be installed on other ZX279133 boards. */
 	if (!zte_woe_en || !is_mt7990(mdev) ||
 	    !(of_machine_is_compatible("zte,g100s-17n3") ||
-	      of_machine_is_compatible("zte,g100p-17n3-256m")) ||
+	      of_machine_is_compatible("zte,g100p-17n3-256m") ||
+	      of_machine_is_compatible("zte,g100p-17n6")) ||
 	    !zte_woe_available() ||
 	    mtk_wed_device_active(&mdev->mmio.wed) ||
 	    mtk_wed_device_active(&mdev->mmio.wed_hif2) ||

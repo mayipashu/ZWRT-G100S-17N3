@@ -50,7 +50,7 @@ do_mount_root() {
 		# Prevent configuration corruption on a power loss
 		sync || restore_status=failed
 		case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
-			zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m)
+			zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6)
 				printf '%s\n' "$restore_status" >/tmp/zwrt-config-restored
 				[ "$restore_status" = ok ] || echo "升级配置恢复失败，请检查备份并手动恢复。" >/dev/kmsg
 				;;

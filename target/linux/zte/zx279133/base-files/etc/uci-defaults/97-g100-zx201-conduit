@@ -4,7 +4,7 @@
 # unaddressed transport when board detection and the running DT agree.
 board="$(cat /tmp/sysinfo/board_name)" || exit 0
 case "$board" in
-	zte,g100s-17n3|zte,g100p-17n3-256m) ;;
+	zte,g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6) ;;
 	*) exit 0 ;;
 esac
 

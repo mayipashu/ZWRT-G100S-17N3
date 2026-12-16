@@ -94,7 +94,7 @@ EOF
 }
 
 g100_preflight() {
-	local cmd backup_size=0 free leb vol count root name
+	local cmd backup_size=0 free leb vol count root name part bad
 	# Never delete the current root or a still-mounted data volume.
 	awk '
 		$2 == "/" && $3 ~ /^(rootfs|tmpfs|ramfs)$/ { in_ram=1 }
@@ -107,6 +107,16 @@ g100_preflight() {
 	done
 	[ -c "/dev/mtd$kmtd" ] && [ -c "/dev/mtd$umtd" ] &&
 		zte_mtd_is_writeable "$kmtd" && zte_mtd_is_writeable "$umtd" || return 1
+	# N6 boots a fixed 15 MiB NAND read: all of it must fit, not just the
+	# payload. Check before removing either live UBI volume.
+	if [ "$board" = zte,g100p-17n6 ]; then
+		for part in "$kmtd" "$umtd"; do
+			[ "$(cat "/sys/class/mtd/mtd$part/erasesize")" = 262144 ] &&
+				[ "$(cat "/sys/class/mtd/mtd$part/writesize")" = 4096 ] || return 1
+		done
+		bad="$(cat "/sys/class/mtd/mtd$kmtd/bad_blocks")" || return 1
+		case "$bad" in 0|1|2|3|4) ;; *) return 1 ;; esac
+	fi
 	if [ -n "$UPGRADE_BACKUP" ]; then
 		[ "$UPGRADE_BACKUP" = /tmp/sysupgrade.tgz ] && [ -s "$UPGRADE_BACKUP" ] &&
 			gunzip -t "$UPGRADE_BACKUP" && tar tzf "$UPGRADE_BACKUP" >/dev/null || return 1

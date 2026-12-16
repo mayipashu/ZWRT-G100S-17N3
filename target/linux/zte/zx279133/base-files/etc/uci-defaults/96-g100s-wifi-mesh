@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Safe first-boot Wi-Fi / roaming defaults for ZTE ZXEN G100S-17N3 / G100P-17N3.
+# Safe first-boot Wi-Fi / roaming defaults for ZTE ZXEN G100 boards.
 # Strictly idempotent and sysupgrade-safe:
 #   - Guarded by persistent markers system.@system[0].g100s_wifi_mesh_init,
 #     g100s_mt7996e_mru_init, g100s_wifi_lowlat_v213 and g100s_wifi_mlo_lowlat_v221
@@ -11,7 +11,7 @@
 
 [ -r /proc/device-tree/compatible ] || exit 0
 tr '\0' '\n' < /proc/device-tree/compatible | \
-	grep -qE '^zte,((zxen-)?g100s-17n3|g100p-17n3-256m)$' || exit 0
+	grep -qE '^zte,((zxen-)?g100s-17n3|g100p-17n3-256m|g100p-17n6)$' || exit 0
 
 _defer=0
 

@@ -87,7 +87,7 @@ print(*data, sep='\\n') if isinstance(data, list) else print(data)
         return (self.root / 'actions').read_text().splitlines()
 
     def test_upgrade_and_repeat(self):
-        for model in ('zte,g100s-17n3', 'zte,g100p-17n3-256m'):
+        for model in ('zte,g100s-17n3', 'zte,g100p-17n3-256m', 'zte,g100p-17n6'):
             self.board(model)
             existing = "network.lan=interface\nnetwork.lan.device='br-lan'\n"
             self.write('network', existing)

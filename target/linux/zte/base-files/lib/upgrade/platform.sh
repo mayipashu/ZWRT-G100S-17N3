@@ -686,7 +686,9 @@ zte_plugin_reset_overlay() {
 zte_g100s_device() {
 	case "$(zte_board_name)" in
 		zte,g100p-17n3-256m) echo "zte_g100p-17n3-256m" ;;
-		*) echo "zte_g100s-17n3" ;;
+		zte,g100p-17n6) echo "zte_g100p-17n6" ;;
+		zte,g100s-17n3|zte,zxen-g100s-17n3) echo "zte_g100s-17n3" ;;
+		*) return 1 ;;
 	esac
 }
 
@@ -707,9 +709,10 @@ zte_mtd_is_writeable() {
 platform_check_image() {
 	local k1 k ubi
 	case "$(zte_board_name)" in
-		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m)
+		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6)
 			zte_g100s_check_image "$1"
 			;;
+		zte,g100*|zte,zxen-g100*|generic) return 74 ;;
 		zte,zx279133-sr1010)
 			zte-fwslot check "$1"
 			;;
@@ -758,14 +761,14 @@ zte_g100s_do_upgrade() {
 
 platform_ram_only_upgrade() {
 	case "$(zte_board_name)" in
-		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m) return 0 ;;
+		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6) return 0 ;;
 	esac
 	return 1
 }
 
 platform_upgrade_options() {
 	case "$(zte_board_name)" in
-		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m)
+		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6)
 			case "$IMAGE" in
 				/tmp/zte-ota/*) json_add_boolean zwrt_online 1 ;;
 				*) [ "$FORCE" != 1 ] || json_add_boolean zwrt_allow_unsigned 1 ;;
@@ -776,7 +779,7 @@ platform_upgrade_options() {
 
 platform_pre_upgrade() {
 	case "$(zte_board_name)" in
-		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m)
+		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6)
 			export SAVE_LOG=0
 			g100_prepare_ramfs
 			;;
@@ -786,10 +789,14 @@ platform_pre_upgrade() {
 platform_do_upgrade() {
 	local k1 k ubi
 	case "$(zte_board_name)" in
-		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m)
+		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6)
 			# do_stage2 must stop here on failure, before reboot/sysrq.
 			UPGRADE_STOP_ON_ERROR=1
 			zte_g100s_do_upgrade "$1"
+			;;
+		zte,g100*|zte,zxen-g100*|generic)
+			UPGRADE_STOP_ON_ERROR=1
+			return 74
 			;;
 		zte,zx279133-sr1010)
 			zte-fwslot flash "$1" || {

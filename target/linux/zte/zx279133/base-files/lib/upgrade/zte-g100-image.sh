@@ -15,16 +15,21 @@ g100_field() {
 }
 
 g100_layout() {
-	local kbase ubase usize
+	local kbase ubase usize dt_board
 	board="$(zte_board_name)"
+	[ "$board" != zte,zxen-g100s-17n3 ] || board=zte,g100s-17n3
 	case "$board" in
 		zte,g100p-17n3-256m)
 			compat=1.0; kbase=0x01700000; ubase=0x02700000; usize=0x0d500000 ;;
-		zte,g100s-17n3|zte,zxen-g100s-17n3)
-			board=zte,g100s-17n3
+		zte,g100s-17n3|zte,g100p-17n6)
 			compat=2.0; kbase=0x01c00000; ubase=0x02c00000; usize=0x1d000000 ;;
 		*) return 1 ;;
 	esac
+	if [ -r /proc/device-tree/compatible ]; then
+		dt_board="$(tr '\000' '\n' </proc/device-tree/compatible | head -n 1)"
+		[ "$dt_board" != zte,zxen-g100s-17n3 ] || dt_board=zte,g100s-17n3
+		[ "$board" = "$dt_board" ] || return 1
+	fi
 	kmtd="$(find_mtd_index kernel)"
 	umtd="$(find_mtd_index ubi)"
 	[ -n "$kmtd" ] && [ -n "$umtd" ] && [ -z "$(find_mtd_index rescue)" ] &&
@@ -35,12 +40,21 @@ g100_layout() {
 }
 
 g100_archive() {
-	local prefix="sysupgrade-$(zte_g100s_device)" devices=supported_devices name
+	local prefix devices=supported_devices name
+	prefix="$(zte_g100s_device)" || return 1
+	prefix="sysupgrade-$prefix"
 	[ "$compat" = 1.0 ] || devices=new_supported_devices
 	fwtool -q -i "$work/metadata" "$img" || return 1
 	[ "$(g100_field "$work/metadata" compat_version)" = "$compat" ] || return 1
 	g100_field "$work/metadata" "$devices[*]" >"$work/boards" || return 1
-	grep -Fxq "$board" "$work/boards" || return 1
+	# One identity only. The S and N6 layouts have the same compat_version.
+	awk -v board="$board" '
+		$0 == board { found=1; next }
+		{ sub(/^zte_/, "zte,") }
+		$0 == board || (board == "zte,g100s-17n3" && $0 == "zte,zxen-g100s-17n3") { next }
+		{ bad=1 }
+		END { exit (!found || bad) }
+	' "$work/boards" || return 1
 
 	tar tf "$img" >"$work/entries" || return 1
 	awk -v p="$prefix/" '
@@ -48,6 +62,12 @@ g100_archive() {
 		$0 != p && substr($0,length(p)+1) !~ /^(CONTROL|root|kernel|dtb|ZWRT\.release(\.sig)?)$/ { exit 1 }
 		END { if (!seen[p "root"] || !seen[p "kernel"]) exit 1 }
 	' "$work/entries" || return 1
+	if grep -Fxq "$prefix/CONTROL" "$work/entries"; then
+		tar xOf "$img" "$prefix/CONTROL" >"$work/control" || return 1
+		[ "$(cat "$work/control")" = "BOARD=${prefix#sysupgrade-}" ] || return 1
+	elif [ "$board" = zte,g100p-17n6 ]; then
+		return 1
+	fi
 	for name in kernel root; do
 		tar xOf "$img" "$prefix/$name" >"$work/$name" || return 1
 	done

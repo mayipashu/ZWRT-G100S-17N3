@@ -2,9 +2,9 @@
 # Copyright (C) 2022 jjm2473
 
 is_zte_g100_router() {
-    grep -qE 'zte,(g100s-17n3|g100p-17n3-256m)' "${ZWRT_DT_COMPAT:-/proc/device-tree/compatible}" 2>/dev/null && return 0
+    grep -qE 'zte,(g100s-17n3|g100p-17n3-256m|g100p-17n6)' "${ZWRT_DT_COMPAT:-/proc/device-tree/compatible}" 2>/dev/null && return 0
     case "$(cat "${ZWRT_BOARD_NAME:-/tmp/sysinfo/board_name}" 2>/dev/null)" in
-        zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m) return 0 ;;
+        zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6) return 0 ;;
     esac
     return 1
 }

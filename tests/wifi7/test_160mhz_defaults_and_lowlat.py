@@ -383,7 +383,7 @@ json_get_var() {
             subprocess.run(["sh", "-n", str(script)], check=True)
 
     def test_fresh_install_applies_lowlat_parity_defaults_on_both_g100_boards(self):
-        for board in ("g100s-17n3", "g100p-17n3-256m"):
+        for board in ("g100s-17n3", "g100p-17n3-256m", "g100p-17n6"):
             out = self.run_96_mesh(self.factory_wireless(), board=board)
             self.assertEqual(out.get("wireless.radio1.htmode"), "EHT160", board)
             self.assertEqual(out.get("wireless.radio1.country"), "CN", board)
