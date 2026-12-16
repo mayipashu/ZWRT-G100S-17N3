@@ -644,10 +644,22 @@ class TestRpcdAndAcl(unittest.TestCase):
         self.assertIn("option channel 'stable'", uci_text)
         self.assertIn("option manifest_url 'https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json'", uci_text)
         self.assertIn("option mirror_mode 'auto'", uci_text)
+        self.assertIn("option mirror_prefix 'https://gh-proxy.com/'", uci_text)
+        self.assertIn("option check_interval_hours '4'", uci_text)
 
         self.assertTrue(HOTPLUG_SCRIPT.is_file(), f"Missing hotplug script: {HOTPLUG_SCRIPT}")
         syntax = subprocess.run(["sh", "-n", str(HOTPLUG_SCRIPT)], capture_output=True, text=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        migrate_script = CRON_DEFAULTS_SCRIPT.parent / "98-zte-ota-mirror-migrate"
+        self.assertTrue(migrate_script.is_file(), f"Missing mirror migrate script: {migrate_script}")
+        self.assertTrue(os.access(migrate_script, os.X_OK), f"{migrate_script} must be executable (0755)")
+        mig_syntax = subprocess.run(["sh", "-n", str(migrate_script)], capture_output=True, text=True)
+        self.assertEqual(mig_syntax.returncode, 0, mig_syntax.stderr)
+        mig_text = migrate_script.read_text(encoding="utf-8")
+        self.assertIn("https://ghfast.top/", mig_text)
+        self.assertIn("https://gh-proxy.com/", mig_text)
+        self.assertIn("98-zte-ota-mirror-migrate", ZTE_CORE_MAKEFILE.read_text(encoding="utf-8"))
 
         self.assertTrue(CRON_DEFAULTS_SCRIPT.is_file(), f"Missing cron uci-defaults script: {CRON_DEFAULTS_SCRIPT}")
         cron_syntax = subprocess.run(["sh", "-n", str(CRON_DEFAULTS_SCRIPT)], capture_output=True, text=True)

@@ -20,8 +20,11 @@ pub const DEFAULT_MANIFEST_URL: &str =
 pub const GITHUB_PAGES_ORIGIN_PREFIX: &str = "https://heroicus.github.io/ZWRT-G100S-17N3/";
 pub const GITHUB_RAW_PAGES_PREFIX: &str =
     "https://raw.githubusercontent.com/Heroicus/ZWRT-G100S-17N3/gh-pages/";
-pub const DEFAULT_MIRROR_PREFIX: &str = "https://ghfast.top/";
-pub const DEFAULT_CHECK_INTERVAL_HOURS: u32 = 6;
+pub const GITHUB_JSDELIVR_PAGES_PREFIX: &str =
+    "https://cdn.jsdelivr.net/gh/Heroicus/ZWRT-G100S-17N3@gh-pages/";
+pub const DEFAULT_MIRROR_PREFIX: &str = "https://gh-proxy.com/";
+pub const BUILTIN_MIRROR_PREFIXES: &[&str] = &["https://gh-proxy.com/", "https://ghfast.top/"];
+pub const DEFAULT_CHECK_INTERVAL_HOURS: u32 = 4;
 pub const MIN_CHECK_INTERVAL_HOURS: u32 = 1;
 pub const MAX_CHECK_INTERVAL_HOURS: u32 = 168;
 
@@ -187,35 +190,47 @@ pub fn join_mirror_prefix(prefix: &str, target_url: &str) -> String {
     format!("{trimmed}/{target_url}")
 }
 
-/// Rewrite a single URL into ordered candidate URLs according to `mirror_mode` & `mirror_prefix`:
-/// - `direct`: `[url]`
-/// - `proxy`: `[format!("{prefix}{proxy_target}")]`, mapping GitHub Pages to `raw.githubusercontent.com`
-/// - `auto`: `[url, format!("{prefix}{proxy_target}")]` (tries direct first, falls back to mirror proxy)
-/// - `custom`: `[url]` (direct for release URLs; manifest uses `custom_manifest_url` via `manifest_candidates`)
+fn push_unique_candidate(out: &mut Vec<CandidateUrl>, source: &str, url: String) {
+    if !out.iter().any(|c| c.url == url) {
+        out.push(CandidateUrl::new(source, url));
+    }
+}
+
+/// Rewrite a single URL into ordered, deduplicated candidate URLs according to
+/// `mirror_mode` & `mirror_prefix` (plus built-in multi-mirror failover):
+/// - `direct` | `custom`: `[url]`
+/// - `proxy`: `[user mirror_prefix, built-in mirrors..., direct fallback]`
+/// - `auto`: `[direct, user mirror_prefix, built-in mirrors...]`
 pub fn rewrite_urls(url: &str, mirror_mode: &str, mirror_prefix: &str) -> Vec<CandidateUrl> {
-    let can_proxy = is_proxyable_github_url(url) && !mirror_prefix.trim().is_empty();
-    let proxy_url = || join_mirror_prefix(mirror_prefix, &proxy_target_url(url));
+    let can_proxy = is_proxyable_github_url(url);
+    let target = proxy_target_url(url);
+    let mut out = Vec::new();
+    let push_proxies = |out: &mut Vec<CandidateUrl>| {
+        if !can_proxy {
+            return;
+        }
+        if !mirror_prefix.trim().is_empty() {
+            push_unique_candidate(out, "proxy", join_mirror_prefix(mirror_prefix, &target));
+        }
+        for builtin in BUILTIN_MIRROR_PREFIXES {
+            push_unique_candidate(out, "proxy", join_mirror_prefix(builtin, &target));
+        }
+    };
     match mirror_mode {
-        "direct" | "custom" => vec![CandidateUrl::new("direct", url)],
+        "direct" | "custom" => {
+            push_unique_candidate(&mut out, "direct", url.to_string());
+        }
         "proxy" => {
-            if can_proxy {
-                vec![CandidateUrl::new("proxy", proxy_url())]
-            } else {
-                vec![CandidateUrl::new("direct", url)]
-            }
+            push_proxies(&mut out);
+            push_unique_candidate(&mut out, "direct", url.to_string());
         }
         _ => {
             // "auto"
-            if can_proxy {
-                vec![
-                    CandidateUrl::new("direct", url),
-                    CandidateUrl::new("proxy", proxy_url()),
-                ]
-            } else {
-                vec![CandidateUrl::new("direct", url)]
-            }
+            push_unique_candidate(&mut out, "direct", url.to_string());
+            push_proxies(&mut out);
         }
     }
+    out
 }
 
 /// Single-quote safe UCI option value serializer.
@@ -437,13 +452,55 @@ impl OtaConfig {
         atomic_write(&path, data.as_bytes())
     }
 
-    /// Resolve ordered candidate URLs for fetching `latest.json`.
+    /// Resolve ordered candidate URLs for fetching `latest.json` (and `.sig`).
+    /// Includes `cdn.jsdelivr.net` and `raw.githubusercontent.com` fallbacks for GitHub Pages
+    /// manifests ONLY (never used for `.bin` release artifacts).
     pub fn manifest_candidates(&self, mode_override: Option<&str>) -> Vec<CandidateUrl> {
         let mode = mode_override.unwrap_or(&self.mirror_mode);
         if mode == "custom" && !self.custom_manifest_url.trim().is_empty() {
             return vec![CandidateUrl::new("custom", self.custom_manifest_url.trim())];
         }
-        rewrite_urls(&self.manifest_url, mode, &self.mirror_prefix)
+        if mode == "direct" || mode == "custom" {
+            return vec![CandidateUrl::new("direct", self.manifest_url.clone())];
+        }
+        let rel = self.manifest_url.strip_prefix(GITHUB_PAGES_ORIGIN_PREFIX);
+        let target = proxy_target_url(&self.manifest_url);
+        let can_proxy = is_proxyable_github_url(&self.manifest_url);
+        let mut out = Vec::new();
+        if mode != "proxy" {
+            push_unique_candidate(&mut out, "direct", self.manifest_url.clone());
+        }
+        if can_proxy && !self.mirror_prefix.trim().is_empty() {
+            push_unique_candidate(&mut out, "proxy", join_mirror_prefix(&self.mirror_prefix, &target));
+        }
+        if can_proxy {
+            push_unique_candidate(
+                &mut out,
+                "proxy",
+                join_mirror_prefix(DEFAULT_MIRROR_PREFIX, &target),
+            );
+        }
+        if let Some(rel_path) = rel {
+            push_unique_candidate(
+                &mut out,
+                "proxy",
+                format!("{GITHUB_JSDELIVR_PAGES_PREFIX}{rel_path}"),
+            );
+            push_unique_candidate(
+                &mut out,
+                "direct",
+                format!("{GITHUB_RAW_PAGES_PREFIX}{rel_path}"),
+            );
+        }
+        if can_proxy {
+            for builtin in BUILTIN_MIRROR_PREFIXES {
+                push_unique_candidate(&mut out, "proxy", join_mirror_prefix(builtin, &target));
+            }
+        }
+        if mode == "proxy" {
+            push_unique_candidate(&mut out, "direct", self.manifest_url.clone());
+        }
+        out
     }
 
     /// Resolve ordered candidate URLs for downloading a board firmware release artifact.
@@ -527,20 +584,21 @@ mod tests {
         let d = rewrite_urls(gh_release, "direct", "https://ghfast.top/");
         assert_eq!(d, vec![CandidateUrl::new("direct", gh_release)]);
 
-        // proxy with extra trailing slashes normalized to single slash
+        // proxy with extra trailing slashes normalized to single slash + builtin mirror failover + direct fallback
         let p = rewrite_urls(gh_release, "proxy", "https://ghfast.top///");
         assert_eq!(
             p,
-            vec![CandidateUrl::new(
-                "proxy",
-                format!("https://ghfast.top/{gh_release}")
-            )]
+            vec![
+                CandidateUrl::new("proxy", format!("https://ghfast.top/{gh_release}")),
+                CandidateUrl::new("proxy", format!("https://gh-proxy.com/{gh_release}")),
+                CandidateUrl::new("direct", gh_release),
+            ]
         );
         // proxy does NOT rewrite non-GitHub hosts
         let p_other = rewrite_urls(third_party, "proxy", "https://ghfast.top/");
         assert_eq!(p_other, vec![CandidateUrl::new("direct", third_party)]);
 
-        // auto tries direct Pages first, then raw.githubusercontent.com through China mirror proxy
+        // auto tries direct Pages first, then user mirror_prefix, then builtin mirrors (deduplicated)
         let raw_manifest =
             "https://raw.githubusercontent.com/Heroicus/ZWRT-G100S-17N3/gh-pages/ota/latest.json";
         let a = rewrite_urls(gh_manifest, "auto", "https://ghfast.top");
@@ -549,24 +607,27 @@ mod tests {
             vec![
                 CandidateUrl::new("direct", gh_manifest),
                 CandidateUrl::new("proxy", format!("https://ghfast.top/{raw_manifest}")),
+                CandidateUrl::new("proxy", format!("https://gh-proxy.com/{raw_manifest}")),
             ]
         );
-        // proxy mode also translates GitHub Pages to raw.githubusercontent.com
+        // proxy mode also translates GitHub Pages to raw.githubusercontent.com with failover
         let p_pages = rewrite_urls(gh_manifest, "proxy", "https://ghfast.top/");
         assert_eq!(
             p_pages,
-            vec![CandidateUrl::new(
-                "proxy",
-                format!("https://ghfast.top/{raw_manifest}")
-            )]
+            vec![
+                CandidateUrl::new("proxy", format!("https://ghfast.top/{raw_manifest}")),
+                CandidateUrl::new("proxy", format!("https://gh-proxy.com/{raw_manifest}")),
+                CandidateUrl::new("direct", gh_manifest),
+            ]
         );
-        // raw.githubusercontent.com is proxyable directly
+        // raw.githubusercontent.com is proxyable directly with builtin failover
         let a_raw = rewrite_urls(raw_manifest, "auto", "https://ghfast.top/");
         assert_eq!(
             a_raw,
             vec![
                 CandidateUrl::new("direct", raw_manifest),
                 CandidateUrl::new("proxy", format!("https://ghfast.top/{raw_manifest}")),
+                CandidateUrl::new("proxy", format!("https://gh-proxy.com/{raw_manifest}")),
             ]
         );
         // Already-prefixed mirror URL is never double-prefixed
@@ -636,5 +697,70 @@ mod tests {
         assert_eq!(cfg.mirror_prefix, "https://ghfast.top/");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_mirror_failover_deduplicates_and_isolates_jsdelivr_to_manifests() {
+        let raw_manifest =
+            "https://raw.githubusercontent.com/Heroicus/ZWRT-G100S-17N3/gh-pages/ota/latest.json";
+        let jsdelivr_manifest =
+            "https://cdn.jsdelivr.net/gh/Heroicus/ZWRT-G100S-17N3@gh-pages/ota/latest.json";
+        let gh_release =
+            "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.0.2/fw.bin";
+
+        // Default config uses gh-proxy.com and 4h interval; auto mode deduplicates gh-proxy.com
+        let def = OtaConfig::default();
+        assert_eq!(def.mirror_prefix, "https://gh-proxy.com/");
+        assert_eq!(def.check_interval_hours, 4);
+        assert_eq!(
+            def.manifest_candidates(None),
+            vec![
+                CandidateUrl::new("direct", DEFAULT_MANIFEST_URL),
+                CandidateUrl::new("proxy", format!("https://gh-proxy.com/{raw_manifest}")),
+                CandidateUrl::new("proxy", jsdelivr_manifest),
+                CandidateUrl::new("direct", raw_manifest),
+                CandidateUrl::new("proxy", format!("https://ghfast.top/{raw_manifest}")),
+            ]
+        );
+        // Artifact downloads never use cdn.jsdelivr.net
+        let art_auto = def.artifact_candidates(gh_release, None);
+        assert_eq!(
+            art_auto,
+            vec![
+                CandidateUrl::new("direct", gh_release),
+                CandidateUrl::new("proxy", format!("https://gh-proxy.com/{gh_release}")),
+                CandidateUrl::new("proxy", format!("https://ghfast.top/{gh_release}")),
+            ]
+        );
+        assert!(art_auto.iter().all(|c| !c.url.contains("cdn.jsdelivr.net")));
+
+        // Custom user mirror_prefix takes priority before builtin mirrors in both auto and proxy modes
+        let custom_cfg = OtaConfig {
+            mirror_mode: "proxy".to_string(),
+            mirror_prefix: "https://mirror.example.cn/".to_string(),
+            ..OtaConfig::default()
+        };
+        assert_eq!(
+            custom_cfg.manifest_candidates(None),
+            vec![
+                CandidateUrl::new("proxy", format!("https://mirror.example.cn/{raw_manifest}")),
+                CandidateUrl::new("proxy", format!("https://gh-proxy.com/{raw_manifest}")),
+                CandidateUrl::new("proxy", jsdelivr_manifest),
+                CandidateUrl::new("direct", raw_manifest),
+                CandidateUrl::new("proxy", format!("https://ghfast.top/{raw_manifest}")),
+                CandidateUrl::new("direct", DEFAULT_MANIFEST_URL),
+            ]
+        );
+        let art_proxy = custom_cfg.artifact_candidates(gh_release, None);
+        assert_eq!(
+            art_proxy,
+            vec![
+                CandidateUrl::new("proxy", format!("https://mirror.example.cn/{gh_release}")),
+                CandidateUrl::new("proxy", format!("https://gh-proxy.com/{gh_release}")),
+                CandidateUrl::new("proxy", format!("https://ghfast.top/{gh_release}")),
+                CandidateUrl::new("direct", gh_release),
+            ]
+        );
+        assert!(art_proxy.iter().all(|c| !c.url.contains("cdn.jsdelivr.net")));
     }
 }

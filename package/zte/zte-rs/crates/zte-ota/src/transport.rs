@@ -42,7 +42,7 @@ fn transfer(
     let mut child = Command::new("/usr/bin/curl")
         .args(["--disable", "--fail", "--silent", "--location", "--globoff",
                "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5",
-               "--connect-timeout", "10", "--max-time", timeout, "--speed-limit", "1",
+               "--connect-timeout", "6", "--max-time", timeout, "--speed-limit", "1",
                "--speed-time", "15", "--max-filesize"])
         .arg(limit.to_string()).arg("--").arg(url)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
@@ -65,7 +65,7 @@ fn transfer(
 pub fn fetch_text(url: &str) -> Result<String, String> {
     let limit = if url.ends_with(".sig") { MAX_SIGNATURE_BYTES } else { MAX_MANIFEST_BYTES };
     let mut data = Vec::new();
-    transfer(url, limit, "30", &mut data, |_| Ok(()))?;
+    transfer(url, limit, "15", &mut data, |_| Ok(()))?;
     String::from_utf8(data).map_err(|_| "更新信息的编码有误".into())
 }
 

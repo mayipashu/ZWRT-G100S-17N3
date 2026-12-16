@@ -374,6 +374,7 @@ fn run_check_sync(
     }
 
     transaction::invalidate(sysroot)?;
+    let now = ops.now_sec();
     let mut fetched: Option<(String, String, OtaManifest)> = None;
     let mut errors: Vec<String> = Vec::new();
     for cand in &candidates {
@@ -383,6 +384,12 @@ fn run_check_sync(
         }
         match transaction::fetch(sysroot, ops, &cand.url) {
             Ok(body) => {
+                if let Some(release) = body.channel(channel) {
+                    if let Err(reason) = transaction::check_release(sysroot, release, now) {
+                        errors.push(format!("{}: {reason}", cand.source));
+                        continue;
+                    }
+                }
                 fetched = Some((cand.source.clone(), cand.url.clone(), body));
                 break;
             }
@@ -392,7 +399,6 @@ fn run_check_sync(
         }
     }
 
-    let now = ops.now_sec();
     let Some((source, manifest_url, manifest)) = fetched else {
         let err_msg = format!(
             "未能取得可信的更新信息：{}",
