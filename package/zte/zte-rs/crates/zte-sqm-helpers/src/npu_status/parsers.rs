@@ -1073,7 +1073,15 @@ pub fn parse_wifi_telemetry(
             }
             if let Some((k, v)) = tok.split_once('=') {
                 if k == "mode"
-                    && matches!(v, "idm-direct-d15" | "woe-hw-d16" | "linux-sw-only")
+                    && matches!(
+                        v,
+                        "idm-direct-d15"
+                            | "woe-hw-d16"
+                            | "linux-sw-only"
+                            | "zfp-woe-mtk"
+                            | "zfp-woe-qca"
+                            | "zfp-idm-direct"
+                    )
                 {
                     out.mode = Some(v.to_string());
                 } else if k == "woe_enabled" {

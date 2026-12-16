@@ -403,4 +403,17 @@ offload_summary: zcam_used=88 zcam_capacity=5120 pending=1 err=0\n";
     assert_eq!(mc_param_only.enabled, Some(false));
     assert_eq!(mc_param_only.active_groups, None);
     assert_eq!(mc_param_only.active_acls, None);
+
+    // ZFP V4.0 mode=zfp-woe-mtk must parse cleanly (not null).
+    let wifi_v4 = parse_wifi_telemetry(
+        Some("soc=zx279133 mode=zfp-woe-mtk woe_enabled=1 stas=6(zcam=6,mul=6)"),
+        None,
+        None,
+        [None, None],
+        None,
+        None,
+    );
+    assert_eq!(wifi_v4.mode.as_deref(), Some("zfp-woe-mtk"));
+    assert_eq!(wifi_v4.woe_enabled, Some(true));
+    assert_eq!((wifi_v4.stas, wifi_v4.zcam), (Some(6), Some(6)));
 }

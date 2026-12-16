@@ -271,11 +271,22 @@ fn read_pm_changes_map() -> HashMap<String, u64> {
     map
 }
 
+fn find_woe_tx_text() -> Option<String> {
+    if let Ok(phys) = fs::read_dir(resolve_path("/sys/kernel/debug/ieee80211")) {
+        for phy in phys.flatten() {
+            let p = phy.path().join("mt76/woe_tx");
+            if let Ok(t) = fs::read_to_string(&p) {
+                return Some(t);
+            }
+        }
+    }
+    read_text("/sys/kernel/debug/zx279133_wifi/woe_tx")
+        .or_else(|| read_text("/sys/kernel/debug/zx279133_wifi"))
+}
+
 fn parse_woe_hw_pct_map() -> HashMap<String, f64> {
     let mut map = HashMap::new();
-    let Some(text) = read_text("/sys/kernel/debug/zx279133_wifi/woe_tx")
-        .or_else(|| read_text("/sys/kernel/debug/zx279133_wifi"))
-    else {
+    let Some(text) = find_woe_tx_text() else {
         return map;
     };
     for line in text.lines() {

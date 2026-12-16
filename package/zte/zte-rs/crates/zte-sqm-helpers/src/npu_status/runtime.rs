@@ -475,6 +475,17 @@ pub fn collect_status() -> StatusSnapshot {
         .and_then(|s| parse_kv(&s, "ppu_armed").map(|v| v == "1"))
         .unwrap_or(false);
     let conntrack = read_text("/proc/net/nf_conntrack").map(|s| parse_conntrack(&s));
+    // Under ZFP V4.0, zx279133-flows-* may return EAGAIN at high flow counts while O(1)
+    // offload_summary + conntrack [HW_OFFLOAD] remain accurate; never report hw_flows=0
+    // when hardware offload entries are clearly active.
+    if flows.hw_flows == 0 {
+        let ct_hw = conntrack.as_ref().map(|c| c.hw as i64).unwrap_or(0);
+        if ct_hw > 0 {
+            flows.hw_flows = ct_hw;
+        } else if flows.zcam_used > 0 {
+            flows.hw_flows = flows.zcam_used;
+        }
+    }
 
     // 4. TCP CC & cpufreq UCI/sysfs
     let tcp_avail = if is_writable_regular_file(&resolve_path(TCP_CFG)) {

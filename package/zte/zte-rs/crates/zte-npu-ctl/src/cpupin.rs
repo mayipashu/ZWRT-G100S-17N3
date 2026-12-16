@@ -254,10 +254,58 @@ extern "C" {
 #[cfg(target_os = "linux")]
 const SC_NPROCESSORS_ONLN: std::os::raw::c_int = 84;
 
+/// Parse Linux `/sys/devices/system/cpu/online` range list (e.g. `"0-1"`, `"0-3"`, `"0,2-3"`).
+/// Unlike musl's `sysconf(_SC_NPROCESSORS_ONLN)` (which inspects the caller's own
+/// `sched_getaffinity` mask and returns `1` once a daemon pins itself to CPU 0!),
+/// `/sys/devices/system/cpu/online` always reflects the real online CPU count.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_cpu_online_list(text: &str) -> Option<i32> {
+    let mut total = 0i32;
+    for part in text.trim().split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = p.split_once('-') {
+            let lo = a.trim().parse::<i32>().ok()?;
+            let hi = b.trim().parse::<i32>().ok()?;
+            if hi < lo || lo < 0 || hi >= 1024 {
+                return None;
+            }
+            total = total.saturating_add(hi - lo + 1);
+        } else {
+            let idx = p.parse::<i32>().ok()?;
+            if !(0..1024).contains(&idx) {
+                return None;
+            }
+            total = total.saturating_add(1);
+        }
+    }
+    if total > 0 && total <= 1024 {
+        Some(total)
+    } else {
+        None
+    }
+}
+
 impl ProcessControl for LinuxProcessControl {
     fn num_cpus_online(&self) -> i32 {
         #[cfg(target_os = "linux")]
         {
+            if let Ok(online) = fs::read_to_string("/sys/devices/system/cpu/online") {
+                if let Some(n) = parse_cpu_online_list(&online) {
+                    return n;
+                }
+            }
+            if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
+                let n = cpuinfo
+                    .lines()
+                    .filter(|l| l.starts_with("processor"))
+                    .count();
+                if n > 0 && n <= 1024 {
+                    return n as i32;
+                }
+            }
             let n = unsafe { sysconf(SC_NPROCESSORS_ONLN) };
             if n > 0 && n <= 1024 {
                 n as i32
@@ -879,6 +927,11 @@ mod tests {
         let sixty_four: Vec<String> = (0..64).map(|i| format!("p{i}")).collect();
         assert!(add_comm_list(&mut cfg2, &sixty_four.join(",")));
         assert!(!add_comm_list(&mut cfg2, "overflow"));
+        assert_eq!(parse_cpu_online_list("0-1\n"), Some(2));
+        assert_eq!(parse_cpu_online_list("0-3\n"), Some(4));
+        assert_eq!(parse_cpu_online_list("0,2-3\n"), Some(3));
+        assert_eq!(parse_cpu_online_list("0\n"), Some(1));
+        assert_eq!(parse_cpu_online_list(""), None);
 
         // target_cpu >= ncpu without custom_proc exits 0 without pinning
         let ops = MockOps {
