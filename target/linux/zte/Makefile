@@ -20,7 +20,7 @@ KERNEL_PATCHVER:=7.3
 # v2.3.0 adds the G100P-17N6 device trees and port mapping (779).
 # v3.0.0 rebases onto upstream ZFP V4.0 (735..738/740, O(1) zcam, native mcast,
 # #228/#266) with consolidated G100S/17N6/FTTR/MLO/TCF/PS/Dual-WAN patches (742..749).
-LINUX_RELEASE:=19
+LINUX_RELEASE:=20
 
 DEVICE_TYPE:=basic
 
