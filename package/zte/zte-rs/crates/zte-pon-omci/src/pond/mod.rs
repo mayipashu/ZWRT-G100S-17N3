@@ -339,7 +339,194 @@ fn reset_on_pon_mode_change(ctx: &mut PondCtx, new_mode: u8) {
     }
 }
 
-fn sync_kernel_state(ctx: &mut PondCtx, shm: &mut Option<ShmEngine>) {
+const CARRIER_DEBOUNCE_MS: u64 = 3_000;
+const CARRIER_RETRY_INTERVAL_MS: u64 = 5_000;
+const CARRIER_WATCHDOG_MAX_RETRIES: u8 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PonLinkState {
+    is_up: bool,
+    carrier: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CarrierAction {
+    None,
+    BringUp,
+    ResyncDatapath,
+}
+
+#[derive(Debug, Default)]
+struct CarrierWatchdog {
+    unhealthy_since_ms: u64,
+    last_action_ms: u64,
+    retries: u8,
+}
+
+impl CarrierWatchdog {
+    fn reset(&mut self) {
+        self.unhealthy_since_ms = 0;
+        self.last_action_ms = 0;
+        self.retries = 0;
+    }
+
+    fn evaluate(
+        &mut self,
+        now_ms: u64,
+        ready_online: bool,
+        link_state: Option<PonLinkState>,
+    ) -> CarrierAction {
+        if !ready_online {
+            self.reset();
+            return CarrierAction::None;
+        }
+        let Some(st) = link_state else {
+            return CarrierAction::None;
+        };
+        if st.is_up && st.carrier {
+            self.reset();
+            return CarrierAction::None;
+        }
+        if self.unhealthy_since_ms == 0 {
+            self.unhealthy_since_ms = now_ms;
+            return CarrierAction::None;
+        }
+        if now_ms.saturating_sub(self.unhealthy_since_ms) < CARRIER_DEBOUNCE_MS {
+            return CarrierAction::None;
+        }
+        if self.retries >= CARRIER_WATCHDOG_MAX_RETRIES {
+            return CarrierAction::None;
+        }
+        if self.last_action_ms != 0
+            && now_ms.saturating_sub(self.last_action_ms) < CARRIER_RETRY_INTERVAL_MS
+        {
+            return CarrierAction::None;
+        }
+        self.retries = self.retries.saturating_add(1);
+        self.last_action_ms = now_ms;
+        if !st.is_up {
+            CarrierAction::BringUp
+        } else {
+            CarrierAction::ResyncDatapath
+        }
+    }
+}
+
+fn read_pon_link_state(netdev: &str) -> Option<PonLinkState> {
+    let base = resolve_path(&format!("/sys/class/net/{netdev}"));
+    let flags_raw = fs::read_to_string(base.join("flags")).ok()?;
+    let trimmed = flags_raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let flags = u32::from_str_radix(hex, 16).ok()?;
+    let is_up = (flags & 0x1) != 0;
+    let carrier = if is_up {
+        fs::read_to_string(base.join("carrier"))
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    Some(PonLinkState { is_up, carrier })
+}
+
+#[cfg(target_os = "linux")]
+fn bring_pon_netdev_up(netdev: &str) -> Result<(), i32> {
+    use crate::os_ffi::{socket, AF_INET, SOCK_DGRAM};
+    const SIOCGIFFLAGS: c_ulong = 0x8913;
+    const SIOCSIFFLAGS: c_ulong = 0x8914;
+    const IFF_UP: i16 = 0x1;
+
+    #[repr(C)]
+    struct IfreqFlags {
+        ifr_name: [u8; 16],
+        ifr_flags: i16,
+        _pad: [u8; 22],
+    }
+
+    let bytes = netdev.as_bytes();
+    if bytes.is_empty() || bytes.len() >= 16 {
+        return Err(22); // EINVAL
+    }
+    let sock = unsafe { socket(AF_INET, SOCK_DGRAM, 0) };
+    if sock < 0 {
+        return Err(io::Error::last_os_error().raw_os_error().unwrap_or(5));
+    }
+    let mut ifr = IfreqFlags {
+        ifr_name: [0u8; 16],
+        ifr_flags: 0,
+        _pad: [0u8; 22],
+    };
+    ifr.ifr_name[..bytes.len()].copy_from_slice(bytes);
+    let res = match ioctl_ptr(sock, SIOCGIFFLAGS, &mut ifr) {
+        Err(e) => Err(e.raw_os_error().unwrap_or(5)),
+        Ok(_) => {
+            ifr.ifr_flags |= IFF_UP;
+            ioctl_ptr(sock, SIOCSIFFLAGS, &mut ifr)
+                .map(|_| ())
+                .map_err(|e| e.raw_os_error().unwrap_or(5))
+        }
+    };
+    unsafe {
+        close(sock);
+    }
+    res
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bring_pon_netdev_up(_netdev: &str) -> Result<(), i32> {
+    Ok(())
+}
+
+fn run_carrier_watchdog(
+    ctx: &mut PondCtx,
+    shm: &mut Option<ShmEngine>,
+    carrier_wd: &mut CarrierWatchdog,
+    ready_online: bool,
+    now_ms: u64,
+) {
+    let dev = if ctx.cfg.netdev.is_empty() {
+        "pon"
+    } else {
+        ctx.cfg.netdev.as_str()
+    };
+    let link_state = if ready_online {
+        read_pon_link_state(dev)
+    } else {
+        None
+    };
+    match carrier_wd.evaluate(now_ms, ready_online, link_state) {
+        CarrierAction::None => {}
+        CarrierAction::BringUp => {
+            let res = bring_pon_netdev_up(dev);
+            ctx.log_event(
+                "lifecycle",
+                format!(
+                    "PON carrier watchdog: {dev} admin-down while service_ready=1 (retry {}/{}), IFF_UP -> {:?}",
+                    carrier_wd.retries, CARRIER_WATCHDOG_MAX_RETRIES, res
+                ),
+            );
+        }
+        CarrierAction::ResyncDatapath => {
+            ctx.log_event(
+                "lifecycle",
+                format!(
+                    "PON carrier watchdog: {dev} UP but carrier=0 while service_ready=1 (retry {}/{}), re-syncing datapath",
+                    carrier_wd.retries, CARRIER_WATCHDOG_MAX_RETRIES
+                ),
+            );
+            push_datapath_to_kernel(ctx, shm);
+        }
+    }
+}
+
+fn sync_kernel_state(
+    ctx: &mut PondCtx,
+    shm: &mut Option<ShmEngine>,
+    carrier_wd: &mut CarrierWatchdog,
+) {
     if ctx.pon_fd < 0 {
         return;
     }
@@ -468,6 +655,8 @@ fn sync_kernel_state(ctx: &mut PondCtx, shm: &mut Option<ShmEngine>) {
         }
         ctx.last_onu_state = info.onu_state;
         ctx.last_onu_id = info.onu_id;
+        let ready_online = mpcp_up && info.rx_los == 0 && ctx.service_ready && info.service_ready != 0;
+        run_carrier_watchdog(ctx, shm, carrier_wd, ready_online, monotonic_ms());
         if state_changed {
             shm_refresh(ctx, shm, monotonic_ms(), true);
         }
@@ -522,6 +711,10 @@ fn sync_kernel_state(ctx: &mut PondCtx, shm: &mut Option<ShmEngine>) {
         ctx.last_onu_state = info.onu_state;
         ctx.last_onu_id = info.onu_id;
     }
+
+    let ready_online =
+        info.onu_state == 5 && info.rx_los == 0 && ctx.service_ready && info.service_ready != 0;
+    run_carrier_watchdog(ctx, shm, carrier_wd, ready_online, monotonic_ms());
 
     if state_changed {
         shm_refresh(ctx, shm, monotonic_ms(), true);
@@ -830,6 +1023,7 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
     );
     ctx.log_event("init", start_msg);
     log_cfg_warnings(&mut ctx);
+    let mut carrier_wd = CarrierWatchdog::default();
 
     while !STOP_FLAG.load(Ordering::Relaxed) {
         let mut pfds = [pollfd::default(); 5 + ZTE_IPC_MAX_CLIENTS];
@@ -849,7 +1043,7 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
         if ctx.cfg.enabled && ctx.pon_fd < 0 {
             if let Ok(fd) = open_path(dev_path, O_RDWR | O_NONBLOCK | O_CLOEXEC, 0) {
                 ctx.pon_fd = fd;
-                sync_kernel_state(&mut ctx, &mut shm);
+                sync_kernel_state(&mut ctx, &mut shm, &mut carrier_wd);
                 drain_omci_channel(&mut ctx, &mut shm, &mut rx_buf, &mut tx_buf);
                 shm_refresh(&mut ctx, &mut shm, monotonic_ms(), true);
             }
@@ -879,7 +1073,7 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
 
         if ctx.pon_fd >= 0 && now_ms >= ctx.next_led_poll_ms {
             ctx.next_led_poll_ms = now_ms + 1000;
-            sync_kernel_state(&mut ctx, &mut shm);
+            sync_kernel_state(&mut ctx, &mut shm, &mut carrier_wd);
         }
         if ctx.datapath_dirty {
             if now_ms >= ctx.datapath_due_ms {
@@ -1015,7 +1209,7 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
                 ctx.channel_available = false;
             } else {
                 if (rev & POLLPRI) != 0 {
-                    sync_kernel_state(&mut ctx, &mut shm);
+                    sync_kernel_state(&mut ctx, &mut shm, &mut carrier_wd);
                 }
                 if (rev & POLLIN) != 0 {
                     drain_omci_channel(&mut ctx, &mut shm, &mut rx_buf, &mut tx_buf);
@@ -1136,4 +1330,88 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
 
     ctx.scrub_secrets();
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carrier_watchdog_brings_up_admin_down_after_debounce() {
+        let mut wd = CarrierWatchdog::default();
+        let down = Some(PonLinkState {
+            is_up: false,
+            carrier: false,
+        });
+        // First observation arms debounce timer
+        assert_eq!(wd.evaluate(1_000, true, down), CarrierAction::None);
+        assert_eq!(wd.evaluate(3_999, true, down), CarrierAction::None);
+        // At >=3000ms debounce, triggers BringUp
+        assert_eq!(wd.evaluate(4_000, true, down), CarrierAction::BringUp);
+        // Rate-limited for 5000ms
+        assert_eq!(wd.evaluate(8_999, true, down), CarrierAction::None);
+        assert_eq!(wd.evaluate(9_000, true, down), CarrierAction::BringUp);
+    }
+
+    #[test]
+    fn carrier_watchdog_resyncs_up_no_carrier_with_rate_limit_and_cap() {
+        let mut wd = CarrierWatchdog::default();
+        let no_carrier = Some(PonLinkState {
+            is_up: true,
+            carrier: false,
+        });
+        assert_eq!(wd.evaluate(10_000, true, no_carrier), CarrierAction::None);
+        assert_eq!(wd.evaluate(12_500, true, no_carrier), CarrierAction::None);
+        // 4 bounded retries spaced 5s apart
+        assert_eq!(
+            wd.evaluate(13_000, true, no_carrier),
+            CarrierAction::ResyncDatapath
+        );
+        assert_eq!(wd.evaluate(17_999, true, no_carrier), CarrierAction::None);
+        assert_eq!(
+            wd.evaluate(18_000, true, no_carrier),
+            CarrierAction::ResyncDatapath
+        );
+        assert_eq!(
+            wd.evaluate(23_000, true, no_carrier),
+            CarrierAction::ResyncDatapath
+        );
+        assert_eq!(
+            wd.evaluate(28_000, true, no_carrier),
+            CarrierAction::ResyncDatapath
+        );
+        // Capped at CARRIER_WATCHDOG_MAX_RETRIES (4)
+        assert_eq!(wd.evaluate(33_000, true, no_carrier), CarrierAction::None);
+        assert_eq!(wd.evaluate(100_000, true, no_carrier), CarrierAction::None);
+    }
+
+    #[test]
+    fn carrier_watchdog_resets_on_healthy_carrier_and_offline() {
+        let mut wd = CarrierWatchdog::default();
+        let no_carrier = Some(PonLinkState {
+            is_up: true,
+            carrier: false,
+        });
+        let healthy = Some(PonLinkState {
+            is_up: true,
+            carrier: true,
+        });
+        assert_eq!(wd.evaluate(1_000, true, no_carrier), CarrierAction::None);
+        assert_eq!(
+            wd.evaluate(4_000, true, no_carrier),
+            CarrierAction::ResyncDatapath
+        );
+        assert_eq!(wd.retries, 1);
+
+        // Healthy carrier resets watchdog completely
+        assert_eq!(wd.evaluate(5_000, true, healthy), CarrierAction::None);
+        assert_eq!(wd.retries, 0);
+        assert_eq!(wd.unhealthy_since_ms, 0);
+
+        // service_ready=0 / offline is a no-op and resets state
+        assert_eq!(wd.evaluate(6_000, true, no_carrier), CarrierAction::None);
+        assert_eq!(wd.evaluate(7_000, false, no_carrier), CarrierAction::None);
+        assert_eq!(wd.retries, 0);
+        assert_eq!(wd.unhealthy_since_ms, 0);
+    }
 }
