@@ -505,6 +505,8 @@ def check_ui_helpers(listing, read):
     mesh = read("etc/uci-defaults/96-g100s-wifi-mesh")
     require(b"factory_eht160" in mesh,
             "Missing initial 5 GHz channel width guard")
+    require(b"ssid=ZWRT" in mesh and b"encryption=none" in mesh and b"disabled=0" in mesh,
+            "Missing fresh-flash default open ZWRT AP bootstrap")
     require(b"zte-wifi7 migrate-lowlat" in mesh and b"json_get_type kind ok" in mesh,
             "Missing managed MLO migration result check")
     require(b"network.zx201_conduit" in read("etc/uci-defaults/97-g100-zx201-conduit"),

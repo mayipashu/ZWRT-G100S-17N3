@@ -390,6 +390,12 @@ json_get_var() {
             self.assertEqual(out.get("wireless.radio0.country"), "CN", board)
             self.assertNotIn("wireless.radio1.background_radar", out)
             self.assertNotIn("wireless.radio0.background_radar", out)
+            for idx in (0, 1):
+                self.assertEqual(out.get(f"wireless.default_radio{idx}.ssid"), "ZWRT", board)
+                self.assertEqual(out.get(f"wireless.default_radio{idx}.encryption"), "none", board)
+                self.assertEqual(out.get(f"wireless.default_radio{idx}.disabled"), "0", board)
+                self.assertEqual(out.get(f"wireless.default_radio{idx}.ieee80211k"), "1", board)
+                self.assertEqual(out.get(f"wireless.default_radio{idx}.bss_transition"), "1", board)
             self.assertEqual(out.get("system.@system[0].g100s_wifi_mesh_init"), "1", board)
             self.assertEqual(out.get("system.@system[0].g100s_wifi_lowlat_v213"), "1", board)
 
@@ -411,6 +417,45 @@ json_get_var() {
             self.assertEqual(out.get("wireless.default_radio1.uapsd"), "0", board)
             self.assertNotIn("wireless.default_radio0.dtim_period", out)
             self.assertNotIn("wireless.default_radio0.uapsd", out)
+
+        # Fresh G100P-17N6 where 09-zte-mt76-mac pre-seeded country=CN + disabled=0 on radios
+        kv_17n6 = self.factory_wireless()
+        kv_17n6.update(
+            {
+                "wireless.radio0.zte_defaults_seeded": "1",
+                "wireless.radio0.country": "CN",
+                "wireless.radio0.disabled": "0",
+                "wireless.radio0.htmode": "HE40",
+                "wireless.radio1.zte_defaults_seeded": "1",
+                "wireless.radio1.country": "CN",
+                "wireless.radio1.disabled": "0",
+                "wireless.radio1.htmode": "HE160",
+            }
+        )
+        out_17n6 = self.run_96_mesh(kv_17n6, board="g100p-17n6")
+        for idx in (0, 1):
+            self.assertEqual(out_17n6.get(f"wireless.default_radio{idx}.ssid"), "ZWRT")
+            self.assertEqual(out_17n6.get(f"wireless.default_radio{idx}.encryption"), "none")
+            self.assertEqual(out_17n6.get(f"wireless.default_radio{idx}.disabled"), "0")
+
+        # Preserved sysupgrade where user explicitly kept Wi-Fi disabled must NEVER be auto-enabled
+        kv_disabled = self.factory_wireless()
+        kv_disabled.update(
+            {
+                "system.@system[0].g100s_wifi_mesh_init": "1",
+                "wireless.radio0.disabled": "1",
+                "wireless.radio1.disabled": "1",
+                "wireless.default_radio0.ssid": "OpenWrt",
+                "wireless.default_radio0.disabled": "1",
+                "wireless.default_radio1.ssid": "OpenWrt",
+                "wireless.default_radio1.disabled": "1",
+            }
+        )
+        out_disabled = self.run_96_mesh(kv_disabled)
+        for idx in (0, 1):
+            self.assertEqual(out_disabled.get(f"wireless.radio{idx}.disabled"), "1")
+            self.assertEqual(out_disabled.get(f"wireless.default_radio{idx}.disabled"), "1")
+            self.assertEqual(out_disabled.get(f"wireless.default_radio{idx}.ssid"), "OpenWrt")
 
     def test_managed_mlo_stamp_requires_success_and_is_independent_of_old_stamps(self):
         kv = {

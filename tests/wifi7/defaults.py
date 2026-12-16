@@ -107,8 +107,9 @@ config wifi-iface 'default_radio{i}'
             assert get("wireless.radio0.htmode") == "EHT20"
             assert "background_radar" not in (cfg / "wireless").read_text()
             for idx in (0, 1):
-                assert get(f"wireless.default_radio{idx}.disabled") == "1"
-                assert get(f"wireless.default_radio{idx}.ssid") == "OpenWrt"
+                assert get(f"wireless.default_radio{idx}.disabled") == "0"
+                assert get(f"wireless.default_radio{idx}.ssid") == "ZWRT"
+                assert get(f"wireless.default_radio{idx}.encryption") == "none"
             for key, val in {**expected_lowlat, **expected_ap}.items():
                 assert get(key) == val, f"{board}: {key}"
             assert get("system.@system[0].g100s_wifi_lowlat_v213") == "1"
@@ -126,6 +127,7 @@ config wifi-iface 'default_radio{i}'
             # Part B fresh-flash baseline stays untouched on user-modified configs;
             # Part C gently populates unset lowlat defaults once across 2.4 GHz & 5 GHz.
             assert get("wireless.radio1.htmode") == "EHT80", field
+            assert get("wireless.default_radio1.ssid") != "ZWRT", field
             for key, val in expected_lowlat.items():
                 assert get(key) == val, f"{field}: {key}"
             if "option mlo '1'" in modified:

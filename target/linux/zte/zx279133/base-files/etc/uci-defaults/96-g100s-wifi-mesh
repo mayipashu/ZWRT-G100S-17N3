@@ -7,7 +7,8 @@
 #     g100s_mt7996e_mru_init, g100s_wifi_lowlat_v213 and g100s_wifi_mlo_lowlat_v221
 #   - Never overwrites user-modified /etc/config/usteer
 #   - Never overwrites user-configured /etc/config/wireless (SSID/key/enc/state/country/txpower/lowlat)
-#   - Never auto-enables radios, MLO, 802.11r, background_radar, or aggressive client kicking
+#   - On fresh untouched installs only, enables default 2.4G/5G APs as open SSID 'ZWRT'
+#   - Never auto-enables MLO, 802.11r, background_radar, or aggressive client kicking
 
 [ -r /proc/device-tree/compatible ] || exit 0
 tr '\0' '\n' < /proc/device-tree/compatible | \
@@ -102,7 +103,7 @@ wait_for_wireless_if_needed() {
 }
 
 wireless_is_factory_untouched() {
-	local _dev _iface _val
+	local _dev _iface _val _seeded
 
 	[ -n "$1" ] && [ -n "$2" ] || return 1
 
@@ -112,11 +113,18 @@ wireless_is_factory_untouched() {
 	fi
 
 	for _dev in $1; do
+		_seeded="$(uci -q get "wireless.${_dev}.zte_defaults_seeded")"
 		_val="$(uci -q get "wireless.${_dev}.country")"
-		[ -z "$_val" ] || return 1
-
-		_val="$(uci -q get "wireless.${_dev}.disabled")"
-		[ -z "$_val" ] || return 1
+		if [ "$_seeded" = "1" ]; then
+			# 09-zte-mt76-mac pre-seeds country=CN and disabled=0 on MT7916/MT7915 radios
+			[ -z "$_val" ] || [ "$_val" = "CN" ] || return 1
+			_val="$(uci -q get "wireless.${_dev}.disabled")"
+			[ -z "$_val" ] || [ "$_val" = "0" ] || return 1
+		else
+			[ -z "$_val" ] || return 1
+			_val="$(uci -q get "wireless.${_dev}.disabled")"
+			[ -z "$_val" ] || return 1
+		fi
 	done
 
 	for _iface in $2; do
@@ -361,6 +369,18 @@ if [ "$(uci -q get system.@system[0].g100s_wifi_mesh_init)" != "1" ]; then
 				fi
 			done
 			for _iface in $_iface_secs; do
+				_if_dev="$(uci -q get "wireless.${_iface}.device")"
+				_if_band="$(wifi_device_band "$_if_dev" || true)"
+				if [ "$_if_band" != "6g" ]; then
+					for _kv in ssid=ZWRT encryption=none disabled=0; do
+						if uci -q set "wireless.${_iface}.${_kv}"; then
+							_w_changed=1
+							_w_checks="${_w_checks} wireless.${_iface}.${_kv}"
+						else
+							_w_err=1
+						fi
+					done
+				fi
 				if [ -z "$(uci -q get "wireless.${_iface}.ieee80211k")" ]; then
 					if uci -q set "wireless.${_iface}.ieee80211k=1"; then
 						_w_changed=1
