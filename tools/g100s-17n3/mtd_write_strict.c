@@ -5,6 +5,7 @@
  * nandwrite/flash_erase (G100P-17N3 stock `mtd_debug` only supports info/read).
  *
  *   mtd_write_strict <mtd_dev> <hex_offset> <hex_limit_len> <file>
+ *   mtd_write_strict --scan|--dump <mtd_dev> (read-only G100P-17N6 transit)
  *
  *  - <hex_offset> must be erase-block aligned.
  *  - Data is written block by block starting at <offset>; bad blocks are
@@ -36,8 +37,48 @@ static int all_ff(const unsigned char *p, size_t n)
 	return 1;
 }
 
+/* One bit per physical eraseblock, or an ECC-corrected main-area image with
+ * FF holes at those same positions. Never infer bad blocks from erased bytes.
+ * Keep this path separate from the legacy writer, including its open flags. */
+static int n6_read(const char *dev, int dump)
+{
+	struct mtd_info_user info;
+	int fd = open(dev, O_RDONLY);
+	if (fd < 0 || ioctl(fd, MEMGETINFO, &info) != 0 ||
+	    (info.type != MTD_NANDFLASH && info.type != MTD_MLCNANDFLASH) ||
+	    info.erasesize != 0x40000 || info.writesize != 0x1000 ||
+	    !info.size || info.size > 0x20000000 || info.size % info.erasesize)
+		return 1;
+
+	unsigned char *buf = dump ? malloc(info.erasesize) : NULL;
+	if (dump && !buf)
+		return 1;
+	for (uint32_t off = 0; off < info.size; off += info.erasesize) {
+		loff_t pos = off;
+		int bad = ioctl(fd, MEMGETBADBLOCK, &pos);
+		if (bad < 0)
+			return 1;
+		if (!dump) {
+			if (putchar(bad ? '1' : '0') == EOF)
+				return 1;
+			continue;
+		}
+		if (bad)
+			memset(buf, 0xff, info.erasesize);
+		else if (pread(fd, buf, info.erasesize, off) != (ssize_t)info.erasesize)
+			return 1;
+		if (fwrite(buf, 1, info.erasesize, stdout) != info.erasesize)
+			return 1;
+	}
+	free(buf);
+	close(fd);
+	return fflush(stdout) == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 3 && (!strcmp(argv[1], "--scan") || !strcmp(argv[1], "--dump")))
+		return n6_read(argv[2], !strcmp(argv[1], "--dump"));
 	if (argc != 5) {
 		fprintf(stderr, "usage: %s <mtd_dev> <hex_offset> <hex_limit_len> <file>\n", argv[0]);
 		return 2;

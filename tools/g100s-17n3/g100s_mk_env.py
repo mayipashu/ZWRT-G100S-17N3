@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Parse, verify, and generate 128 KiB U-Boot SPI-NAND environment blobs for G100S-17N3."""
+"""Parse, verify, and generate single-copy 128 KiB G100 U-Boot environments."""
 import struct, sys, zlib
 
 ENV_SIZE = 0x20000
 
 def parse_env(blob: bytes):
-    assert len(blob) == ENV_SIZE, f"expected {ENV_SIZE} bytes, got {len(blob)}"
+    if len(blob) != ENV_SIZE:
+        raise ValueError(f"expected {ENV_SIZE} bytes, got {len(blob)}")
     stored_crc = struct.unpack("<I", blob[:4])[0]
     calc_crc = zlib.crc32(blob[4:]) & 0xffffffff
-    assert stored_crc == calc_crc, f"CRC mismatch: stored={stored_crc:#x} calc={calc_crc:#x}"
+    if stored_crc != calc_crc:
+        raise ValueError("U-Boot environment CRC mismatch")
     data = blob[4:]
     end = data.find(b"\x00\x00")
-    assert end >= 0, "unterminated env"
+    if end < 0:
+        raise ValueError("unterminated env")
     items = []
     for entry in data[:end].split(b"\x00"):
         if not entry:
@@ -28,13 +31,15 @@ def build_env(base_items, updates: dict, deletes=()):
         d[k] = v
     # U-Boot sorts env keys alphabetically (ASCII) on saveenv, or preserves order
     body = b"\x00".join(f"{k}={v}".encode("ascii") for k, v in sorted(d.items())) + b"\x00\x00"
-    assert len(body) <= ENV_SIZE - 4, "env overflow"
+    if len(body) > ENV_SIZE - 4:
+        raise ValueError("env overflow")
     payload = body + b"\x00" * (ENV_SIZE - 4 - len(body))
     crc = zlib.crc32(payload) & 0xffffffff
     blob = struct.pack("<I", crc) + payload
     # Self-verify round-trip
     rcrc, ritems = parse_env(blob)
-    assert rcrc == crc and dict(ritems) == d
+    if rcrc != crc or dict(ritems) != d:
+        raise ValueError("environment round-trip mismatch")
     return crc, blob
 
 if __name__ == "__main__":
