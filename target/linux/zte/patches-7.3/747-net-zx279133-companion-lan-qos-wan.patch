@@ -1,0 +1,249 @@
+Subject: [PATCH] net: zx279133: use the companion user port for QoS and WAN state
+
+The internal XMAC stays up without a cable. Select the companion for
+link, bridge and MAC discovery, but preserve the hardware scheduler slot.
+Snapshot the user-facing name under RCU before exporting QoS status.
+
+--- a/drivers/net/ethernet/zte/zx279133-qos.c
++++ b/drivers/net/ethernet/zte/zx279133-qos.c
+@@ -180,7 +180,8 @@
+ 		return 0;
+ 	if (eth->has_pon_port && dev == eth->pon_ndev)
+ 		return ZX279133_QOS_PORT_PON;
+-	if (dev == eth->ndev) {
++	if (dev == eth->ndev ||
++	    dev == rcu_access_pointer(eth->companion_lan_ndev)) {
+ 		u8 ssch = 4 + eth->primary_xmac_index;
+ 
+ 		return ssch < ZX279133_QOS_SSCH_PORTS ? ssch : -EOPNOTSUPP;
+@@ -195,6 +196,7 @@
+ 	return -EOPNOTSUPP;
+ }
+ 
++/* Caller holds rcu_read_lock() until the name has been copied. */
+ static struct net_device *zx279133_qos_slot_ndev(struct zx279133_eth *eth,
+ 						 unsigned int slot)
+ {
+@@ -203,7 +205,7 @@
+ 	if (slot == ZX279133_QOS_PORT_PON)
+ 		return eth->has_pon_port ? eth->pon_ndev : NULL;
+ 	if (slot == 4U + eth->primary_xmac_index && eth->ndev)
+-		return eth->ndev;
++		return rcu_dereference(eth->companion_lan_ndev) ?: eth->ndev;
+ 	if (slot == 4U && eth->lan_ndev)
+ 		return eth->lan_ndev;
+ 	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
+@@ -213,8 +215,19 @@
+ 			return ndev;
+ 	}
+ 	if (slot == 0U && zx279133_usb_smac0_available(eth))
+-		return rcu_access_pointer(eth->usb.usb_ndev);
++		return rcu_dereference(eth->usb.usb_ndev);
+ 	return NULL;
++}
++
++static void zx279133_qos_slot_name(struct zx279133_eth *eth, unsigned int slot,
++				   char *name)
++{
++	struct net_device *ndev;
++
++	rcu_read_lock();
++	ndev = zx279133_qos_slot_ndev(eth, slot);
++	strscpy(name, ndev ? ndev->name : "detached", IFNAMSIZ);
++	rcu_read_unlock();
+ }
+ 
+ static u32 zx279133_qos_cap(u32 fill)
+@@ -1192,7 +1205,7 @@
+ void zx279133_qos_fill_status(struct zx279133_eth *eth,
+ 			      struct zte_npu_qos_status *st)
+ {
+-	struct net_device *ndev;
++	char ifname[IFNAMSIZ];
+ 	unsigned int p, q;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
+@@ -1208,7 +1221,7 @@
+ 	st->sched_count = 0;
+ 
+ 	for (p = 0; p < ARRAY_SIZE(eth->qos.policy); p++) {
+-		ndev = zx279133_qos_slot_ndev(eth, p);
++		zx279133_qos_slot_name(eth, p, ifname);
+ 		for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++) {
+ 			struct zte_nppt_shaper_status *s =
+ 				&eth->qos.policy[p][q].status;
+@@ -1219,8 +1232,7 @@
+ 				continue;
+ 			dst = &st->shapers[st->shaper_count++];
+ 			memset(dst, 0, sizeof(*dst));
+-			strscpy(dst->ifname, ndev ? ndev->name : "detached",
+-				sizeof(dst->ifname));
++			strscpy(dst->ifname, ifname, sizeof(dst->ifname));
+ 			dst->port = s->port;
+ 			dst->queue = s->queue;
+ 			dst->applied = s->applied ? 1U : 0U;
+@@ -1245,8 +1257,7 @@
+ 				&st->scheds[st->sched_count++];
+ 
+ 			memset(dst, 0, sizeof(*dst));
+-			strscpy(dst->ifname, ndev ? ndev->name : "detached",
+-				sizeof(dst->ifname));
++			strscpy(dst->ifname, ifname, sizeof(dst->ifname));
+ 			dst->port = zx279133_qos_ports[p];
+ 			dst->strict_queue = sp->strict_queue;
+ 			dst->applied = sp->applied ? 1U : 0U;
+@@ -1334,7 +1345,7 @@
+ {
+ 	struct zx279133_eth *eth = zx279133_qos_device(dev);
+ 	struct zte_nppt_shaper_status *s;
+-	struct net_device *ndev;
++	char ifname[IFNAMSIZ];
+ 	unsigned int p, q;
+ 	ssize_t len;
+ 
+@@ -1348,14 +1359,14 @@
+ 			 (u32)(eth->se_ddr_size >> 20),
+ 			 eth->ppu_sqm_ext_active ? 2028U : 32U);
+ 	for (p = 0; p < ARRAY_SIZE(eth->qos.policy); p++) {
+-		ndev = zx279133_qos_slot_ndev(eth, p);
++		zx279133_qos_slot_name(eth, p, ifname);
+ 		for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++) {
+ 			s = &eth->qos.policy[p][q].status;
+ 			if (!s->configured)
+ 				continue;
+ 			len += sysfs_emit_at(buf, len,
+ 				"if=%s hw_domain=%s ssch_port=%u queue=%u owner=%llu rate_kbps=%u nominal_kbps=%u clock_hz=%llu fill_time=%u fill=%u cap_raw=%u bdp_red=%u applied=%u uncertain=%u\n",
+-				ndev ? ndev->name : "detached",
++				ifname,
+ 				s->port == ZX279133_QOS_PORT_PON ? "usch" : "ssch",
+ 				s->port, s->queue, s->owner, s->rate_kbps,
+ 				s->nominal_kbps, s->clock_hz, s->fill_time,
+@@ -1372,7 +1383,7 @@
+ 
+ 			len += sysfs_emit_at(buf, len,
+ 				"if=%s hw_domain=%s ssch_port=%u scheduler=1 strict_queue=%u owner=%llu applied=%u uncertain=%u weights=",
+-				ndev ? ndev->name : "detached",
++				ifname,
+ 				zx279133_qos_ports[p] == ZX279133_QOS_PORT_PON ? "usch" : "ssch",
+ 				zx279133_qos_ports[p], sp->strict_queue,
+ 				sp->owner, sp->applied, sp->uncertain);
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -945,6 +945,7 @@
+ 	if (netif_is_bridge_master(base))
+ 		return true;
+ 	if (base == eth->ndev || base == eth->lan_ndev ||
++	    base == rcu_access_pointer(eth->companion_lan_ndev) ||
+ 	    base == READ_ONCE(eth->pon_ndev) ||
+ 	    zx279133_usb_dev_owned(eth, base))
+ 		return true;
+@@ -1010,8 +1011,9 @@
+ 	     event == NETDEV_GOING_DOWN || event == NETDEV_UNREGISTER))
+ 		zx279133_program_spa_uc_macs(eth);
+ 
+-	if (eth->multi_port_mode && eth->has_pon_port &&
+-	    dev == READ_ONCE(eth->pon_ndev) &&
++	if (eth->multi_port_mode &&
++	    ((eth->has_pon_port && dev == READ_ONCE(eth->pon_ndev)) ||
++	     dev == rcu_access_pointer(eth->companion_lan_ndev)) &&
+ 	    (event == NETDEV_UP || event == NETDEV_DOWN ||
+ 	     event == NETDEV_GOING_DOWN || event == NETDEV_CHANGE))
+ 		zx279133_wan_port_schedule_sync(eth);
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1058,6 +1058,7 @@
+ 
+ 	if (eth->multi_port_mode) {
+ 		struct net_device *pon = READ_ONCE(eth->pon_ndev);
++		struct net_device *prim;
+ 		unsigned long wan_mask = READ_ONCE(eth->multi_wan_ports);
+ 
+ 		zx279133_program_spa_cpu_mac(eth, ndev->dev_addr);
+@@ -1072,8 +1073,10 @@
+ 		 * by unused slave random MACs on 5-port + multi-VLAN setups.
+ 		 * Tier 3: Remaining spare slots for enslaved port MACs.
+ 		 */
++		rcu_read_lock();
++		prim = rcu_dereference(eth->companion_lan_ndev) ?: ndev;
+ 		if (READ_ONCE(eth->usb.smac0_active)) {
+-			struct net_device *usb = rcu_access_pointer(eth->usb.usb_ndev);
++			struct net_device *usb = rcu_dereference(eth->usb.usb_ndev);
+ 
+ 			zx279133_spa_add_dev_macs(usb, addrs, &n, max_slots,
+ 						  ndev->dev_addr);
+@@ -1082,7 +1085,7 @@
+ 			zx279133_spa_add_dev_macs(pon, addrs, &n, max_slots,
+ 						  ndev->dev_addr);
+ 		if (wan_mask & BIT(eth->primary_hw_port))
+-			zx279133_spa_add_dev_macs(ndev, addrs, &n, max_slots,
++			zx279133_spa_add_dev_macs(prim, addrs, &n, max_slots,
+ 						  ndev->dev_addr);
+ 		for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
+ 			if (wan_mask & BIT(eth->phys_ports[i].hw_port))
+@@ -1093,7 +1096,7 @@
+ 
+ 		zx279133_spa_add_l3_macs(pon, addrs, &n, max_slots,
+ 					 ndev->dev_addr);
+-		zx279133_spa_add_l3_macs(ndev, addrs, &n, max_slots,
++		zx279133_spa_add_l3_macs(prim, addrs, &n, max_slots,
+ 					 ndev->dev_addr);
+ 		for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
+ 			zx279133_spa_add_l3_macs(
+@@ -1102,12 +1105,13 @@
+ 
+ 		zx279133_spa_add_dev_macs(pon, addrs, &n, max_slots,
+ 					  ndev->dev_addr);
+-		zx279133_spa_add_dev_macs(ndev, addrs, &n, max_slots,
++		zx279133_spa_add_dev_macs(prim, addrs, &n, max_slots,
+ 					  ndev->dev_addr);
+ 		for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
+ 			zx279133_spa_add_dev_macs(
+ 				READ_ONCE(eth->phys_ports[i].ndev),
+ 				addrs, &n, max_slots, ndev->dev_addr);
++		rcu_read_unlock();
+ 
+ 		for (i = 0; i < max_slots; i++)
+ 			zx279133_spa_onu_mac_write(eth, base_slot + i,
+@@ -2653,9 +2657,20 @@
+ {
+ 	int p;
+ 
+-	if (hw_port == eth->primary_hw_port)
+-		return READ_ONCE(eth->primary_link_up) ||
+-		       (eth->ndev && netif_carrier_ok(eth->ndev));
++	if (hw_port == eth->primary_hw_port) {
++		struct net_device *lan;
++		bool up;
++
++		rcu_read_lock();
++		lan = rcu_dereference(eth->companion_lan_ndev);
++		if (lan)
++			up = netif_running(lan) && netif_carrier_ok(lan);
++		else
++			up = READ_ONCE(eth->primary_link_up) ||
++			     (eth->ndev && netif_carrier_ok(eth->ndev));
++		rcu_read_unlock();
++		return up;
++	}
+ 
+ 	for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
+ 		if (READ_ONCE(eth->phys_ports[p].ndev) &&
+@@ -2670,8 +2685,16 @@
+ {
+ 	int p;
+ 
+-	if (hw_port == eth->primary_hw_port)
+-		return eth->ndev && netif_is_bridge_port(eth->ndev);
++	if (hw_port == eth->primary_hw_port) {
++		struct net_device *prim;
++		bool bridged;
++
++		rcu_read_lock();
++		prim = rcu_dereference(eth->companion_lan_ndev) ?: eth->ndev;
++		bridged = prim && netif_is_bridge_port(prim);
++		rcu_read_unlock();
++		return bridged;
++	}
+ 
+ 	for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
+ 		struct net_device *ndev = READ_ONCE(eth->phys_ports[p].ndev);

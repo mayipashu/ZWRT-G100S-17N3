@@ -1,0 +1,299 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Low-latency CPU0/CPU1 core isolation, PON/WOE IRQ affinity, and MT7993 AQL tuning
+# for ZTE ZXEN G100S-17N3 / G100P-17N3.
+#
+# - Pins control-plane daemons (and all their threads) to CPU0
+#   at nice +5 so CPU1 stays dedicated to MT7993 PCIe Wi-Fi 7 IRQ / TASKLET / NET_RX.
+# - Pins zx279133-pon IRQ to CPU0 and keeps mt7996e / zx-woe-rx / mt76-tx* on CPU1.
+# - Tightens MT7993 AQL queue limits & threshold (compatible with EHT160 256-MPDU
+#   aggregation and WOE PS wake-drain) while remaining instantly reversible via `stop`.
+START=99
+
+LOWLAT_COMMS="uhttpd,rpcd,dnsmasq,usteerd,sqm-npu-autorate,sqm-npu-autorat,zte-pond,zte-pon-mgr"
+
+is_ram_rescue() {
+	[ -e /proc/device-tree/chosen/linux,initrd-start ] && return 0
+	grep -qE '^rootfs / rootfs |^tmpfs / tmpfs ' /proc/mounts 2>/dev/null && return 0
+	return 1
+}
+
+lowlat_set_irq_mask() {
+	local irq="$1" mask="$2"
+	case "$irq" in
+	''|*[!0-9]*) return 0 ;;
+	esac
+	[ -w "/proc/irq/$irq/smp_affinity" ] && \
+		printf '%x' "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null
+}
+
+lowlat_tune_irqs() {
+	local ncpu line irq mask
+	[ -r /proc/interrupts ] || return 0
+	ncpu=$(grep -c '^processor[[:space:]]*:' /proc/cpuinfo 2>/dev/null || echo 1)
+	[ "$ncpu" -ge 2 ] 2>/dev/null || return 0
+
+	while IFS= read -r line; do
+		irq="${line%%:*}"
+		irq="${irq#"${irq%%[![:space:]]*}"}"
+		case "$irq" in
+		''|*[!0-9]*) continue ;;
+		esac
+		case "$line" in
+		*zx279133-pon*)
+			lowlat_set_irq_mask "$irq" 1
+			;;
+		*zx-woe-tx*)
+			[ "$ncpu" -ge 4 ] && mask=4 || mask=1
+			lowlat_set_irq_mask "$irq" "$mask"
+			;;
+		*mt7996e*|*zx-woe0*|*zx-woe-rx*)
+			lowlat_set_irq_mask "$irq" 2
+			;;
+		*zx-woe1*)
+			[ "$ncpu" -ge 4 ] && mask=8 || mask=2
+			lowlat_set_irq_mask "$irq" "$mask"
+			;;
+		esac
+	done < /proc/interrupts
+}
+
+lowlat_pin_control_plane() {
+	local cpu="$1" nice_val="$2"
+	local pid_dir pid comm tid_dir tid
+
+	if [ -x /usr/sbin/zte-core ]; then
+		/usr/sbin/zte-core cpupin --cpu "$cpu" --nice "$nice_val" \
+			--comm "$LOWLAT_COMMS" >/dev/null 2>&1 && return 0
+	fi
+
+	[ "$cpu" = "all" ] && return 0
+	command -v taskset >/dev/null 2>&1 || return 0
+	for pid_dir in /proc/[0-9]*; do
+		[ -r "$pid_dir/comm" ] || continue
+		IFS= read -r comm < "$pid_dir/comm" 2>/dev/null || continue
+		case ",$LOWLAT_COMMS," in
+		*,"$comm",*)
+			for tid_dir in "$pid_dir"/task/[0-9]*; do
+				tid="${tid_dir##*/}"
+				case "$tid" in
+				''|*[!0-9]*) continue ;;
+				esac
+				taskset -pc "$cpu" "$tid" >/dev/null 2>&1 || true
+			done
+			;;
+		esac
+	done
+}
+
+lowlat_pin_wifi_threads() {
+	local mask="${1:-2}"
+	local proc_root="${LOWLAT_PROC_ROOT:-/proc}"
+	local zte_core="${LOWLAT_ZTE_CORE:-/usr/sbin/zte-core}"
+	local ncpu cpu_arg pid_dir pid comm
+
+	[ -r "$proc_root/cpuinfo" ] || return 0
+	ncpu=$(grep -c '^processor[[:space:]]*:' "$proc_root/cpuinfo" 2>/dev/null || echo 1)
+	[ "$ncpu" -ge 2 ] 2>/dev/null || return 0
+
+	cpu_arg=""
+	case "$mask" in
+	all)
+		cpu_arg="all"
+		[ "$ncpu" -ge 4 ] && mask=f || mask=3
+		;;
+	1|0x1|0X1)
+		cpu_arg="0"
+		mask=1
+		;;
+	2|0x2|0X2)
+		cpu_arg="1"
+		mask=2
+		;;
+	4|0x4|0X4)
+		cpu_arg="2"
+		mask=4
+		;;
+	8|0x8|0X8)
+		cpu_arg="3"
+		mask=8
+		;;
+	*)
+		mask="${mask#0x}"
+		mask="${mask#0X}"
+		;;
+	esac
+
+	if [ -n "$cpu_arg" ] && [ -x "$zte_core" ]; then
+		if [ "$proc_root" != "/proc" ]; then
+			"$zte_core" cpupin --proc-root "$proc_root" --cpu "$cpu_arg" \
+				--kthread-only --comm "mt76-tx*" >/dev/null 2>&1 && return 0
+		else
+			"$zte_core" cpupin --cpu "$cpu_arg" \
+				--kthread-only --comm "mt76-tx*" >/dev/null 2>&1 && return 0
+		fi
+	fi
+
+	command -v taskset >/dev/null 2>&1 || return 0
+	for pid_dir in "$proc_root"/[0-9]*; do
+		[ -r "$pid_dir/comm" ] || continue
+		IFS= read -r comm < "$pid_dir/comm" 2>/dev/null || continue
+		case "$comm" in
+		mt76-tx*)
+			# Kernel threads read 0 bytes from /proc/<pid>/cmdline; do not
+			# rely solely on `[ ! -s ]` because Linux procfs reports
+			# st_size=0 even for userspace cmdline files.
+			if [ -r "$pid_dir/cmdline" ] && \
+			   [ -n "$(dd if="$pid_dir/cmdline" bs=1 count=1 2>/dev/null | tr '\0\n' 'xx')" ]; then
+				continue
+			fi
+			pid="${pid_dir##*/}"
+			case "$pid" in
+			''|*[!0-9]*) continue ;;
+			esac
+			taskset -p "$mask" "$pid" >/dev/null 2>&1 || \
+				taskset -p "0x$mask" "$pid" >/dev/null 2>&1 || true
+			;;
+		esac
+	done
+}
+
+lowlat_apply_aql() {
+	local mode="${1:-lowlat}"
+	local root="${LOWLAT_AQL_ROOT:-/sys/kernel/debug/ieee80211}"
+	local phy lim thr
+
+	[ -d "$root" ] || return 0
+	for phy in "$root"/phy*; do
+		[ -d "$phy" ] || continue
+		lim="$phy/aql_txq_limit"
+		thr="$phy/aql_threshold"
+		if [ "$mode" = "default" ]; then
+			if [ -w "$lim" ]; then
+				printf '0 5000 12000\n' > "$lim" 2>/dev/null || true
+				printf '1 5000 12000\n' > "$lim" 2>/dev/null || true
+				printf '2 5000 12000\n' > "$lim" 2>/dev/null || true
+				printf '3 5000 12000\n' > "$lim" 2>/dev/null || true
+			fi
+			[ -w "$thr" ] && printf '24000\n' > "$thr" 2>/dev/null || true
+		else
+			if [ -w "$lim" ]; then
+				printf '0 2000 5000\n' > "$lim" 2>/dev/null || true
+				printf '1 2000 6000\n' > "$lim" 2>/dev/null || true
+				printf '2 2000 5000\n' > "$lim" 2>/dev/null || true
+				printf '3 1500 3000\n' > "$lim" 2>/dev/null || true
+			fi
+			[ -w "$thr" ] && printf '12000\n' > "$thr" 2>/dev/null || true
+		fi
+	done
+}
+
+LOWLAT_STOPPED="${LOWLAT_STOPPED:-/tmp/g100s-lowlat.stopped}"
+LOWLAT_STATE_LOCK="${LOWLAT_STATE_LOCK:-/tmp/g100s-lowlat.state.lock}"
+
+lowlat_apply_all() {
+	lowlat_tune_irqs
+	lowlat_pin_control_plane 0 5
+	lowlat_pin_wifi_threads 2
+	lowlat_apply_aql lowlat
+}
+
+lowlat_with_state_lock() {
+	local _fn="$1"
+	local _lockfile="${LOWLAT_STATE_LOCK}.fd"
+	local _tries _owner
+
+	if command -v flock >/dev/null 2>&1; then
+		(
+			flock -x 9 || exit 1
+			"$_fn"
+		) 9>"$_lockfile"
+		return $?
+	fi
+
+	(
+		_tries=0
+		while ! mkdir "$LOWLAT_STATE_LOCK" 2>/dev/null; do
+			if [ -r "$LOWLAT_STATE_LOCK/pid" ]; then
+				IFS= read -r _owner < "$LOWLAT_STATE_LOCK/pid" 2>/dev/null || _owner=""
+				case "$_owner" in
+				''|*[!0-9]*) ;;
+				*)
+					if ! kill -0 "$_owner" 2>/dev/null; then
+						rm -rf "$LOWLAT_STATE_LOCK" 2>/dev/null || true
+						continue
+					fi
+					;;
+				esac
+			fi
+			_tries=$((_tries + 1))
+			[ "$_tries" -ge 50 ] && exit 1
+			sleep 1
+		done
+		trap 'rm -f "$LOWLAT_STATE_LOCK/pid" "$LOWLAT_STATE_LOCK/pid.tmp" 2>/dev/null; rmdir "$LOWLAT_STATE_LOCK" 2>/dev/null' EXIT INT TERM
+		if sh -c 'printf "%s\n" "$PPID"' > "$LOWLAT_STATE_LOCK/pid.tmp" 2>/dev/null; then
+			mv -f "$LOWLAT_STATE_LOCK/pid.tmp" "$LOWLAT_STATE_LOCK/pid" 2>/dev/null || true
+		fi
+		"$_fn"
+	)
+}
+
+lowlat_do_start() {
+	rm -f "$LOWLAT_STOPPED" 2>/dev/null || true
+	lowlat_apply_all
+}
+
+lowlat_do_reload() {
+	[ -e "$LOWLAT_STOPPED" ] && return 0
+	lowlat_apply_all
+}
+
+lowlat_do_stop() {
+	: > "$LOWLAT_STOPPED" 2>/dev/null || true
+	lowlat_apply_aql default
+	lowlat_pin_wifi_threads all
+	lowlat_pin_control_plane all 0
+}
+
+lowlat_schedule_delayed() {
+	# Rearm marker prevents a later start() (e.g. S99g100s-lowlat after
+	# 95-g100s-17n3-defaults) from being dropped while an earlier pass holds
+	# the lock. Two bounded passes (+12s and +30s) catch late-probing
+	# mt76-tx threads and procd packet_steering reloads without leaving a daemon.
+	: > /tmp/g100s-lowlat.rearm 2>/dev/null || true
+	(
+		mkdir /tmp/g100s-lowlat.lock 2>/dev/null || exit 0
+		trap 'rm -f /tmp/g100s-lowlat.rearm 2>/dev/null; rmdir /tmp/g100s-lowlat.lock 2>/dev/null' EXIT INT TERM
+		rm -f /tmp/g100s-lowlat.rearm 2>/dev/null || true
+		sleep 12
+		[ -e "$LOWLAT_STOPPED" ] && exit 0
+		lowlat_with_state_lock lowlat_do_reload
+		sleep 18
+		[ -e "$LOWLAT_STOPPED" ] && exit 0
+		lowlat_with_state_lock lowlat_do_reload
+		if [ -e /tmp/g100s-lowlat.rearm ]; then
+			rm -f /tmp/g100s-lowlat.rearm 2>/dev/null || true
+			sleep 6
+			[ -e "$LOWLAT_STOPPED" ] && exit 0
+			lowlat_with_state_lock lowlat_do_reload
+		fi
+	) >/dev/null 2>&1 &
+}
+
+start() {
+	is_ram_rescue && return 0
+	lowlat_with_state_lock lowlat_do_start
+	lowlat_schedule_delayed
+}
+
+reload() {
+	is_ram_rescue && return 0
+	[ -e "$LOWLAT_STOPPED" ] && return 0
+	lowlat_with_state_lock lowlat_do_reload
+}
+
+stop() {
+	is_ram_rescue && return 0
+	: > "$LOWLAT_STOPPED" 2>/dev/null || true
+	lowlat_with_state_lock lowlat_do_stop || lowlat_do_stop
+}

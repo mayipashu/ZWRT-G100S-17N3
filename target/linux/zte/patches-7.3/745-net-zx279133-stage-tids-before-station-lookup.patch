@@ -1,0 +1,83 @@
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -2070,8 +2070,10 @@
+ 
+ 			if (!snap.valid) {
+ 				ret = 0;
+-				if (snap.hw_programmed &&
+-				    snap.sta_slot < ZX279133_WIFI_MAX_STA_SLOTS) {
++				/* The slot may have partially staged TIDs even
++				 * if a new station key was never published.
++				 */
++				if (snap.sta_slot < ZX279133_WIFI_MAX_STA_SLOTS) {
+ 					u16 base = snap.sta_slot * 8U;
+ 
+ 					for (t = 0; t < 8U && !ret; t++)
+@@ -2120,6 +2122,40 @@
+ 				continue;
+ 			}
+ 
++			/* Reserve the ZCAM slot first, but keep the MAC lookup
++			 * invisible until all eight SDT 0x67 writes succeed.
++			 * Reuse existing BAIDs when reprogramming an active STA.
++			 */
++			for (t = 0; t < 8U && !ret; t++)
++				ret = zx279133_np_wltbl_tid_write_locked(
++					eth, snap.sta_slot * 8U + t,
++					snap.band_idx, tid_baid[t],
++					tid_ba_valid[t], true);
++
++			/* The station owner can change while accessing the NPU.
++			 * Do not charge a new owner for a stale write failure.
++			 */
++			spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++			if (ret || !eth->wifi_stas[i].valid ||
++			    eth->wifi_stas[i].dirty) {
++				eth->wifi_stas[i].hw_programmed = false;
++				if (eth->wifi_stas[i].dirty ||
++				    !eth->wifi_stas[i].valid) {
++					eth->wifi_stas[i].dirty = true;
++					retry = true;
++				} else {
++					retry |= zx279133_wifi_sta_retry(
++						&eth->wifi_stas[i]);
++				}
++				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++				/* No ZCAM write was attempted. The TID slot stays
++				 * owned until reprogrammed or successfully cleared.
++				 */
++				zte_nppt_zcam_release(np, zb, zc, za);
++				continue;
++			}
++			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++
+ 			zx279133_wifi_staid_zcam_build(words, snap.mac, snap.wcid,
+ 						       snap.vport, snap.sta_slot * 8U,
+ 						       snap.bss_idx,
+@@ -2175,13 +2211,6 @@
+ 					}
+ 				}
+ 
+-				/* Preserve active BAID bindings in SDT 0x67 across STA reprograms */
+-				for (t = 0; t < 8U && !ret; t++)
+-					ret = zx279133_np_wltbl_tid_write_locked(
+-						eth, snap.sta_slot * 8U + t,
+-						snap.band_idx, tid_baid[t],
+-						tid_ba_valid[t], true);
+-
+ 				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+ 				eth->wifi_stas[i].zblock = zb;
+ 				eth->wifi_stas[i].zcell = zc;
+@@ -2192,10 +2221,8 @@
+ 				eth->wifi_stas[i].mul_zaddr = mza;
+ 				eth->wifi_stas[i].mul_zcam_valid = mul_ok;
+ 				eth->wifi_stas[i].hw_programmed = true;
+-				if (ret) {
+-					retry |= zx279133_wifi_sta_retry(&eth->wifi_stas[i]);
+-				} else if (!eth->wifi_stas[i].valid ||
+-					   eth->wifi_stas[i].dirty) {
++				if (!eth->wifi_stas[i].valid ||
++				    eth->wifi_stas[i].dirty) {
+ 					eth->wifi_stas[i].dirty = true;
+ 					retry = true;
+ 				} else {
