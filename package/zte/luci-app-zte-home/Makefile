@@ -7,7 +7,7 @@ LUCI_DEPENDS:=+luci-base +rpcd +zte-pon-tools +zte-core
 LUCI_PKGARCH:=all
 
 PKG_NAME:=luci-app-zte-home
-PKG_VERSION:=3.0.1
+PKG_VERSION:=3.0.2
 PKG_RELEASE:=8
 PKG_LICENSE:=GPL-2.0-only
 

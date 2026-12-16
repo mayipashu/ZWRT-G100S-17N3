@@ -2,8 +2,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-core
-PKG_VERSION:=3.0.1
-PKG_RELEASE:=31
+PKG_VERSION:=3.0.2
+PKG_RELEASE:=32
 PKG_LICENSE:=GPL-2.0-only
 
 PKG_FILE_DEPENDS := \
