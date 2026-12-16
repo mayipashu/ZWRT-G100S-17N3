@@ -355,8 +355,8 @@ class LowlatBundleTest(unittest.TestCase):
             fake_sleep.chmod(0o755)
 
             src = HOTPLUG_IFACE.read_text(encoding="utf-8")
-            src = src.replace("/etc/init.d/g100s-lowlat", str(mock_init))
             src = src.replace("/tmp/", str(tmp_dir) + "/")
+            src = src.replace("/etc/init.d/g100s-lowlat", str(mock_init))
             src = src.replace(") >/dev/null 2>&1 &", ") >/dev/null 2>&1")
             hp = root / "99-g100s-lowlat"
             hp.write_text(src, encoding="utf-8")
@@ -446,11 +446,11 @@ class LowlatBundleTest(unittest.TestCase):
             fake_sleep.chmod(0o755)
 
             src = HOTPLUG_FW4.read_text(encoding="utf-8")
+            src = src.replace("/tmp/", str(tmp_dir) + "/")
             src = src.replace("/etc/init.d/g100s-lowlat", str(mock_lowlat))
             src = src.replace("/etc/init.d/firewall", str(mock_fw_init))
             src = src.replace("/sbin/fw4", str(mock_fw4))
             src = src.replace("fw4 reload", f"{mock_fw4} reload")
-            src = src.replace("/tmp/", str(tmp_dir) + "/")
             src = src.replace(") >/dev/null 2>&1 &", ") >/dev/null 2>&1")
             hp.write_text(src, encoding="utf-8")
             hp.chmod(0o755)

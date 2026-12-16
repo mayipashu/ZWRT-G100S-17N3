@@ -65,7 +65,7 @@ class Migration(unittest.TestCase):
         # Rewrite only this test copy's OS paths. The stock script must not
         # transfer its entire command line or invoke any writing helper.
         script = SCRIPT.read_text()
-        for base in ("/proc/", "/sys/", "/tmp/"):
+        for base in ("/tmp/", "/proc/", "/sys/"):
             script = script.replace(base, str(d) + base)
         (d / "stock.sh").write_text(script)
         (d / "proc").mkdir()

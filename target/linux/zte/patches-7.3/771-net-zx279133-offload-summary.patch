@@ -58,7 +58,7 @@ Subject: [PATCH] net: zte: publish constant-cost offload_summary on the provider
  struct zx279133_wifi_sta_snap;
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -4432,6 +4432,30 @@
+@@ -4420,6 +4420,30 @@
  }
  static DEVICE_ATTR_RO(offload_info);
  
@@ -89,7 +89,7 @@ Subject: [PATCH] net: zte: publish constant-cost offload_summary on the provider
  /*
   * wan_ports: the LAN ports switched to WAN-type, by name. Writing
   * "<port> 1" switches one, "<port> 0" switches it back; userspace does it
-@@ -4557,6 +4581,7 @@
+@@ -4545,6 +4569,7 @@
  static struct attribute *zx279133_wan_ports_attrs[] = {
  	&dev_attr_wan_ports.attr,
  	&dev_attr_offload_info.attr,
