@@ -323,11 +323,15 @@ pub mod greg {
     /// `ponmac_rx_en[24], oversampling_sel[11], gpon_sym_sel[10], gpon_bcdr_ratesel[9],
     /// bit_order_en[8], xgpon_bcdr_set_pol[6:2], xgpon_bcdr_pol[1], xgpon_sel[0]`.
     ///
-    /// Verified from `fpp_dev_init` (`0x14e84`), `plat_132.ko` `zx_pon_clk_init_201` (`0x1213c`),
-    /// and live ZX279201 G100P-17N3 GPON hardware (`0x03004a = 0x00000f54`): ZX279201 always runs
-    /// the PON SerDes in 2.5G symmetric mode with 2x oversampling (`0x0f54`) for both GPON and GPON-SYM.
+    /// Verified from `xpondrvARM32.bin` (`g_ponmac_greg_xgpon_sel_reg` at `0x005b2200`, `fpp_dev_init`
+    /// at `0x151f8..0x15258`):
+    /// - Asymmetric 1.244G GPON (`PonFamily::Gpon`): `0x0000_0954` (`oversampling_sel=1`,
+    ///   `gpon_sym_sel=0`, `gpon_bcdr_ratesel=0`, `bit_order_en=1`, `xgpon_bcdr_set_pol=0x15`).
+    /// - Symmetric 2.488G FTTR (`PonFamily::GponSym`): `0x0000_0f54` (`oversampling_sel=1`,
+    ///   `gpon_sym_sel=1`, `gpon_bcdr_ratesel=1`, `bit_order_en=1`, `xgpon_bcdr_set_pol=0x15`).
     pub const XGPON_SEL: u32 = 0x03004a;
-    pub const XGPON_SEL_GPON_DEFAULT: u32 = 0x0000_0f54;
+    pub const XGPON_SEL_GPON_DEFAULT: u32 = 0x0000_0954;
+    pub const XGPON_SEL_GPON_SYM_DEFAULT: u32 = 0x0000_0f54;
     pub const XGPON_SEL_XGPON_DEFAULT: u32 = 0x0000_0f55;
     pub const XGPON_SEL_BIT_ORDER_EN: u32 = 1 << 8;
     pub const XGPON_SEL_GPON_SYM_SEL: u32 = 1 << 10;

@@ -741,12 +741,18 @@ impl MockGponLink {
 
     fn valid_window(&self, pon: u8, target: Option<u16>) -> bool {
         let read = |addr| self.spi.peek_reg(addr);
+        let (expected_xgpon_sel, expected_gurx_pon_201) =
+            if self.hal.family() == PonFamily::GponSym {
+                (0x0f54, 0x07fd_07ff)
+            } else {
+                (0x0954, 0x07f9_07ff)
+            };
         if read(top::REG_SERDES_CTRL) != 0x0020_0101
-            || read(greg::XGPON_SEL) != 0x0f54
+            || read(greg::XGPON_SEL) != expected_xgpon_sel
             || read(greg::PONMAC_CLK_GATING_CTRL) != 0x0ed0
             || read(reg::GDTX_TX_CFG) != 0x36
             || read(reg::GURX_TRDIS) != 2
-            || read(reg::GURX_PON_201) != 0x07fd_07ff
+            || read(reg::GURX_PON_201) != expected_gurx_pon_201
             || read(reg::GURX_RXCFG) & 0x18f != 0x10c
             || read(reg::GURX_DELCFG) != 0x2fab_5983
             || read(reg::GURX_DELCFG1) != 0x2fab_5983
@@ -1898,8 +1904,13 @@ pub(crate) mod tests {
                 hal.poll_control(0).unwrap().is_some()
             };
             assert!(reply());
+            let wrong_gurx_pon_201 = if family == PonFamily::GponSym {
+                0x07f9_07ff
+            } else {
+                0x07fd_07ff
+            };
             for (addr, wrong) in [
-                (0x030251, 0x07f9_07ff),
+                (0x030251, wrong_gurx_pon_201),
                 (0x030223, 0x2fab_5982),
                 (0x030221, 0x10ee),
                 (0x030224, 0x2f29_ffff),

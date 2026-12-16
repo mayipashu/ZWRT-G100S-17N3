@@ -184,6 +184,91 @@ fn build_hal(bus: Arc<dyn Zx279201Bus>, family: PonFamily) -> Result<Box<dyn Pon
     }
 }
 
+fn parse_hex_u32(raw: &str) -> std::result::Result<u32, String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.is_empty() {
+        return Err(format!("无效十六进制数值: '{raw}'"));
+    }
+    u32::from_str_radix(hex, 16).map_err(|_| format!("无效十六进制数值: '{raw}'"))
+}
+
+const MAX_SPI_REG_ADDR: u32 = 0x01ff_ffff;
+
+fn parse_spi_reg_addr(raw: &str) -> std::result::Result<u32, String> {
+    let addr = parse_hex_u32(raw)?;
+    if addr > MAX_SPI_REG_ADDR {
+        return Err(format!(
+            "寄存器地址超出 25-bit SPI 范围 (<= 0x01ffffff): '0x{addr:08x}'"
+        ));
+    }
+    Ok(addr)
+}
+
+fn run_reg_peek(bus: &dyn Zx279201Bus, args: &[&str]) -> i32 {
+    if args.len() != 1 {
+        eprintln!("用法: zwrt-olt reg-peek <hex_addr>");
+        return 2;
+    }
+    let addr = match parse_spi_reg_addr(args[0]) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    match bus.read32(addr) {
+        Ok(val) => {
+            println!("{{\"ok\":true,\"addr\":\"0x{addr:06x}\",\"value\":\"0x{val:08x}\"}}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{}", format_olt_error_zh(&e));
+            1
+        }
+    }
+}
+
+fn run_reg_poke(bus: &dyn Zx279201Bus, args: &[&str]) -> i32 {
+    if args.len() != 2 {
+        eprintln!("用法: zwrt-olt reg-poke <hex_addr> <hex_val>");
+        return 2;
+    }
+    let addr = match parse_spi_reg_addr(args[0]) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let val = match parse_hex_u32(args[1]) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if let Err(e) = bus.write32(addr, val) {
+        eprintln!("{}", format_olt_error_zh(&e));
+        return 1;
+    }
+    match bus.read32(addr) {
+        Ok(readback) => {
+            println!(
+                "{{\"ok\":true,\"addr\":\"0x{addr:06x}\",\"written\":\"0x{val:08x}\",\"readback\":\"0x{readback:08x}\"}}"
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("{}", format_olt_error_zh(&e));
+            1
+        }
+    }
+}
+
 fn print_cli_help() {
     println!(
         "用法: zwrt-olt [选项] <子命令>\n\
@@ -207,7 +292,9 @@ fn print_cli_help() {
          \x20 mode [制式]                                            查询或请求切换 PON 制式\n\
          \x20 policy [transparent|surveillance] [--vlan N]           查询或设置监控隔离策略\n\
          \x20 alarms [--all]                                         查询光衰/断纤/掉电告警\n\
-         \x20 isolate [on|off|status]                                控制或查询 fttr0 客户端隔离"
+         \x20 isolate [on|off|status]                                控制或查询 fttr0 客户端隔离\n\
+         \x20 reg-peek <hex_addr>                                    读取 ZX279201 SPI 寄存器（调试）\n\
+         \x20 reg-poke <hex_addr> <hex_val>                          写入 ZX279201 SPI 寄存器（调试）"
     );
 }
 
@@ -633,6 +720,14 @@ pub fn run_cli(args: &[String]) -> i32 {
                 1
             }
         };
+    }
+
+    if matches!(sub_args.first().copied(), Some("reg-peek" | "reg_peek")) {
+        return run_reg_peek(bus.as_ref(), &sub_args[1..]);
+    }
+
+    if matches!(sub_args.first().copied(), Some("reg-poke" | "reg_poke")) {
+        return run_reg_poke(bus.as_ref(), &sub_args[1..]);
     }
 
     let gem_list_path = match fttr_sysfs {
@@ -1683,5 +1778,30 @@ mod integration_tests {
             None
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reg_peek_and_poke_parse_hex_and_roundtrip_bus() {
+        use super::{parse_hex_u32, run_reg_peek, run_reg_poke};
+
+        assert_eq!(parse_hex_u32("0x03004a").unwrap(), 0x03004a);
+        assert_eq!(parse_hex_u32("0X0954").unwrap(), 0x0954);
+        assert_eq!(parse_hex_u32("07f907ff").unwrap(), 0x07f9_07ff);
+        assert!(parse_hex_u32("").is_err());
+        assert!(parse_hex_u32("0x").is_err());
+        assert!(parse_hex_u32("0xzzzz").is_err());
+
+        let bus = crate::bus::InMemoryBus::new_zx279201();
+        bus.seed_reg(0x03004a, 0x0000_0954);
+        assert_eq!(run_reg_peek(&bus, &["0x03004a"]), 0);
+        assert_eq!(run_reg_peek(&bus, &[]), 2);
+        assert_eq!(run_reg_peek(&bus, &["xyz"]), 2);
+        assert_eq!(run_reg_peek(&bus, &["0x02000000"]), 2);
+
+        assert_eq!(run_reg_poke(&bus, &["0x03004a", "0x0154"]), 0);
+        assert_eq!(bus.peek_reg(0x03004a), 0x0000_0154);
+        assert_eq!(run_reg_poke(&bus, &["0x03004a"]), 2);
+        assert_eq!(run_reg_poke(&bus, &["0x03004a", "not-hex"]), 2);
+        assert_eq!(run_reg_poke(&bus, &["0x02000000", "0x1"]), 2);
     }
 }
