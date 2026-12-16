@@ -572,7 +572,7 @@ function makeOtaStatus(phase, extraState) {
 			check_interval_hours: 12
 		},
 		check: {
-			checked_at: 1765771200,
+			checked_at: Math.floor(Date.now() / 1000) - 60,
 			channel: 'stable',
 			source: 'direct',
 			board: 'zte,g100p-17n3-256m',
@@ -989,13 +989,70 @@ async function runLiveRenderSuite() {
 	const root2 = viewDef2.render(init2);
 	dom2.document.body.appendChild(root2);
 	await flushMicrotasks();
-	assert.equal(bgCheckCalled, false, 'opening home may not start a background check');
+	assert.equal(bgCheckCalled, false, 'missing update_summary must not start a background check');
 	assert.equal(dom2.document.documentElement.classList.contains('dark'), false, 'stale dark class must be cleared');
 	assert.equal(dom2.document.body.getAttribute('theme'), 'light', 'stale dark theme attr must be reset to light');
 	assert.equal(dom2.window.localStorage.getItem('zwrt_theme'), null, 'stale dark localStorage key must be cleared');
 	assert.equal(root2.querySelector('#otaPill').classList.contains('hide'), true, 'OTA pill must stay hidden when no update available');
 	assert.equal(root2.querySelector('#apps .apps-empty').textContent, '暂无活跃应用');
 	viewDef2._zwrtCleanup();
+
+	// Stale/missing check cache with available update_summary triggers ONE passive background check,
+	// never repeated by 2s polls; disabled OTA config triggers zero checks.
+	for (const tc of [
+		{ name: 'missing-cache', enabled: true, check: null, expectedCalls: 1 },
+		{ name: 'stale-cache', enabled: true, check: { checked_at: Math.floor(Date.now() / 1000) - 7 * 3600, current_version: '2.3.0', update_available: false, error: null }, expectedCalls: 1 },
+		{ name: 'error-cache', enabled: true, check: { checked_at: Math.floor(Date.now() / 1000) - 30, current_version: '2.3.0', update_available: false, error: 'timeout' }, expectedCalls: 1 },
+		{ name: 'disabled-ota', enabled: false, check: null, expectedCalls: 0 }
+	]) {
+		const domOta = createFakeDom();
+		const pollOta = [];
+		const otaCheckCalls = [];
+		const summary = {
+			available: true,
+			current_version: '2.3.0',
+			phase: 'idle',
+			update_available: false,
+			config: { enabled: tc.enabled, check_interval_hours: 6 },
+			state: { phase: 'idle' },
+			check: tc.check
+		};
+		const viewDefOta = loadLuciView(jsSrc, {
+			view,
+			rpc: {
+				declare(spec) {
+					return function() {
+						if (spec.object === 'zte.pon' && spec.method === 'home')
+							return Promise.resolve(makeHomePayload({ update_summary: summary }));
+						if (spec.object === 'luci.zte-ota' && spec.method === 'check') {
+							otaCheckCalls.push({ force: arguments[0], background: arguments[1], channel: arguments[2] });
+							return Promise.resolve({ ok: true, started: true, background: true });
+						}
+						return Promise.resolve({ ok: true });
+					};
+				}
+			},
+			poll: { add(fn, sec) { pollOta.push({ fn, sec }); }, stop() {} },
+			L,
+			window: domOta.window,
+			document: domOta.document,
+			fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({ available: false, apps: [] }) }),
+			setTimeout: fakeSetTimeout,
+			clearTimeout: fakeClearTimeout
+		});
+		const initOta = await viewDefOta.load();
+		const rootOta = viewDefOta.render(initOta);
+		domOta.document.body.appendChild(rootOta);
+		await flushMicrotasks();
+		await pollOta[0].fn();
+		await pollOta[0].fn();
+		await flushMicrotasks();
+		assert.equal(otaCheckCalls.length, tc.expectedCalls, `${tc.name}: expected ${tc.expectedCalls} passive background check(s)`);
+		if (tc.expectedCalls === 1) {
+			assert.deepEqual(otaCheckCalls[0], { force: false, background: true, channel: null });
+		}
+		viewDefOta._zwrtCleanup();
+	}
 
 	// Assert trafficRing cadence dedup (< 1000ms bursts do not shift X-axis) & RTT edge values
 	const dom3 = createFakeDom();

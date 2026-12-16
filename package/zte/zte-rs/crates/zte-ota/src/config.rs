@@ -17,8 +17,11 @@ use crate::state::atomic_write;
 pub const UCI_CONFIG_PATH: &str = "/etc/config/zte_ota";
 pub const DEFAULT_MANIFEST_URL: &str =
     "https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json";
+pub const GITHUB_PAGES_ORIGIN_PREFIX: &str = "https://heroicus.github.io/ZWRT-G100S-17N3/";
+pub const GITHUB_RAW_PAGES_PREFIX: &str =
+    "https://raw.githubusercontent.com/Heroicus/ZWRT-G100S-17N3/gh-pages/";
 pub const DEFAULT_MIRROR_PREFIX: &str = "https://ghfast.top/";
-pub const DEFAULT_CHECK_INTERVAL_HOURS: u32 = 12;
+pub const DEFAULT_CHECK_INTERVAL_HOURS: u32 = 6;
 pub const MIN_CHECK_INTERVAL_HOURS: u32 = 1;
 pub const MAX_CHECK_INTERVAL_HOURS: u32 = 168;
 
@@ -163,7 +166,19 @@ pub fn validate_url(url: &str, allow_http: bool) -> Result<(), String> {
 
 /// Returns true iff the URL points to a GitHub host eligible for mirror prefix rewriting.
 pub fn is_proxyable_github_url(url: &str) -> bool {
-    url.starts_with("https://github.com/") || url.starts_with("https://heroicus.github.io/")
+    url.starts_with("https://github.com/")
+        || url.starts_with("https://raw.githubusercontent.com/")
+        || url.starts_with(GITHUB_PAGES_ORIGIN_PREFIX)
+}
+
+/// Map GitHub Pages URLs onto `raw.githubusercontent.com/.../gh-pages/...` before applying a
+/// GitHub mirror prefix: proxies like `ghfast.top` reject `*.github.io` with HTTP 403.
+pub fn proxy_target_url(url: &str) -> String {
+    if let Some(rel) = url.strip_prefix(GITHUB_PAGES_ORIGIN_PREFIX) {
+        format!("{GITHUB_RAW_PAGES_PREFIX}{rel}")
+    } else {
+        url.to_string()
+    }
 }
 
 /// Join a mirror prefix and target URL with a single normalized slash.
@@ -174,19 +189,17 @@ pub fn join_mirror_prefix(prefix: &str, target_url: &str) -> String {
 
 /// Rewrite a single URL into ordered candidate URLs according to `mirror_mode` & `mirror_prefix`:
 /// - `direct`: `[url]`
-/// - `proxy`: `[format!("{prefix}{url}")]` (only for `https://github.com/` or `https://heroicus.github.io/`)
-/// - `auto`: `[url, format!("{prefix}{url}")]` (tries direct first, falls back to mirror proxy)
+/// - `proxy`: `[format!("{prefix}{proxy_target}")]`, mapping GitHub Pages to `raw.githubusercontent.com`
+/// - `auto`: `[url, format!("{prefix}{proxy_target}")]` (tries direct first, falls back to mirror proxy)
 /// - `custom`: `[url]` (direct for release URLs; manifest uses `custom_manifest_url` via `manifest_candidates`)
 pub fn rewrite_urls(url: &str, mirror_mode: &str, mirror_prefix: &str) -> Vec<CandidateUrl> {
     let can_proxy = is_proxyable_github_url(url) && !mirror_prefix.trim().is_empty();
+    let proxy_url = || join_mirror_prefix(mirror_prefix, &proxy_target_url(url));
     match mirror_mode {
         "direct" | "custom" => vec![CandidateUrl::new("direct", url)],
         "proxy" => {
             if can_proxy {
-                vec![CandidateUrl::new(
-                    "proxy",
-                    join_mirror_prefix(mirror_prefix, url),
-                )]
+                vec![CandidateUrl::new("proxy", proxy_url())]
             } else {
                 vec![CandidateUrl::new("direct", url)]
             }
@@ -196,7 +209,7 @@ pub fn rewrite_urls(url: &str, mirror_mode: &str, mirror_prefix: &str) -> Vec<Ca
             if can_proxy {
                 vec![
                     CandidateUrl::new("direct", url),
-                    CandidateUrl::new("proxy", join_mirror_prefix(mirror_prefix, url)),
+                    CandidateUrl::new("proxy", proxy_url()),
                 ]
             } else {
                 vec![CandidateUrl::new("direct", url)]
@@ -527,14 +540,40 @@ mod tests {
         let p_other = rewrite_urls(third_party, "proxy", "https://ghfast.top/");
         assert_eq!(p_other, vec![CandidateUrl::new("direct", third_party)]);
 
-        // auto tries direct first, then China mirror proxy
+        // auto tries direct Pages first, then raw.githubusercontent.com through China mirror proxy
+        let raw_manifest =
+            "https://raw.githubusercontent.com/Heroicus/ZWRT-G100S-17N3/gh-pages/ota/latest.json";
         let a = rewrite_urls(gh_manifest, "auto", "https://ghfast.top");
         assert_eq!(
             a,
             vec![
                 CandidateUrl::new("direct", gh_manifest),
-                CandidateUrl::new("proxy", format!("https://ghfast.top/{gh_manifest}")),
+                CandidateUrl::new("proxy", format!("https://ghfast.top/{raw_manifest}")),
             ]
+        );
+        // proxy mode also translates GitHub Pages to raw.githubusercontent.com
+        let p_pages = rewrite_urls(gh_manifest, "proxy", "https://ghfast.top/");
+        assert_eq!(
+            p_pages,
+            vec![CandidateUrl::new(
+                "proxy",
+                format!("https://ghfast.top/{raw_manifest}")
+            )]
+        );
+        // raw.githubusercontent.com is proxyable directly
+        let a_raw = rewrite_urls(raw_manifest, "auto", "https://ghfast.top/");
+        assert_eq!(
+            a_raw,
+            vec![
+                CandidateUrl::new("direct", raw_manifest),
+                CandidateUrl::new("proxy", format!("https://ghfast.top/{raw_manifest}")),
+            ]
+        );
+        // Already-prefixed mirror URL is never double-prefixed
+        let pre_proxied = format!("https://ghfast.top/{raw_manifest}");
+        assert_eq!(
+            rewrite_urls(&pre_proxied, "proxy", "https://ghfast.top/"),
+            vec![CandidateUrl::new("direct", &pre_proxied)]
         );
 
         // custom uses custom_manifest_url for manifest and direct for release URLs

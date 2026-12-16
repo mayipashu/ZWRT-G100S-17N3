@@ -24,6 +24,8 @@ RPCD_SCRIPT = REPO_ROOT / "package/zte/zte-core/files/usr/libexec/rpcd/luci.zte-
 ACL_JSON = REPO_ROOT / "package/zte/zte-core/files/usr/share/rpcd/acl.d/luci-zte-ota.json"
 UCI_CONFIG = REPO_ROOT / "package/zte/zte-core/files/etc/config/zte_ota"
 HOTPLUG_SCRIPT = REPO_ROOT / "package/zte/zte-core/files/etc/hotplug.d/iface/99-zte-ota-check"
+CRON_DEFAULTS_SCRIPT = REPO_ROOT / "package/zte/zte-core/files/etc/uci-defaults/99-zte-ota-cron"
+ZTE_CORE_MAKEFILE = REPO_ROOT / "package/zte/zte-core/Makefile"
 REAL_RELEASE_DIR = Path(os.environ["ZWRT_OTA_TEST_RELEASE"]) if os.environ.get("ZWRT_OTA_TEST_RELEASE") else None
 
 FWTOOL_MAGIC = 0x46577830
@@ -646,6 +648,14 @@ class TestRpcdAndAcl(unittest.TestCase):
         self.assertTrue(HOTPLUG_SCRIPT.is_file(), f"Missing hotplug script: {HOTPLUG_SCRIPT}")
         syntax = subprocess.run(["sh", "-n", str(HOTPLUG_SCRIPT)], capture_output=True, text=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        self.assertTrue(CRON_DEFAULTS_SCRIPT.is_file(), f"Missing cron uci-defaults script: {CRON_DEFAULTS_SCRIPT}")
+        cron_syntax = subprocess.run(["sh", "-n", str(CRON_DEFAULTS_SCRIPT)], capture_output=True, text=True)
+        self.assertEqual(cron_syntax.returncode, 0, cron_syntax.stderr)
+        cron_text = CRON_DEFAULTS_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("/usr/sbin/zte-ota check --background", cron_text)
+        self.assertIn("zte_ota.main.enabled", cron_text)
+        self.assertIn("99-zte-ota-cron", ZTE_CORE_MAKEFILE.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

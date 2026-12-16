@@ -15,6 +15,7 @@ OTA 引擎采用 **零常驻内存（0 Idle RAM）** 设计：平时不运行后
 | 最小权限 ACL | `/usr/share/rpcd/acl.d/luci-zte-ota.json` | 权限组 `luci-zte-ota`：只读组含 `status`/`check`/`config_get`；写组含 `download`/`verify`/`apply`/`cancel`/`config_set` |
 | UCI 持久配置 | `/etc/config/zte_ota`（`config ota 'main'`） | 开关、通道（`stable`/`beta`）、镜像模式（`auto`/`direct`/`proxy`/`custom`）、检测周期（1–168 小时） |
 | 被动检测热插拔 | `/etc/hotplug.d/iface/99-zte-ota-check` | 仅在 `ACTION=ifup` 且 `INTERFACE=wan*` 时后台触发缓存感知检测；**永不自动下载或自动刷写** |
+| 定时检测任务 | `/etc/uci-defaults/99-zte-ota-cron`（写入 `/etc/crontabs/root`） | 按设备分散分钟每小时触发一次缓存感知检测（受 `enabled` 与 `check_interval_hours` 约束），覆盖长在线不重拨与旁路由场景 |
 | 运行态缓存 | `/var/run/zte-ota/{check.json,state.json}` | 原子写入（临时文件 + `rename`），供 `status` 在 `< 2 ms` 内无网络返回 |
 | 镜像暂存区 | `/tmp/zte-ota/firmware.bin{.part,}` | 下载中写 `.part`，校验全部通过后原子改名为 `firmware.bin` |
 
@@ -352,9 +353,9 @@ OTA 引擎采用 **零常驻内存（0 Idle RAM）** 设计：平时不运行后
 ```
 
 - `mirror_mode` 取值说明：
-  - `auto`（默认）：优先直连 GitHub / GitHub Pages，失败时自动回退至 `mirror_prefix` 代理加速。
+  - `auto`（默认）：优先直连 GitHub / GitHub Pages，失败时自动回退至 `mirror_prefix` 代理加速（GitHub Pages 清单走代理时自动映射为 `raw.githubusercontent.com/.../gh-pages/...`，避免代理站对 `*.github.io` 返回 HTTP 403）。
   - `direct`：始终直连，不经代理。
-  - `proxy`：对 `https://github.com/` 与 `https://heroicus.github.io/` 强制走 `mirror_prefix`（要求 `mirror_prefix` 非空且为合法 `https://` URL）。
+  - `proxy`：对 `https://github.com/`、`https://raw.githubusercontent.com/` 与 `https://heroicus.github.io/ZWRT-G100S-17N3/` 强制走 `mirror_prefix`（要求 `mirror_prefix` 非空且为合法 `https://` URL，GitHub Pages 自动映射至 `raw.githubusercontent.com/.../gh-pages/...`）。
   - `custom`：清单使用 `custom_manifest_url`（要求非空且为合法 `https://` URL），镜像下载地址按清单中的 `url` 直连。
 - `check_interval_hours`：自动钳位到 `1..168`（小时）。
 

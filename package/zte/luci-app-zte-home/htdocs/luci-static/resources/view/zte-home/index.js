@@ -947,6 +947,7 @@ return view.extend({
 			lastAppsSig: '',
 			lastPortsSig: '',
 			ota: null,
+			otaAutoChecked: false,
 			otaBusy: false,
 			otaError: '',
 			otaSource: 'auto',
@@ -1987,6 +1988,36 @@ return view.extend({
 			}
 		}
 
+		function shouldAutoCheckOta(o) {
+			if (!o || o.ok === false || o.available === false)
+				return false;
+			if (o.config && o.config.enabled === false)
+				return false;
+			var curVer = o.current_version || (o.device && o.device.current_version) || '';
+			if (!curVer)
+				return false;
+			var ph = o.phase || (o.state && o.state.phase) || 'idle';
+			if (ph === 'downloading' || ph === 'verifying' || ph === 'ready' || ph === 'flashing')
+				return false;
+			var chk = o.check;
+			if (!chk || !chk.checked_at)
+				return true;
+			if (chk.error)
+				return true;
+			if (chk.current_version && chk.current_version !== curVer)
+				return true;
+			var intervalHours = (o.config && Number(o.config.check_interval_hours) >= 1)
+				? Number(o.config.check_interval_hours)
+				: 6;
+			var nowSec = Math.floor(Date.now() / 1000);
+			if (nowSec > 1735689600) {
+				var checkedAt = Number(chk.checked_at) || 0;
+				if (checkedAt > nowSec || (nowSec - checkedAt) >= intervalHours * 3600)
+					return true;
+			}
+			return false;
+		}
+
 		function applyOtaStatus(res) {
 			if (!res || typeof res !== 'object')
 				return;
@@ -2011,6 +2042,10 @@ return view.extend({
 			}
 			if (refs.otaDialog.open)
 				renderOtaDialog();
+			if (!state.otaAutoChecked && !state.otaFlashing && !state.otaBusy && shouldAutoCheckOta(res)) {
+				state.otaAutoChecked = true;
+				resolveDefault(callOtaCheck(false, true, null), null);
+			}
 		}
 
 		function startRebootProbe(plan) {
@@ -2426,6 +2461,10 @@ return view.extend({
 			closeDialog(refs.detailDialog);
 			renderOtaDialog();
 			openDialog(refs.otaDialog);
+			if (!state.otaBusy && !state.otaFlashing && shouldAutoCheckOta(state.ota)) {
+				state.otaAutoChecked = true;
+				resolveDefault(callOtaCheck(false, true, null), null);
+			}
 			refreshUpgrade().catch(function() {});
 		}
 

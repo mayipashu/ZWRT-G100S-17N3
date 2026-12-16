@@ -64,7 +64,7 @@ core_links = $(shell awk '$$1=="production" && $$4=="$(1)" {print $$2}' $(APPLET
 define Package/zte-core/install
 	$(INSTALL_DIR) $(1)/sbin $(1)/usr/sbin $(1)/usr/libexec \
 		$(1)/etc/config $(1)/usr/libexec/rpcd $(1)/usr/share/rpcd/acl.d \
-		$(1)/etc/hotplug.d/iface
+		$(1)/etc/hotplug.d/iface $(1)/etc/uci-defaults
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/aarch64-unknown-linux-musl/release/zte-core $(1)/usr/sbin/zte-core
 	$(LN) /usr/sbin/zte-core $(1)/sbin/zwrt-core
 	$(foreach app,$(call core_links,sbin),$(LN) zte-core $(1)/usr/sbin/$(app);)
@@ -80,6 +80,7 @@ define Package/zte-core/install
 	$(INSTALL_BIN) ./files/usr/libexec/rpcd/luci.zte-ota $(1)/usr/libexec/rpcd/luci.zte-ota
 	$(INSTALL_DATA) ./files/usr/share/rpcd/acl.d/luci-zte-ota.json $(1)/usr/share/rpcd/acl.d/luci-zte-ota.json
 	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/99-zte-ota-check $(1)/etc/hotplug.d/iface/99-zte-ota-check
+	$(INSTALL_BIN) ./files/etc/uci-defaults/99-zte-ota-cron $(1)/etc/uci-defaults/99-zte-ota-cron
 endef
 
 $(eval $(call BuildPackage,zte-core))

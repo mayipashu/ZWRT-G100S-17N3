@@ -305,6 +305,22 @@ pub fn check(sysroot: Option<&Path>, ops: &dyn OtaOps, req: CheckRequest) -> Res
     let now = ops.now_sec();
 
     if !req.force {
+        if !config.enabled {
+            let mut cache = CheckCache::load(sysroot).unwrap_or_else(|| CheckCache {
+                channel: eff_channel.clone(),
+                board: device.board.clone(),
+                compat_version: device.compat_version.clone(),
+                current_version: device.current_version.clone(),
+                ..CheckCache::default()
+            });
+            if cache.channel != eff_channel
+                || cache.board != device.board
+                || cache.current_version != device.current_version
+            {
+                cache.update_available = false;
+            }
+            return Ok(format_check_response(&device, &cache, true));
+        }
         if let Some(existing) = CheckCache::load(sysroot) {
             if is_cache_fresh(
                 &existing,
@@ -1474,7 +1490,10 @@ mod tests {
         let fw_bytes = vec![0x5Au8; 65_536 + 123];
         let fw_sha = sha256_hex(&fw_bytes);
         let direct_manifest = crate::config::DEFAULT_MANIFEST_URL.to_string();
-        let proxy_manifest = format!("https://ghfast.top/{direct_manifest}");
+        let proxy_manifest = format!(
+            "https://ghfast.top/{}",
+            crate::config::proxy_target_url(&direct_manifest)
+        );
         let direct_fw =
             "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.1/zwrt-sysupgrade.bin"
                 .to_string();
@@ -2116,6 +2135,47 @@ mod tests {
         assert_eq!(state.phase, Phase::Confirmed);
         assert_eq!(state.transaction_id, Some(id));
         assert!(!receipt.exists());
+    }
+
+    #[test]
+    fn passive_check_respects_disabled_config_while_force_overrides() {
+        let fx = TestFixture::new("disabled-check", "zte,g100s-17n3", MTD_G100S_464M, 260_000, "2.0.0");
+        let root = Some(fx.root.as_path());
+        let ops = MockOtaOps::new(1_736_000_000);
+        let mut cfg = OtaConfig::load(root);
+        cfg.enabled = false;
+        cfg.save(root).unwrap();
+
+        let passive = parse_json(
+            &check(root, &ops, CheckRequest { force: false, background: true, channel: None }).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(passive.get_bool("ok"), Some(true));
+        assert_eq!(passive.get_bool("cached"), Some(true));
+        assert_eq!(ops.fetch_calls.borrow().len(), 0);
+        assert_eq!(ops.bg_calls.borrow().len(), 0);
+
+        let fw_sha = sha256_hex(b"fw");
+        let direct_manifest = crate::config::DEFAULT_MANIFEST_URL.to_string();
+        ops.manifests.borrow_mut().insert(
+            direct_manifest,
+            Ok(sample_manifest(
+                "2.0.1",
+                "zte,g100s-17n3",
+                "2.0",
+                2,
+                &fw_sha,
+                "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.1/fw.bin",
+            )),
+        );
+        let forced = parse_json(
+            &check(root, &ops, CheckRequest { force: true, background: false, channel: None }).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(forced.get_bool("ok"), Some(true));
+        assert_eq!(forced.get_bool("cached"), Some(false));
+        assert_eq!(forced.get_bool("update_available"), Some(true));
+        assert_eq!(ops.fetch_calls.borrow().len(), 2);
     }
 
 }
