@@ -1,6 +1,6 @@
 {#
  SPDX-License-Identifier: GPL-2.0-only
- ZWRT Clean White-Blue Login Page (LuCI 25.12 ucode)
+ FerroOS Clean White-Blue Login Page (LuCI 25.12 ucode)
 -#}
 
 {%
@@ -17,7 +17,7 @@
 
 	let zwrt_ver_clean = match(zwrt_ver_raw, /^[0-9][0-9A-Za-z._-]*$/) ? zwrt_ver_raw : '';
 	const zwrt_ver_label = zwrt_ver_clean ? `v${zwrt_ver_clean}` : '';
-	const login_host = striptags(boardinfo?.hostname ?? 'ZWRT');
+	const login_host = striptags(boardinfo?.hostname ?? 'FerroOS');
 	const login_model = striptags(boardinfo?.model ?? '');
 -%}
 
@@ -38,13 +38,13 @@
 						<stop offset="1" stop-color="#009fff"></stop>
 					</linearGradient>
 				</defs>
-				<path fill="url(#zwrt-login-z2)" d="M1 33.5 9 25h25l-5.7 7c-.7 1-1.6 1.5-3 1.5Z"></path>
-				<path fill="url(#zwrt-login-z1)" d="M4 13 9.5 6q1.2-1.6 3.4-1.6H37L17.5 25H9L1 33.5l2-6.2q.5-1.5 1.6-2.7l11-11.6Z"></path>
-				<path fill="#defbff" opacity=".25" d="M16 13h9L9 25h-5Z"></path>
+				<path fill="url(#zwrt-login-z1)" d="M6 8Q6 4 10 4H33L29.5 11.5H14.5V16.5H27.5L24.2 23.5H14.5V34H8.5Q6 34 6 31.5Z"></path>
+				<path fill="url(#zwrt-login-z2)" d="M21.5 26.5H32.5L29.2 34H18.2Z"></path>
+				<path fill="#defbff" opacity=".28" d="M14.5 4H33L29.5 11.5H14.5Z"></path>
 			</svg>
 			<div class="zwrt-login-brand-text">
 				<div class="zwrt-login-title-row">
-					<strong>ZWRT</strong>
+					<strong>FerroOS</strong>
 					{% if (zwrt_ver_label): %}
 					<b class="zwrt-ver-badge">{{ entityencode(zwrt_ver_label, true) }}</b>
 					{% endif %}

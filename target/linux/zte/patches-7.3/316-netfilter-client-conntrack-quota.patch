@@ -118,10 +118,165 @@ Subject: [PATCH] netfilter: enforce SR1010 client quotas at conntrack admission
  	u64 previous[2];
  	u64 total[2];
  	u64 rate[2];
-@@ -138,84 +135,6 @@
- 	return level ? flow->client_ip[dir] : flow->client[dir];
+@@ -61,11 +58,30 @@
+ 	u32 sampled_hw_connections;
+ };
+ 
++struct nf_flow_endpoint_key {
++	union nf_inet_addr address;
++	u32 ifindex;
++	u32 hash;
++	u8 family;
++	bool valid;
++};
++
+ static struct nf_flow_client *
+-nf_flow_client_get(struct nf_flow_clients *table, const u8 *mac)
+-{
+-	struct nf_flow_client *client;
+-	u32 hash = jhash(mac, ETH_ALEN, 0);
++nf_flow_client_lookup_rcu(struct nf_flow_clients *table, const u8 *mac,
++			  u32 hash)
++{
++	struct nf_flow_client *client;
++
++	hash_for_each_possible_rcu(table->macs, client, hash, hash)
++		if (ether_addr_equal(client->mac, mac))
++			return client;
++	return NULL;
++}
++
++static struct nf_flow_client *
++nf_flow_client_get(struct nf_flow_clients *table, const u8 *mac, u32 hash)
++{
++	struct nf_flow_client *client;
+ 
+ 	/* Flow insertion only; packet accounting uses the existing flow refs. */
+ 	hash_for_each_possible(table->macs, client, hash, hash)
+@@ -77,43 +93,78 @@
+ 	if (!client)
+ 		return NULL;
+ 	ether_addr_copy(client->mac, mac);
+-	hash_add(table->macs, &client->hash, hash);
++	hash_add_rcu(table->macs, &client->hash, hash);
+ 	list_add_tail_rcu(&client->list, &table->records);
+ 	table->count++;
+ 	return client;
  }
  
+-/* Only flow insertion performs this lookup; packet accounting keeps its refs. */
+-static struct nf_flow_client *
+-nf_flow_endpoint_get(struct nf_flow_clients *table, struct nf_flow_client *parent,
+-		     struct flow_offload *flow, int dir)
++static void
++nf_flow_endpoint_key_resolve(struct flow_offload *flow, int dir,
++			     u32 mac_hash, struct nf_flow_endpoint_key *key)
+ {
+ 	const struct flow_offload_tuple *tuple = &flow->tuplehash[dir].tuple;
+-	const union nf_inet_addr *source = &flow->ct->tuplehash[!dir].tuple.src.u3;
+-	union nf_inet_addr address = {};
++	const union nf_inet_addr *source =
++		&flow->ct->tuplehash[!dir].tuple.src.u3;
+ 	struct net_device *dev, *master;
+-	struct nf_flow_client *client;
+-	u32 ifindex, hash;
+-
++
++	memset(key, 0, sizeof(*key));
+ 	dev = tuple->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT ?
+ 		dev_get_by_index_rcu(nf_ct_net(flow->ct), tuple->out.ifidx) :
+ 		tuple->dst_cache->dev;
+ 	if (!dev)
++		return;
++	master = netdev_master_upper_dev_get_rcu(dev);
++	key->ifindex = master && netif_is_bridge_master(master) ?
++		master->ifindex : dev->ifindex;
++	if (tuple->l3proto == NFPROTO_IPV4)
++		key->address.ip = source->ip;
++	else if (tuple->l3proto == NFPROTO_IPV6)
++		key->address = *source;
++	else
++		return;
++	key->family = tuple->l3proto;
++	key->hash = jhash2(key->address.all, ARRAY_SIZE(key->address.all),
++			   key->ifindex ^ tuple->l3proto) ^ mac_hash;
++	key->valid = true;
++}
++
++static struct nf_flow_client *
++nf_flow_endpoint_lookup_rcu(struct nf_flow_clients *table,
++			    struct nf_flow_client *parent,
++			    const struct nf_flow_endpoint_key *key)
++{
++	struct nf_flow_client *client;
++
++	if (!key->valid)
+ 		return NULL;
+-	master = netdev_master_upper_dev_get_rcu(dev);
+-	ifindex = master && netif_is_bridge_master(master) ? master->ifindex : dev->ifindex;
+-	if (tuple->l3proto == NFPROTO_IPV4)
+-		address.ip = source->ip;
+-	else if (tuple->l3proto == NFPROTO_IPV6)
+-		address = *source;
+-	else
++	hash_for_each_possible_rcu(table->endpoints, client, hash, key->hash) {
++		if (client->parent == parent &&
++		    client->ifindex == key->ifindex &&
++		    client->family == key->family &&
++		    !memcmp(&client->address, &key->address,
++			    sizeof(key->address)))
++			return client;
++	}
++	return NULL;
++}
++
++/* Only flow insertion performs this lookup; packet accounting keeps its refs. */
++static struct nf_flow_client *
++nf_flow_endpoint_get(struct nf_flow_clients *table,
++		     struct nf_flow_client *parent,
++		     const struct nf_flow_endpoint_key *key)
++{
++	struct nf_flow_client *client;
++
++	if (!key->valid)
+ 		return NULL;
+-	hash = jhash2(address.all, ARRAY_SIZE(address.all), ifindex ^ tuple->l3proto) ^
+-		jhash(parent->mac, ETH_ALEN, 0);
+-	hash_for_each_possible(table->endpoints, client, hash, hash) {
+-		if (client->parent == parent && client->ifindex == ifindex &&
+-		    client->family == tuple->l3proto &&
+-		    !memcmp(&client->address, &address, sizeof(address)))
++	hash_for_each_possible(table->endpoints, client, hash, key->hash) {
++		if (client->parent == parent &&
++		    client->ifindex == key->ifindex &&
++		    client->family == key->family &&
++		    !memcmp(&client->address, &key->address,
++			    sizeof(key->address)))
+ 			return client;
+ 	}
+ 	if (table->endpoint_count >= NF_FLOW_ENDPOINT_LIMIT)
+@@ -122,11 +173,11 @@
+ 	if (!client)
+ 		return NULL;
+ 	client->parent = parent;
+-	client->address = address;
+-	client->family = tuple->l3proto;
+-	client->ifindex = ifindex;
++	client->address = key->address;
++	client->family = key->family;
++	client->ifindex = key->ifindex;
+ 	ether_addr_copy(client->mac, parent->mac);
+-	hash_add(table->endpoints, &client->hash, hash);
++	hash_add_rcu(table->endpoints, &client->hash, key->hash);
+ 	list_add_tail_rcu(&client->list, &table->records);
+ 	table->endpoint_count++;
+ 	return client;
+@@ -136,84 +187,6 @@
+ nf_flow_client_ref(struct flow_offload *flow, int level, int dir)
+ {
+ 	return level ? flow->client_ip[dir] : flow->client[dir];
+-}
+-
 -/* One slot per logical connection, even when both directions/endpoints match.
 - * Reservations prevent concurrent ADD workers from oversubscribing a limit.
 - * Existing slots survive policy changes and client deactivation until actual
@@ -198,12 +353,10 @@ Subject: [PATCH] netfilter: enforce SR1010 client quotas at conntrack admission
 -	spin_unlock_bh(&flow->hw_lock);
 -	spin_unlock_bh(&table->lock);
 -	return ret;
--}
--
+ }
+ 
  static bool nf_flow_client_mac(struct flow_offload *flow, int dir, u8 *mac)
- {
- 	const struct flow_offload_tuple *tuple = &flow->tuplehash[dir].tuple;
-@@ -248,11 +167,11 @@
+@@ -248,34 +221,60 @@
  	return found;
  }
  
@@ -211,13 +364,65 @@ Subject: [PATCH] netfilter: enforce SR1010 client quotas at conntrack admission
 +void nf_flow_clients_bind(struct flow_offload *flow)
  {
  	struct nf_flow_clients *table = nf_ct_net(flow->ct)->ft.clients;
- 	u8 mac[ETH_ALEN];
+-	u8 mac[ETH_ALEN];
 -	int dir, level, ret = 0;
++	struct nf_flow_endpoint_key ep_key[FLOW_OFFLOAD_DIR_MAX];
++	u8 mac[FLOW_OFFLOAD_DIR_MAX][ETH_ALEN];
++	u32 mac_hash[FLOW_OFFLOAD_DIR_MAX];
++	bool has_mac[FLOW_OFFLOAD_DIR_MAX] = {};
++	bool need_lock = false;
 +	int dir, level;
  
  	rcu_read_lock();
- 	spin_lock_bh(&table->lock);
-@@ -271,11 +190,6 @@
+-	spin_lock_bh(&table->lock);
++	if (unlikely(READ_ONCE(table->dead))) {
++		rcu_read_unlock();
++		return;
++	}
+ 	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
+-		if (!nf_flow_client_mac(flow, dir, mac))
++		if (!nf_flow_client_mac(flow, dir, mac[dir]))
+ 			continue;
+-		flow->client[dir] = nf_flow_client_get(table, mac);
+-		if (!flow->client[dir]) {
+-			table->errors++;
+-			continue;
++		has_mac[dir] = true;
++		mac_hash[dir] = jhash(mac[dir], ETH_ALEN, 0);
++		nf_flow_endpoint_key_resolve(flow, dir, mac_hash[dir],
++					     &ep_key[dir]);
++		flow->client[dir] = nf_flow_client_lookup_rcu(table, mac[dir],
++							      mac_hash[dir]);
++		if (likely(flow->client[dir]))
++			flow->client_ip[dir] = nf_flow_endpoint_lookup_rcu(
++				table, flow->client[dir], &ep_key[dir]);
++		if (unlikely(!flow->client[dir] || !flow->client_ip[dir]))
++			need_lock = true;
++	}
++	if (unlikely(need_lock)) {
++		spin_lock_bh(&table->lock);
++		for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
++			if (!has_mac[dir])
++				continue;
++			if (!flow->client[dir])
++				flow->client[dir] = nf_flow_client_get(
++					table, mac[dir], mac_hash[dir]);
++			if (!flow->client[dir]) {
++				WRITE_ONCE(table->errors, table->errors + 1);
++				continue;
++			}
++			if (!flow->client_ip[dir])
++				flow->client_ip[dir] = nf_flow_endpoint_get(
++					table, flow->client[dir],
++					&ep_key[dir]);
++			if (!flow->client_ip[dir])
++				WRITE_ONCE(table->errors, table->errors + 1);
+ 		}
+-		flow->client_ip[dir] = nf_flow_endpoint_get(table, flow->client[dir], flow, dir);
+-		if (!flow->client_ip[dir])
+-			table->errors++;
++		spin_unlock_bh(&table->lock);
+ 	}
  	spin_lock_bh(&flow->hw_lock);
  	if (!test_bit(NF_FLOW_TEARDOWN, &flow->flags) &&
  	    !test_bit(NF_FLOW_CLOSING, &flow->flags)) {
@@ -229,19 +434,19 @@ Subject: [PATCH] netfilter: enforce SR1010 client quotas at conntrack admission
  		flow->client_active = true;
  		atomic_inc(&table->connections);
  		for (level = 0; level < 2; level++)
-@@ -286,11 +200,9 @@
+@@ -286,11 +285,8 @@
  					atomic_inc(&client->connections);
  			}
  	}
 -unlock:
  	spin_unlock_bh(&flow->hw_lock);
- 	spin_unlock_bh(&table->lock);
+-	spin_unlock_bh(&table->lock);
  	rcu_read_unlock();
 -	return ret;
  }
  
  static void nf_flow_clients_hw_locked(struct flow_offload *flow, u8 hw_mask)
-@@ -320,21 +232,11 @@
+@@ -320,21 +316,11 @@
  
  void nf_flow_clients_hw(struct flow_offload *flow, u8 hw_mask)
  {
@@ -264,7 +469,7 @@ Subject: [PATCH] netfilter: enforce SR1010 client quotas at conntrack admission
  }
  
  void nf_flow_clients_deactivate(struct flow_offload *flow)
-@@ -356,22 +258,6 @@
+@@ -356,22 +342,6 @@
  		}
  out:
  	spin_unlock_bh(&flow->hw_lock);
@@ -287,7 +492,7 @@ Subject: [PATCH] netfilter: enforce SR1010 client quotas at conntrack admission
  }
  
  void nf_flow_clients_account(struct flow_offload *flow, int dir,
-@@ -565,80 +451,3 @@
+@@ -565,80 +535,3 @@
  	synchronize_rcu();
  	nf_flow_clients_scope_put(table);
  }
@@ -370,7 +575,7 @@ Subject: [PATCH] netfilter: enforce SR1010 client quotas at conntrack admission
 -}
 --- a/include/net/netfilter/nf_flow_table.h
 +++ b/include/net/netfilter/nf_flow_table.h
-@@ -255,7 +255,6 @@
+@@ -256,7 +256,6 @@
  	struct nf_flow_client *client_ip[FLOW_OFFLOAD_DIR_MAX];
  	u8 client_hw_mask;
  	bool client_active;
@@ -378,7 +583,7 @@ Subject: [PATCH] netfilter: enforce SR1010 client quotas at conntrack admission
  #endif
  };
  
-@@ -489,13 +488,9 @@
+@@ -490,13 +489,9 @@
  	this_cpu_dec((net)->ft.stat->count)
  
  #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
@@ -393,7 +598,7 @@ Subject: [PATCH] netfilter: enforce SR1010 client quotas at conntrack admission
  void *nf_flow_clients_scope_owner(struct net *net);
  void nf_flow_clients_scope_get(const void *owner);
  void nf_flow_clients_scope_put(const void *owner);
-@@ -516,12 +511,10 @@
+@@ -517,12 +512,10 @@
  void nf_flow_offload_stats_force(struct nf_flowtable *table, struct flow_offload *flow);
  void nf_flow_offload_stats_flush(void);
  #else
@@ -431,7 +636,7 @@ Subject: [PATCH] netfilter: enforce SR1010 client quotas at conntrack admission
  	err = rhashtable_insert_fast(&flow_table->rhashtable,
 --- a/net/netfilter/nf_flow_table_offload.c
 +++ b/net/netfilter/nf_flow_table_offload.c
-@@ -1187,28 +1187,12 @@
+@@ -1233,28 +1233,12 @@
  	struct nf_flow_hw_result result;
  	struct nf_flow_rule *rule;
  	struct flow_stats stats;

@@ -201,3 +201,14 @@ class PublicCopy(unittest.TestCase):
                         if m:
                             bad.append(f"{path.relative_to(REPO)}:{lineno} ({m.group(0)})")
         self.assertEqual(bad, [], f"Frontend UI copy must not contain dev boast / changelog / architecture-selling text: {bad}")
+
+    def test_ferroos_branding_and_backward_compat(self):
+        theme_dir = ZTE / "luci-theme-zwrt"
+        home_dir = ZTE / "luci-app-zte-home"
+        self.assertIn("<strong>FerroOS</strong>", (theme_dir / "ucode/template/themes/zwrt/header.ut").read_text())
+        self.assertIn("<strong>FerroOS</strong>", (theme_dir / "ucode/template/themes/zwrt/sysauth.ut").read_text())
+        self.assertIn("FerroOS{% if (footer_ver):", (theme_dir / "ucode/template/themes/zwrt/footer.ut").read_text())
+        self.assertIn("text: 'FerroOS'", (home_dir / "htdocs/luci-static/resources/view/zte-home/index.js").read_text())
+        # Package & UCI theme keys remain backward-compatible for seamless OTA upgrades
+        self.assertIn("PKG_NAME:=luci-theme-zwrt", (theme_dir / "Makefile").read_text())
+        self.assertIn("uci -q set luci.themes.ZWRT=/luci-static/zwrt", (theme_dir / "root/etc/uci-defaults/99_zwrt-theme").read_text())

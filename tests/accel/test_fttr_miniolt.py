@@ -180,9 +180,9 @@ start() { start_service; }
         self.assertIn('zx201_assert_laser_off_locked(regmap)', probe_fn)
         cleanup_fn = extract_func(src, 'static void zx201_miniolt_cleanup(')
         self.assertIn('zx201_assert_laser_off_locked(map)', cleanup_fn)
-        cfg_fn = extract_func(src, 'static int zx201_configure_pon_locked(')
+        cfg_fn = extract_func(src, 'static int zx201_pon_power_on_locked(')
         self.assertIn('zx201_assert_laser_off_locked(map)', cfg_fn)
-        dis_fn = extract_func(src, 'static void zx201_disable_pon_locked(')
+        dis_fn = extract_func(src, 'static void zx201_pon_power_off_locked(')
         self.assertIn('zx201_assert_laser_off_locked(map)', dis_fn)
 
         store_fn = extract_func(src, 'static ssize_t fttr_ctrl_store(')
@@ -210,11 +210,12 @@ start() { start_service; }
         # Compile the actual allowlist, dual-register shutdown and interlock readback.
         interlock = src[src.index('static bool zx201_gpio_sample('):src.index('static ssize_t fttr_status_show(')]
         allow_fn = extract_func(src, 'static bool zx201_miniolt_reg_allowed(')
-        assert_off_fn = extract_func(src, 'static int zx201_assert_laser_off_locked(')
+        assert_off_fn = extract_func(src, 'static int zx201_assert_laser_off_locked(struct regmap *map)\n{')
         harness = self.root / 'test_765.c'
         harness.write_text('''
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 typedef uint32_t u32;
 typedef uint8_t u8;
@@ -230,6 +231,8 @@ typedef uint8_t u8;
 #define ZX201_REG_OPTICAL_STATE 0x00000aU
 #define ZX201_REG_GPIO_DIR_OUT 0x000038U
 #define ZX201_REG_GPIO_IN 0x00003cU
+#define ZX201_GPIO_IN_REG 0x00003cU
+#define ZX201_INNERPORT_STATUS 0x0b0021U
 #define ZX201_GPIO_DIR_BIT(pin) BIT(16 + (pin))
 #define ZX201_GPIO_DATA_BIT(pin) BIT(pin)
 #define ZX201_GPIO_PON_ABS_SFP 2U
@@ -252,6 +255,7 @@ struct regmap {
 };
 static bool zx201_laser_allowed = true;
 static bool zx201_shutdown_failed;
+static void *zx201_laser_owner;
 static int zx201_miniolt_lock;
 #define lockdep_assert_held(l) ((void)(l))
 
@@ -381,6 +385,183 @@ int main(void)
         exe = self.cc([harness], 'test_765')
         subprocess.run([exe], check=True, timeout=10)
 
+    def test_743_gpon_1250m_serdes_profile_and_mode_switch(self):
+        (self.root / 'drivers/mfd').mkdir(parents=True, exist_ok=True)
+        apply_matching_patches(self.root, ['drivers/mfd/zx279201.c'])
+        src = (self.root / 'drivers/mfd/zx279201.c').read_text()
+
+        base_prof = src[src.index('static const struct reg_sequence zx201_pon_gpon_profile[] = {'):
+                        src.index('/* The CPU-facing 10GBASE-R UNI profile')]
+        poff_fn = extract_func(src, 'static void zx201_pon_power_off_locked(')
+        pon_fn = extract_func(src, 'static int zx201_pon_power_on_locked(')
+        pshow_fn = extract_func(src, 'static ssize_t miniolt_power_show(')
+        pstore_fn = extract_func(src, 'static ssize_t miniolt_power_store(')
+        fstore_fn = extract_func(src, 'static ssize_t fttr_ctrl_store(')
+
+        harness = self.root / 'test_743_gpon.c'
+        harness.write_text('''
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#include <assert.h>
+#include <ctype.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef uint8_t u8;
+typedef long ssize_t;
+#define BIT(n) (1U << (n))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define CAP_NET_ADMIN 12
+#define CAP_SYS_ADMIN 21
+#define ZX201_PON_CTRL 0x060000U
+#define ZX201_PON_ENABLE BIT(0)
+#define ZX201_PON_PLL_STATUS 0x060054U
+#define ZX201_PON_PLL_LOCK BIT(0)
+#define ZX201_GPIO_OUT_REG 0x000038U
+#define ZX201_UX3326_RST_N_BIT BIT(6)
+#define ZX201_REG_MINIOLT_TX_DIS 0x004400U
+#define ZX201_MINIOLT_TX_DIS_BIT BIT(0)
+#define ZX201_REG_GPON_DTX_TX_CFG 0x030400U
+#define ZX201_GPON_DTX_PONDIS_SOFT BIT(0)
+#define ZX201_GPIO_BOB_CHIP_RESET 6U
+
+struct reg_sequence { unsigned int reg; unsigned int def; };
+struct device_node { int unused; };
+struct device { struct device_node *of_node; void *drvdata; };
+struct device_attribute { int unused; };
+struct regmap {
+    u32 r_48, r_4c, r_c0;
+    unsigned int pon_enabled, power_offs, writes_total, laser_off_calls;
+};
+
+static bool zx201_pon_serdes_enabled;
+static bool zx201_pon_serdes_gpon_sym = true;
+static bool zx201_miniolt_dt_present;
+static bool zx201_fttr_ctrl_active;
+static bool zx201_laser_allowed;
+static bool zx201_shutdown_failed;
+static int miniolt_serdes = -1;
+static int zx201_miniolt_lock;
+static int reg_calls;
+
+#define capable(c) ((void)(c), true)
+#define dev_get_drvdata(d) ((struct regmap *)((d)->drvdata))
+#define mutex_lock(l) assert(!(*(l))++)
+#define mutex_unlock(l) assert(!(--(*(l))))
+#define lockdep_assert_held(l) assert(*(l) == 1)
+#define of_property_read_bool(np, k) ((void)(np), (void)(k), false)
+#define of_property_present(np, k) ((void)(np), (void)(k), false)
+#define dev_info(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define msleep(ms) ((void)(ms))
+#define sysfs_emit(buf, fmt, ...) snprintf(buf, 64, fmt, ##__VA_ARGS__)
+
+static char *strim(char *s) {
+    while (*s && isspace((unsigned char)*s)) s++;
+    size_t n = strlen(s);
+    while (n && isspace((unsigned char)s[n - 1])) s[--n] = '\\0';
+    return s;
+}
+static int kstrtobool(const char *s, bool *res) {
+    if (!strcmp(s, "1") || !strcmp(s, "y") || !strcmp(s, "Y")) { *res = true; return 0; }
+    if (!strcmp(s, "0") || !strcmp(s, "n") || !strcmp(s, "N")) { *res = false; return 0; }
+    return -EINVAL;
+}
+static int zx201_assert_laser_off_locked(struct regmap *map) {
+    lockdep_assert_held(&zx201_miniolt_lock);
+    zx201_laser_allowed = false;
+    map->laser_off_calls++;
+    return 0;
+}
+static int zx201_miniolt_register_locked(struct regmap *map) {
+    (void)map;
+    reg_calls++;
+    return 0;
+}
+static int zx201_gpio_set_locked(struct regmap *map, u8 pin, bool val) {
+    (void)map; (void)pin; (void)val;
+    return 0;
+}
+static int regmap_multi_reg_write(struct regmap *map, const struct reg_sequence *regs, int n) {
+    assert(!map->pon_enabled); /* Overrides must land BEFORE ZX201_PON_ENABLE! */
+    for (int i = 0; i < n; i++) {
+        map->writes_total++;
+        if (regs[i].reg == 0x060048) map->r_48 = regs[i].def;
+        if (regs[i].reg == 0x06004c) map->r_4c = regs[i].def;
+        if (regs[i].reg == 0x0600c0) map->r_c0 = regs[i].def;
+    }
+    return 0;
+}
+static int regmap_set_bits(struct regmap *map, unsigned int reg, unsigned int bits) {
+    if (reg == ZX201_PON_CTRL && (bits & ZX201_PON_ENABLE))
+        map->pon_enabled = 1;
+    return 0;
+}
+static int regmap_clear_bits(struct regmap *map, unsigned int reg, unsigned int bits) {
+    if (reg == ZX201_PON_CTRL && (bits & ZX201_PON_ENABLE)) {
+        map->pon_enabled = 0;
+        map->power_offs++;
+    }
+    return 0;
+}
+#define regmap_read_poll_timeout(map, reg, val, cond, us, to) \
+    ((void)(map), (void)(reg), (void)(us), (void)(to), (val) = ZX201_PON_PLL_LOCK, (cond) ? 0 : -ETIMEDOUT)
+
+''' + base_prof + '\n' + poff_fn + '\n' + pon_fn + '\n' + pshow_fn + '\n' + pstore_fn + '\n' + fstore_fn + '''
+int main(void) {
+    struct regmap map = {0};
+    struct device dev = { .drvdata = &map };
+    struct device_attribute attr = {0};
+    char buf[64];
+
+    /* 1. Default miniolt_serdes=-1 on G100S/G100P (no DT flag): "gpon" selects 1.244G US */
+    assert(miniolt_power_store(&dev, &attr, "gpon\\n", 5) == 5);
+    assert(zx201_pon_serdes_enabled && !zx201_pon_serdes_gpon_sym);
+    assert(map.pon_enabled && !zx201_laser_allowed && map.laser_off_calls == 1);
+    assert(map.r_48 == 0x071ceb2aU && map.r_4c == 0x62002200U && map.r_c0 == 0x0091e048U);
+    miniolt_power_show(&dev, &attr, buf);
+    assert(!strcmp(buf, "1\\n"));
+
+    /* 2. Idempotent repeat "gpon" AND fttr_ctrl "enable=1" preserve 1.244G with 0 extra SPI writes */
+    unsigned int w0 = map.writes_total;
+    assert(miniolt_power_store(&dev, &attr, "gpon\\n", 5) == 5);
+    assert(map.writes_total == w0);
+    assert(fttr_ctrl_store(&dev, &attr, "enable=1\\n", 9) == 9);
+    assert(map.writes_total == w0 && !zx201_pon_serdes_gpon_sym && zx201_fttr_ctrl_active);
+
+    /* 3. Switching "gpon" -> "gpon-sym" power-cycles & relocks 2.488G profile */
+    assert(miniolt_power_store(&dev, &attr, "gpon-sym\\n", 9) == 9);
+    assert(map.power_offs == 1 && zx201_pon_serdes_enabled && zx201_pon_serdes_gpon_sym);
+    assert(map.r_48 == 0x0f1ceb2aU && map.r_4c == 0x60002200U && map.r_c0 == 0x0091e040U);
+
+    /* 4. Switching back via fttr_ctrl "enable=gpon" power-cycles cleanly to 1.244G */
+    assert(fttr_ctrl_store(&dev, &attr, "enable=gpon\\n", 12) == 12);
+    assert(map.power_offs == 2 && !zx201_pon_serdes_gpon_sym);
+    assert(map.r_48 == 0x071ceb2aU && map.r_4c == 0x62002200U && map.r_c0 == 0x0091e048U);
+
+    /* 5. Power off ("0") and legacy "1" -> 2.488G GPON-SYM */
+    assert(miniolt_power_store(&dev, &attr, "0\\n", 2) == 2);
+    assert(!zx201_pon_serdes_enabled && !map.pon_enabled);
+    miniolt_power_show(&dev, &attr, buf);
+    assert(!strcmp(buf, "0\\n"));
+    assert(miniolt_power_store(&dev, &attr, "1\\n", 2) == 2);
+    assert(zx201_pon_serdes_enabled && zx201_pon_serdes_gpon_sym);
+    assert(map.r_48 == 0x0f1ceb2aU && map.r_4c == 0x60002200U && map.r_c0 == 0x0091e040U);
+
+    /* 6. Explicit miniolt_serdes=0 disable still blocks miniolt_power when fttr_ctrl inactive */
+    zx201_fttr_ctrl_active = false;
+    miniolt_serdes = 0;
+    assert(miniolt_power_store(&dev, &attr, "gpon\\n", 5) == -ENODEV);
+    assert(miniolt_power_store(&dev, &attr, "badmode\\n", 8) == -EINVAL);
+    return 0;
+}
+''')
+        exe = self.cc([harness], 'test_743_gpon')
+        subprocess.run([exe], check=True, timeout=10)
+
     def test_766_fttr_mac_table_and_invariants(self):
         (self.root / 'drivers/net/ethernet/zte').mkdir(parents=True)
         files = [
@@ -444,6 +625,7 @@ int main(void)
         harness.write_text('''
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>

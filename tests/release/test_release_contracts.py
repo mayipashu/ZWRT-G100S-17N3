@@ -64,7 +64,7 @@ class Contract(unittest.TestCase):
     def test_ota_build_and_sequence(self):
         etc = ROOT / 'target/linux/zte/zx279133/base-files/etc'
         self.assertEqual((etc / 'zwrt_version').read_text().strip(), VERIFY['VERSION'])
-        self.assertEqual((VERIFY['VERSION'], VERIFY['SEQUENCE']), ('2.3.1', 231))
+        self.assertEqual((VERIFY['VERSION'], VERIFY['SEQUENCE']), ('3.0.0', 300))
         build = 'cafe' * 10
         rom = {'etc/zwrt_sequence': (etc / 'zwrt_sequence').read_bytes(), 'etc/zwrt_build': build.encode()}
         check = VERIFY['check_ota_payload']
@@ -83,7 +83,7 @@ class Contract(unittest.TestCase):
                 b'Ed' + bytes(range(8)) + bytes(SigningKey.generate().verify_key)) + b'\n'
         public, wrong = key(), key()
         build = 'cafe' * 10
-        rom = {'etc/zwrt_sequence': b'231\n', 'etc/zwrt_build': build.encode(), VERIFY['OTA_KEY']: public}
+        rom = {'etc/zwrt_sequence': b'300\n', 'etc/zwrt_build': build.encode(), VERIFY['OTA_KEY']: public}
         check = VERIFY['check_ota_payload']
         self.assertEqual(check(rom.__getitem__, public, build), build)
         with self.assertRaisesRegex(ValueError, 'Wrong OTA public key'):
@@ -94,7 +94,7 @@ class Contract(unittest.TestCase):
         lock = tomllib.loads((RUST / 'Cargo.lock').read_text())['package']
         self.assertEqual({p['name'] for p in lock}, set(crates))
         version = tomllib.loads((RUST / 'Cargo.toml').read_text())['workspace']['package']['version']
-        self.assertEqual(version, '2.3.1')
+        self.assertEqual(version, '3.0.0')
         for row in lock:
             crate = crates[row['name']]
             ver = crate['package']['version']
@@ -121,7 +121,7 @@ class Contract(unittest.TestCase):
                    if l and not l.startswith('#')]
         self.assertEqual(len(applets), len({a[1] for a in applets}))
         prod = {n for f, n, _, _ in applets if f == 'production'}
-        self.assertEqual(len(prod), 23)
+        self.assertEqual(len(prod), 25)
         self.assertNotIn('init', prod)
         self.assertNotIn('zwrt-sysupgrade', prod)
         self.assertTrue({Path(p).name for p in VERIFY['CORE_LINKS'] + VERIFY['CORE_REL_LINKS']} <= prod)
@@ -182,7 +182,7 @@ class Contract(unittest.TestCase):
                            'iptables-mod-ipopt', 'iptables-mod-filter'):
                 self.assertIn(f'CONFIG_PACKAGE_{compat}=m', text)
                 self.assertNotIn(f'CONFIG_PACKAGE_{compat}=y', text)
-            self.assertIn('CONFIG_VERSION_CODE="ZWRT-2.3.1"', text)
+            self.assertIn('CONFIG_VERSION_CODE="FerroOS-3.0.0"', text)
         base_files_mk = (ROOT / 'target/linux/zte/zx279133/base-files.mk').read_text()
         self.assertIn('Package/base-files/postinst', base_files_mk)
         self.assertIn('/targets\\/zte\\/zx279133\\//d', base_files_mk)

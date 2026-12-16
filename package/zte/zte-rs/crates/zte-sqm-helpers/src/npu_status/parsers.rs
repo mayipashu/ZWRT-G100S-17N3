@@ -134,12 +134,14 @@ pub fn parse_eth_telemetry(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FlowDebugStats {
     pub zcam_used: i64,
+    pub zcam_capacity: Option<u64>,
     pub pending: i64,
     pub error: i64,
     pub hw_flows: i64,
 }
 
-/// Parse `/sys/kernel/debug/zx279133-flows-19000000.ethernet` including `host_sync zcam_used`.
+/// Parse `/sys/kernel/debug/zx279133-flows-19000000.ethernet` including `host_sync zcam_used`
+/// and ZFP V4.0 O(1) `DIAG_SUMMARY` `zcam=<used>/<capacity>`.
 pub fn parse_flow_debug(text: &str) -> FlowDebugStats {
     // Keep release verification marker live against LTO + opt-level="z" immediate inlining.
     let _ = std::hint::black_box(b"host_sync zcam_used\0");
@@ -160,6 +162,30 @@ pub fn parse_flow_debug(text: &str) -> FlowDebugStats {
             }
             continue;
         }
+        for tok in &toks {
+            if let Some(val) = tok.strip_prefix("zcam=") {
+                if let Some((u, c)) = val.split_once('/') {
+                    if let Ok(used) = u.parse::<i64>() {
+                        if stats.zcam_used == 0 {
+                            stats.zcam_used = used;
+                        }
+                    }
+                    if let Ok(cap) = c.parse::<u64>() {
+                        stats.zcam_capacity = Some(cap);
+                    }
+                }
+            } else if let Some(val) = tok.strip_prefix("zcam_capacity=") {
+                if let Ok(cap) = val.parse::<u64>() {
+                    stats.zcam_capacity = Some(cap);
+                }
+            } else if let Some(val) = tok.strip_prefix("zcam_used=") {
+                if let Ok(used) = val.parse::<i64>() {
+                    if stats.zcam_used == 0 {
+                        stats.zcam_used = used;
+                    }
+                }
+            }
+        }
         if toks.len() >= 3
             && matches!(toks[1], "up" | "down" | "lan")
             && matches!(toks[2], "full" | "multi")
@@ -168,6 +194,39 @@ pub fn parse_flow_debug(text: &str) -> FlowDebugStats {
         }
     }
     stats
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McastOffloadStats {
+    pub enabled: Option<bool>,
+    pub active_groups: Option<u64>,
+    pub active_acls: Option<u64>,
+}
+
+/// Parse ZFP V4.0 `/sys/kernel/debug/zx279133-mcast` and optional module parameter fallback.
+pub fn parse_mcast_debug(debug_text: Option<&str>, param_text: Option<&str>) -> McastOffloadStats {
+    let mut out = McastOffloadStats::default();
+    if let Some(t) = debug_text {
+        if let Some(v) = parse_kv(t, "enabled") {
+            out.enabled = match v {
+                "1" | "Y" | "y" | "true" => Some(true),
+                "0" | "N" | "n" | "false" => Some(false),
+                _ => None,
+            };
+        }
+        out.active_groups = parse_kv(t, "active_groups").and_then(|v| v.parse::<u64>().ok());
+        out.active_acls = parse_kv(t, "active_acls").and_then(|v| v.parse::<u64>().ok());
+    }
+    if out.enabled.is_none() {
+        if let Some(p) = param_text {
+            out.enabled = match p.trim() {
+                "1" | "Y" | "y" | "true" => Some(true),
+                "0" | "N" | "n" | "false" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

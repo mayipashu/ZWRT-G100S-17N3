@@ -1169,6 +1169,7 @@ config rule 'r_custom'
         mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
     }];
     let leases = vec![LeaseEntry {
+        expiry: 1765890000,
         mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
         ip: "192.168.100.10".into(),
         hostname: "iPad".into(),
@@ -2646,4 +2647,78 @@ fn test_status_json_requires_both_hardware_and_classifier_snapshots_and_writer_l
     drop(guard);
     handle.join().unwrap();
     assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+}
+
+#[test]
+fn test_hostname_auto_vip_mac_rotation() {
+    use crate::policy::{
+        collect_uci_mac_policies_all_with_leases, collect_uci_mac_policies_with_leases,
+        doc_has_hostname_mac_policy,
+    };
+
+    let cfg = "\
+config wan 'wan'
+\toption enabled '1'
+\toption profile 'smart'
+config mac_policy 'ipad_vip'
+\toption enabled '1'
+\toption name '游戏iPad'
+\toption mode 'vip'
+\toption hostname 'iPad'
+\toption mac 'aa:bb:cc:dd:7d:d9'
+config mac_policy 'switch_vip'
+\toption enabled '1'
+\toption name 'Switch'
+\toption mode 'vip'
+\toption hostname 'Nintendo-Switch'
+";
+    let doc = UciDoc::parse(cfg);
+    assert!(doc_has_hostname_mac_policy(&doc));
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(2_000_000_000);
+    // When Apple Private MAC rotates from ..:7d:d9 to ..:f6:ae, freshest active lease wins
+    // and expired leases are ignored.
+    let leases = vec![
+        LeaseEntry {
+            expiry: now.saturating_sub(60),
+            mac: [0xaa, 0xbb, 0xcc, 0xdd, 0x99, 0x99],
+            ip: "192.168.1.142".into(),
+            hostname: "iPad".into(),
+        },
+        LeaseEntry {
+            expiry: now + 3600,
+            mac: [0xaa, 0xbb, 0xcc, 0xdd, 0x7d, 0xd9],
+            ip: "192.168.1.141".into(),
+            hostname: "iPad".into(),
+        },
+        LeaseEntry {
+            expiry: now + 7200,
+            mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xf6, 0xae],
+            ip: "192.168.1.139".into(),
+            hostname: "iPad".into(),
+        },
+    ];
+
+    let active = collect_uci_mac_policies_with_leases(&doc, &leases, 2, 1200);
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].sec_id, "ipad_vip");
+    assert_eq!(active[0].mac, [0xaa, 0xbb, 0xcc, 0xdd, 0xf6, 0xae]);
+    assert_eq!(active[0].mac_source, "hostname");
+    assert_eq!(active[0].hostname, "iPad");
+
+    // Status view includes unmatched hostname-only policy clearly marked as `unmatched`.
+    let all = collect_uci_mac_policies_all_with_leases(&doc, &leases, 2, 1200);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[1].sec_id, "switch_vip");
+    assert!(!all[1].resolved);
+    assert_eq!(all[1].mac_source, "unmatched");
+
+    // When no lease matches iPad, falls back cleanly to static MAC.
+    let fallback = collect_uci_mac_policies_with_leases(&doc, &[], 2, 1200);
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].mac, [0xaa, 0xbb, 0xcc, 0xdd, 0x7d, 0xd9]);
+    assert_eq!(fallback[0].mac_source, "static");
 }

@@ -36,6 +36,10 @@ pub struct ParsedMacPol {
     pub has_l7_or_quota: bool,
     pub sec_id: String,
     pub name: String,
+    pub hostname: String,
+    pub configured_mac: String,
+    pub mac_source: &'static str, // "hostname" | "static" | "unmatched"
+    pub resolved: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -98,10 +102,101 @@ fn parse_pol_u16_tokens(
     }
 }
 
+fn lease_hostname_matches(lease_host: &str, wanted: &str) -> bool {
+    let lh = lease_host.trim();
+    let w = wanted.trim();
+    if lh.is_empty() || w.is_empty() || lh == "*" {
+        return false;
+    }
+    if lh.eq_ignore_ascii_case(w) {
+        return true;
+    }
+    if lh.len() > w.len() && lh[..w.len()].eq_ignore_ascii_case(w) {
+        return matches!(lh.as_bytes()[w.len()], b'-' | b'_' | b' ' | b'.');
+    }
+    false
+}
+
+/// Resolve the freshest DHCP lease MAC for `wanted` hostname (exact match preferred over
+/// separator-delimited prefix match, then highest lease expiry timestamp so Apple Private
+/// Wi-Fi Address MAC rotation immediately wins).
+pub fn resolve_hostname_mac(wanted: &str, leases: &[LeaseEntry]) -> Option<[u8; 6]> {
+    let w = wanted.trim();
+    if w.is_empty() {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut best: Option<&LeaseEntry> = None;
+    for l in leases {
+        // Ignore expired DHCP leases (`expiry == 0` means infinite/static lease in dnsmasq).
+        if l.expiry > 0 && now > 1_700_000_000 && l.expiry <= now {
+            continue;
+        }
+        if !lease_hostname_matches(&l.hostname, w) {
+            continue;
+        }
+        let take = match best {
+            None => true,
+            Some(b) => {
+                let l_exact = l.hostname.trim().eq_ignore_ascii_case(w);
+                let b_exact = b.hostname.trim().eq_ignore_ascii_case(w);
+                (l_exact && !b_exact) || (l_exact == b_exact && l.expiry >= b.expiry)
+            }
+        };
+        if take {
+            best = Some(l);
+        }
+    }
+    best.map(|l| l.mac)
+}
+
+/// Returns true iff any enabled `mac_policy` section specifies a dynamic `hostname`.
+pub fn doc_has_hostname_mac_policy(doc: &UciDoc) -> bool {
+    doc.secs.iter().any(|s| {
+        s.stype == "mac_policy"
+            && s.get_bool("enabled", true)
+            && !s.get("hostname", "").trim().is_empty()
+    })
+}
+
 pub fn collect_uci_mac_policies(
     doc: &UciDoc,
     cur_wday: i32,
     cur_min: i32,
+) -> Vec<ParsedMacPol> {
+    collect_uci_mac_policies_with_leases(doc, &[], cur_wday, cur_min)
+}
+
+pub fn collect_uci_mac_policies_with_leases(
+    doc: &UciDoc,
+    leases: &[LeaseEntry],
+    cur_wday: i32,
+    cur_min: i32,
+) -> Vec<ParsedMacPol> {
+    collect_uci_mac_policies_inner(doc, leases, cur_wday, cur_min, false)
+}
+
+/// Like [`collect_uci_mac_policies_with_leases`], but also keeps enabled hostname-only
+/// policies whose hostname currently has no active DHCP lease (`resolved == false`,
+/// `mac_source == "unmatched"`) for status/UI visibility.
+pub fn collect_uci_mac_policies_all_with_leases(
+    doc: &UciDoc,
+    leases: &[LeaseEntry],
+    cur_wday: i32,
+    cur_min: i32,
+) -> Vec<ParsedMacPol> {
+    collect_uci_mac_policies_inner(doc, leases, cur_wday, cur_min, true)
+}
+
+fn collect_uci_mac_policies_inner(
+    doc: &UciDoc,
+    leases: &[LeaseEntry],
+    cur_wday: i32,
+    cur_min: i32,
+    include_unmatched: bool,
 ) -> Vec<ParsedMacPol> {
     let mut out = Vec::new();
     for s in &doc.secs {
@@ -111,7 +206,22 @@ pub fn collect_uci_mac_policies(
         if s.stype != "mac_policy" || !s.get_bool("enabled", true) {
             continue;
         }
-        let Some(mac) = parse_mac_str(s.get("mac", "")) else {
+        let host_raw = s.get("hostname", "").trim();
+        let static_mac_raw = s.get("mac", "").trim();
+        let static_mac = parse_mac_str(static_mac_raw);
+        let (mac, mac_source, resolved) = if !host_raw.is_empty() {
+            if let Some(lmac) = resolve_hostname_mac(host_raw, leases) {
+                (lmac, "hostname", true)
+            } else if let Some(smac) = static_mac {
+                (smac, "static", true)
+            } else if include_unmatched {
+                ([0u8; 6], "unmatched", false)
+            } else {
+                continue;
+            }
+        } else if let Some(smac) = static_mac {
+            (smac, "static", true)
+        } else {
             continue;
         };
         let mode_s = s.get("mode", "block");
@@ -187,6 +297,10 @@ pub fn collect_uci_mac_policies(
             has_l7_or_quota: cat_mask != 0 || napp > 0 || q_min > 0 || q_mb > 0,
             sec_id: truncate_utf8(&s.name, 39),
             name: truncate_utf8(s.get("name", ""), 47),
+            hostname: truncate_utf8(host_raw, 63),
+            configured_mac: static_mac.map(|m| format_mac_str(&m)).unwrap_or_default(),
+            mac_source,
+            resolved,
         });
     }
     out

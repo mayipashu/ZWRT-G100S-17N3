@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/include/uapi/linux/zte_npu_ctl.h
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,416 @@
 +/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 +#ifndef _UAPI_LINUX_ZTE_NPU_CTL_H
 +#define _UAPI_LINUX_ZTE_NPU_CTL_H
@@ -60,6 +60,7 @@
 +#define ZTE_NPU_FLOW_F_IN_DDR		(1U << 2)
 +#define ZTE_NPU_FLOW_F_HAS_STAT		(1U << 3)
 +#define ZTE_NPU_FLOW_F_POLICE_SET	(1U << 4)
++#define ZTE_NPU_FLOW_F_STAT_SHARED	(1U << 5)
 +
 +struct zte_npu_flow_record {
 +	__u8  key[16];
@@ -481,7 +482,7 @@
  }
  
  /* Parsed rule identity; compare fields, never structure padding. */
-@@ -1355,10 +1371,11 @@
+@@ -1373,10 +1389,11 @@
  						   "NPPT egress queue priority must be 0..7");
  				return -EOPNOTSUPP;
  			}
@@ -497,7 +498,7 @@
  			break;
  		default:
  			NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported flow action");
-@@ -1368,9 +1385,10 @@
+@@ -1386,9 +1403,10 @@
  
  	/* TCP/UDP flowtable callbacks arrive as independent direction rules. */
  	if (!data->egress_queue_set) {
@@ -511,7 +512,7 @@
  		data->egress_queue_set = true;
  	}
  
-@@ -1620,6 +1638,7 @@
+@@ -1638,6 +1656,7 @@
  	       a->data.traffic_class == b->data.traffic_class &&
  	       a->data.traffic_class_set == b->data.traffic_class_set &&
  	       a->data.egress_queue == b->data.egress_queue &&
@@ -519,7 +520,7 @@
  	       a->data.pon_tcont == b->data.pon_tcont &&
  	       a->data.egress_queue_set == b->data.egress_queue_set &&
  	       !memcmp(&a->xlate, &b->xlate, sizeof(a->xlate)) &&
-@@ -3142,26 +3161,58 @@
+@@ -3160,26 +3179,58 @@
  	return zx279133_flow_setup_block(priv, dev, data, type == TC_SETUP_FT);
  }
  
@@ -594,7 +595,7 @@
  	mutex_unlock(&offload->lock);
  	schedule_work(&zx279133_ft_resync_work);
  }
-@@ -3173,6 +3224,7 @@
+@@ -3191,6 +3242,7 @@
  
  	mutex_lock(&offload->lock);
  	if (!offload->detached) {
@@ -602,7 +603,7 @@
  		zx279133_clients_sync(offload);
  		active = true;
  	}
-@@ -3191,21 +3243,688 @@
+@@ -3209,21 +3261,690 @@
  	.resync = zx279133_offload_resync,
  };
  
@@ -766,6 +767,8 @@
 +				    !zte_nppt_stats_read(o->np, entry->stat,
 +							 &packets, &bytes)) {
 +					r->flags |= ZTE_NPU_FLOW_F_HAS_STAT;
++					if (entry->stat_group)
++						r->flags |= ZTE_NPU_FLOW_F_STAT_SHARED;
 +					r->packets = packets;
 +					r->bytes = bytes;
 +				}
@@ -2141,15 +2144,18 @@
  #endif
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -15,6 +15,7 @@
+@@ -13,8 +13,10 @@
+ #include <linux/debugfs.h>
+ #include <linux/kref.h>
  #include <linux/ktime.h>
++#include <linux/rtnetlink.h>
  #include <linux/rwsem.h>
  #include <linux/zte_nppt_offload.h>
 +#include <uapi/linux/zte_npu_ctl.h>
  #include <net/dsa.h>
  #include <net/dsa_zx279133_rtl8372n.h>
  #include "zx279133.h"
-@@ -44,6 +45,8 @@
+@@ -44,6 +46,8 @@
  	/* Serializes external transactions against supplier destruction. */
  	struct mutex access;
  	struct rw_semaphore driver_lock;
@@ -2158,7 +2164,7 @@
  	struct zx279133_eth *eth;
  	struct device *dev;
  	const struct zte_nppt_client_ops *ops;
-@@ -3192,6 +3195,444 @@
+@@ -3190,6 +3194,456 @@
  }
  EXPORT_SYMBOL_GPL(zte_nppt_native_invlan_set);
  
@@ -2457,41 +2463,45 @@
 +	if (req->version && req->version != ZTE_NPU_CTL_VERSION)
 +		return -EINVAL;
 +
-+	mutex_lock(&np->access);
-+	eth = np->eth;
-+	if (!eth) {
-+		mutex_unlock(&np->access);
-+		return -ENODEV;
-+	}
 +	if (req->op == ZTE_NPU_TUN_OP_SET_CMD) {
 +		u32 clen = req->cmd_len;
 +		char *kcmd;
 +
 +		if (req->flags != 0U || req->reserved0 != 0U ||
-+		    !clen || clen > ZTE_NPU_TUN_CMD_MAX) {
-+			mutex_unlock(&np->access);
++		    !clen || clen > ZTE_NPU_TUN_CMD_MAX)
 +			return -EINVAL;
-+		}
 +		kcmd = kmalloc(clen, GFP_KERNEL);
-+		if (!kcmd) {
-+			mutex_unlock(&np->access);
++		if (!kcmd)
 +			return -ENOMEM;
-+		}
 +		memcpy(kcmd, req->cmd, clen);
-+		mutex_unlock(&np->access);
-+		ret = zx279133_tun_apply_cmd(eth, kcmd, clen);
++
++		/* Keep rtnl_lock -> np->access -> datapath_lock lock order. */
++		rtnl_lock();
++		mutex_lock(&np->access);
++		eth = np->eth;
++		if (!eth) {
++			mutex_unlock(&np->access);
++			rtnl_unlock();
++			memzero_explicit(kcmd, clen);
++			kfree(kcmd);
++			return -ENODEV;
++		}
++		ret = zx279133_tun_apply_cmd_rtnl(eth, kcmd, clen);
++		rtnl_unlock();
 +		memzero_explicit(kcmd, clen);
 +		kfree(kcmd);
-+		if (ret)
++		if (ret) {
++			mutex_unlock(&np->access);
 +			return ret;
++		}
++	} else if (req->op == ZTE_NPU_TUN_OP_GET) {
 +		mutex_lock(&np->access);
 +		eth = np->eth;
 +		if (!eth) {
 +			mutex_unlock(&np->access);
 +			return -ENODEV;
 +		}
-+	} else if (req->op != ZTE_NPU_TUN_OP_GET) {
-+		mutex_unlock(&np->access);
++	} else {
 +		return -EINVAL;
 +	}
 +
@@ -2572,10 +2582,11 @@
 +	if (req->op == ZTE_NPU_QOS_OP_SET_FLAGS) {
 +		ret = 0;
 +		mutex_lock(&np->access);
-+		eth = np->eth;
-+		mutex_unlock(&np->access);
-+		if (!eth)
++		if (!np->eth) {
++			mutex_unlock(&np->access);
 +			return -ENODEV;
++		}
++		mutex_unlock(&np->access);
 +		if (req->flags_mask & ZTE_NPU_QOS_F_SQM_ENABLED) {
 +			ret = zx279133_qos_set_enabled(
 +				!!(req->flags_val & ZTE_NPU_QOS_F_SQM_ENABLED));
@@ -2583,8 +2594,15 @@
 +				return ret;
 +		}
 +		if (req->flags_mask & ZTE_NPU_QOS_F_QUEUE_SPLIT) {
++			mutex_lock(&np->access);
++			eth = np->eth;
++			if (!eth) {
++				mutex_unlock(&np->access);
++				return -ENODEV;
++			}
 +			ret = zx279133_qos_set_split_enabled(
 +				eth, !!(req->flags_val & ZTE_NPU_QOS_F_QUEUE_SPLIT));
++			mutex_unlock(&np->access);
 +		}
 +		return ret;
 +	}
@@ -2603,7 +2621,7 @@
  static struct zx279133_eth *zx279133_wan_ports_eth(struct device *dev)
  {
  	struct zx279133_lan_service *service = dev_get_drvdata(dev);
-@@ -3348,6 +3789,7 @@
+@@ -3346,6 +3800,7 @@
  
  	/* Stop event producers before taking locks needed by the event worker. */
  	zx279133_hosts_quiesce(np->hosts);
@@ -2611,7 +2629,7 @@
  	mutex_lock(&zte_nppt_devices_lock);
  	list_del(&np->list);
  	mutex_lock(&np->access);
-@@ -3367,6 +3809,7 @@
+@@ -3365,6 +3820,7 @@
  	if (ret)
  		list_add_tail(&np->list, &zte_nppt_quarantined);
  	mutex_unlock(&zte_nppt_devices_lock);
@@ -2619,7 +2637,7 @@
  	synchronize_rcu();
  	if (!ret)
  		zte_nppt_put(np);
-@@ -3385,6 +3828,7 @@
+@@ -3383,6 +3839,7 @@
  	INIT_LIST_HEAD(&np->vlans);
  	mutex_init(&np->access);
  	init_rwsem(&np->driver_lock);
@@ -2627,7 +2645,7 @@
  	np->eth = eth;
  	np->dev = get_device(eth->dev);
  	eth->flow_offload = np;
-@@ -3655,9 +4099,24 @@
+@@ -3653,9 +4110,24 @@
  
  bool zte_nppt_sqm_enabled(struct zte_nppt *np)
  {

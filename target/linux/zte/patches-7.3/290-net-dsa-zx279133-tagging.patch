@@ -52,7 +52,7 @@ Subject: [PATCH] net: dsa: add ZX279133 RTL8372N tagging
 +obj-$(CONFIG_NET_DSA_TAG_ZX279133_RTL8372N) += tag_zx279133_rtl8372n.o
 --- /dev/null
 +++ b/net/dsa/tag_zx279133_rtl8372n.c
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,102 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Factory-style RTL8372N S-VLAN tag on the SR1010 external CPU port. */
 +#include <linux/etherdevice.h>
@@ -67,10 +67,16 @@ Subject: [PATCH] net: dsa: add ZX279133 RTL8372N tagging
 +zx279133_rtl8372n_xmit(struct sk_buff *skb, struct net_device *netdev)
 +{
 +	struct dsa_port *dp = dsa_user_to_port(netdev);
-+	__be16 tag[VLAN_HLEN / sizeof(__be16)] = {
-+		htons(ETH_P_8021Q),
-+		htons(ZX279133_RTL8372N_TRANSPORT_VID_BASE + dp->index),
-+	};
++	__be16 tag[VLAN_HLEN / sizeof(__be16)];
++
++	if (unlikely(dp->index < ZX279133_RTL8372N_USER_PORT_MIN ||
++		     dp->index > ZX279133_RTL8372N_USER_PORT_MAX)) {
++		dev_kfree_skb_any(skb);
++		return NULL;
++	}
++
++	tag[0] = htons(ETH_P_8021Q);
++	tag[1] = htons(ZX279133_RTL8372N_TRANSPORT_VID_BASE + dp->index);
 +
 +	/* The switch removes the service tag before transmission, so pad the
 +	 * original Ethernet frame rather than relying on conduit-side padding.

@@ -1,41 +1,21 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Re-apply low-latency Wi-Fi IRQ / mt76-tx* CPU1 pinning after netifd
-# interface events (e.g. WAN reconnect) whose 1000ms procd packet_steering
-# trigger resets mt76-tx* affinity back to all CPUs when packet_steering=0.
+# Pure-Rust netifd iface hotplug hook: signals zte-lowlat supervisor on WAN/LAN
+# interface events to preserve CPU0/CPU1 isolation after packet_steering triggers.
+
+LOWLAT_BIN="${LOWLAT_BIN:-/usr/sbin/zte-lowlat}"
+LOWLAT_INIT="${LOWLAT_INIT:-/etc/init.d/g100s-lowlat}"
+LOWLAT_STOPPED="${LOWLAT_STOPPED:-/tmp/g100s-lowlat.stopped}"
+
+[ -e "$LOWLAT_STOPPED" ] && exit 0
 
 case "$ACTION" in
 ifup|ifupdate|reload) ;;
 *) exit 0 ;;
 esac
 
-[ -x /etc/init.d/g100s-lowlat ] || exit 0
-[ -e /tmp/g100s-lowlat.stopped ] && exit 0
-/etc/init.d/g100s-lowlat enabled 2>/dev/null || exit 0
-
-: > /tmp/g100s-lowlat-iface.rearm 2>/dev/null || true
-(
-	mkdir /tmp/g100s-lowlat-iface.lock 2>/dev/null || exit 0
-	trap 'rmdir /tmp/g100s-lowlat-iface.lock 2>/dev/null || true' EXIT INT TERM
-	pass=0
-	while [ "$pass" -lt 4 ]; do
-		pass=$((pass + 1))
-		rm -f /tmp/g100s-lowlat-iface.rearm 2>/dev/null || true
-		# Clear procd's 1000ms interface.* packet_steering debounce window
-		sleep 3
-		[ -e /tmp/g100s-lowlat.stopped ] && exit 0
-		/etc/init.d/g100s-lowlat enabled 2>/dev/null && \
-			/etc/init.d/g100s-lowlat reload >/dev/null 2>&1 || true
-		if [ -e /tmp/g100s-lowlat-iface.rearm ]; then
-			continue
-		fi
-		rmdir /tmp/g100s-lowlat-iface.lock 2>/dev/null || true
-		if [ -e /tmp/g100s-lowlat-iface.rearm ] && \
-		   mkdir /tmp/g100s-lowlat-iface.lock 2>/dev/null; then
-			continue
-		fi
-		break
-	done
-) >/dev/null 2>&1 &
+[ -x "$LOWLAT_INIT" ] || exit 0
+"$LOWLAT_INIT" enabled 2>/dev/null || exit 0
+[ -x "$LOWLAT_BIN" ] && "$LOWLAT_BIN" reload >/dev/null 2>&1 || true
 
 exit 0

@@ -1,19 +1,20 @@
 From: G100P port <local>
 Subject: [PATCH] net: zx279133: gate UNI57 companion flow offload behind a module parameter
 
-G100S/G100P-17N3: NPU-offloaded UNI57 flows never reach ZX279201 XMAC0
-(lan1 blackholes once flows go HW_OFFLOAD). Keep lan1 on the software
-flowtable unless companion_hw_offload=1.
+Expose /sys/module/npu/parameters/companion_hw_offload (default on) to allow
+keeping ZX279201 UNI57 companion port flows on the software flowtable.
 ---
+diff --git a/drivers/net/ethernet/zte/zx279133-offload-api.c b/drivers/net/ethernet/zte/zx279133-offload-api.c
+index 1a2a24f38..3ea30182e 100644
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -628,6 +628,18 @@
-  * WAN port, or the transport VID of a LAN port. A LAN port switched to
-  * WAN-type, a second WAN, counts as WAN; 0 when a LAN device is not one port.
-  */
+@@ -684,6 +684,18 @@ int (*zx279133_pon_flow_gem_vid_hook)(u16 vlan_id, u8 pcp, u16 *gem_id,
+ 				      u8 *tcont_idx, u16 *wire_vid_out);
+ EXPORT_SYMBOL_GPL(zx279133_pon_flow_gem_vid_hook);
+ 
 +/*
 + * NPU D-19/D-20 UNI57 flow offload for the ZX279201 companion 2.5G port.
-+ * On by default (needs the SDT0 UNI57 VLAN row fix, patch 736). Clearing
++ * On by default (SDT0 UNI57 VLAN row admitted in 431). Clearing
 + * /sys/module/npu/parameters/companion_hw_offload keeps flows touching the
 + * companion port on the software flowtable; other ports are unaffected.
 + */
@@ -26,7 +27,7 @@ flowtable unless companion_hw_offload=1.
  static enum zx279133_flow_port
  zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
  			    u16 vlan_id, u8 pcp, bool egress,
-@@ -785,8 +797,13 @@
+@@ -854,8 +866,13 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
  		}
  		if (eth->zx201_tagging &&
  		    (base_dev == eth->ndev ||

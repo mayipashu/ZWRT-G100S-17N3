@@ -91,6 +91,10 @@ assert.doesNotMatch(headerSrc, /id="zwrtThemeToggle"/, 'light-only ZWRT theme mu
 assert.match(headerSrc, /id="maincontent"/);
 assert.match(headerSrc, /id="tabmenu"/);
 assert.doesNotMatch(headerSrc, />2\.0</, 'header.ut must never hardcode version 2.0');
+assert.match(headerSrc, /<strong>FerroOS<\/strong>/, 'header.ut must display FerroOS brand wordmark');
+assert.match(sysauthSrc, /<strong>FerroOS<\/strong>/, 'sysauth.ut must display FerroOS brand wordmark');
+assert.match(footerSrc, /\bFerroOS\{%/, 'footer.ut must display FerroOS brand in footer');
+assert.match(homeJsSrc, /text:\s*'FerroOS'/, 'luci-app-zte-home index.js must display FerroOS brand');
 
 // Footer self-contained contract
 assert.match(footerSrc, /L\.require\('menu-zwrt'\)/);

@@ -10,7 +10,7 @@
       <stop offset="1" stop-color="#009fff"/>
     </linearGradient>
   </defs>
-  <path fill="url(#z2)" d="M1 33.5 9 25h25l-5.7 7c-.7 1-1.6 1.5-3 1.5Z"/>
-  <path fill="url(#z1)" d="M4 13 9.5 6q1.2-1.6 3.4-1.6H37L17.5 25H9L1 33.5l2-6.2q.5-1.5 1.6-2.7l11-11.6Z"/>
-  <path fill="#defbff" opacity=".25" d="M16 13h9L9 25h-5Z"/>
+  <path fill="url(#z1)" d="M6 8Q6 4 10 4H33L29.5 11.5H14.5V16.5H27.5L24.2 23.5H14.5V34H8.5Q6 34 6 31.5Z"/>
+  <path fill="url(#z2)" d="M21.5 26.5H32.5L29.2 34H18.2Z"/>
+  <path fill="#defbff" opacity=".28" d="M14.5 4H33L29.5 11.5H14.5Z"/>
 </svg>

@@ -300,7 +300,7 @@ Subject: [PATCH] net: zte: add ZX279133 flowtable offload frontend (VLAN, PPPoE,
 +}
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-offload.c
-@@ -0,0 +1,2885 @@
+@@ -0,0 +1,2903 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* ZTE ZX279133 NPPT IPv4/IPv6 flow-table offload. */
 +
@@ -696,10 +696,30 @@ Subject: [PATCH] net: zte: add ZX279133 flowtable offload frontend (VLAN, PPPoE,
 +	return 0;
 +}
 +
++/* Branchless 16-entry MSB-first nibble table for polynomial 0x04c11db7. */
++static const u32 zx279133_crc32_04c11db7_nib[16] = {
++	0x00000000U, 0x04c11db7U, 0x09823b6eU, 0x0d4326d9U,
++	0x130476dcU, 0x17c56b6bU, 0x1a864db2U, 0x1e475005U,
++	0x2608edb8U, 0x22c9f00fU, 0x2f8ad6d6U, 0x2b4bcb61U,
++	0x350c9b64U, 0x31cd86d3U, 0x3c8ea00aU, 0x384fbdbdU,
++};
++
 +static u32 zx279133_crc32(u32 poly, const u8 *data, size_t len)
 +{
 +	u32 crc = 0;
 +	int bit;
++
++	if (likely(poly == ZX279133_HASH_CRC32_POLY)) {
++		while (len--) {
++			u8 b = data[len];
++
++			crc = (crc << 4) ^
++			      zx279133_crc32_04c11db7_nib[(crc >> 28) ^ (b >> 4)];
++			crc = (crc << 4) ^
++			      zx279133_crc32_04c11db7_nib[(crc >> 28) ^ (b & 0xfU)];
++		}
++		return crc;
++	}
 +
 +	while (len--) {
 +		crc ^= (u32)data[len] << 24;
@@ -856,17 +876,15 @@ Subject: [PATCH] net: zte: add ZX279133 flowtable offload frontend (VLAN, PPPoE,
 +	put_unaligned_le16(vid, key);
 +}
 +
-+#define ZX279133_IPV6_CRC_POLY		0x04c11db7
-+
 +static u32 zx279133_ipv6_crc32(u32 crc, const u8 *data, size_t len)
 +{
-+	int bit;
-+
 +	while (len--) {
-+		crc ^= (u32)*data++ << 24;
-+		for (bit = 0; bit < 8; bit++)
-+			crc = crc & BIT(31) ?
-+				(crc << 1) ^ ZX279133_IPV6_CRC_POLY : crc << 1;
++		u8 b = *data++;
++
++		crc = (crc << 4) ^
++		      zx279133_crc32_04c11db7_nib[(crc >> 28) ^ (b >> 4)];
++		crc = (crc << 4) ^
++		      zx279133_crc32_04c11db7_nib[(crc >> 28) ^ (b & 0xfU)];
 +	}
 +
 +	return crc;

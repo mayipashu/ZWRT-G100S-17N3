@@ -43,7 +43,11 @@ FIXTURE = r'''
 #define VLAN_ETH_HLEN 18
 #define ETH_P_8021Q 0x8100
 #define ETH_P_8021AD 0x88a8
+#define ETH_P_IP 0x0800
+#define ETH_P_IPV6 0x86dd
+#define VLAN_PRIO_SHIFT 13
 #define htons(v) (v)
+#define ntohs(v) (v)
 #define PACKET_HOST 1
 #define CHECKSUM_NONE 2
 #define GFP_ATOMIC 1
@@ -51,14 +55,25 @@ FIXTURE = r'''
 #define unlikely(x) (x)
 #define atomic64_add(n,p) (*(p) += (n))
 #define zx279133_wifi_vport_ndev_rcu zx279133_mtk_woe_vport_ndev_rcu
+struct vlan_hdr { __be16 h_vlan_TCI; __be16 h_vlan_encapsulated_proto; };
+struct iphdr { u8 ihl_ver; u8 tos; };
 struct sk_buff {
     struct net_device *dev;
     unsigned int len, pkt_type, ip_summed, zte_wifi_punted, network_header;
+    u32 priority;
     bool freed, sent;
     unsigned int protocol;
     u8 data[32];
     __be16 h_proto;
 };
+static const void *skb_header_pointer(const struct sk_buff *skb, unsigned int off,
+                                      unsigned int len, void *buf)
+{
+    if (off + len > sizeof(skb->data))
+        return NULL;
+    memcpy(buf, skb->data + off, len);
+    return buf;
+}
 #define pskb_may_pull(s,n) ((s)->len >= (n))
 #define skb_headroom(s) 48U
 #define skb_tailroom(s) 48U
@@ -435,10 +450,10 @@ class PsGateTest(unittest.TestCase):
             subprocess.run([exe], check=True, cwd=work)
 
     def test_handoff_epochs_and_red_headroom(self):
-        patch764, = (HERE.parents[1] / 'target/linux/zte/patches-7.3').glob('764-*.patch')
-        text = patch764.read_text()
+        patch746, = (HERE.parents[1] / 'target/linux/zte/patches-7.3').glob('746-*.patch')
+        text = patch746.read_text()
         # Verify exact #23 Invariant #1 ordering: idm_q11_started + smp_wmb() BEFORE RX_RELEASE, idm_q11_done AFTER
-        idm = text.split('+++ b/drivers/net/ethernet/zte/zx279133-idm.c', 1)[1].split('\n--- a/', 1)[0]
+        idm = text.split('+++ b/drivers/net/ethernet/zte/zx279133-idm.c', 1)[1].split('\ndiff --git ', 1)[0]
         self.assertLess(idm.index('atomic64_add(rx_work, &eth->idm_q11_started);'),
                         idm.index('smp_wmb();'))
         self.assertLess(idm.index('smp_wmb();'),
@@ -448,11 +463,11 @@ class PsGateTest(unittest.TestCase):
         self.assertLess(idm.index('zx279133_idm_rx_count(eth, 11U & 7U) >> 16'),
                         idm.index('smp_rmb();'))
         # Verify BMU safety headroom (0x0c00=3072) and restore in zx279133-tm.c
-        tm = text.split('+++ b/drivers/net/ethernet/zte/zx279133-tm.c', 1)[1].split('\n--- a/', 1)[0]
+        tm = text.split('+++ b/drivers/net/ethernet/zte/zx279133-tm.c', 1)[1].split('\ndiff --git ', 1)[0]
         self.assertIn('0x0c00U', tm)
         self.assertIn('eth->wifi_red_saved[3]', tm)
         # Verify CPU0 affinity split gated on !is_zx279132 in zx279133-main.c
-        main = text.split('+++ b/drivers/net/ethernet/zte/zx279133-main.c', 1)[1].split('\n--- a/', 1)[0]
+        main = text.split('+++ b/drivers/net/ethernet/zte/zx279133-main.c', 1)[1].split('\ndiff --git ', 1)[0]
         self.assertEqual(main.count('eth->is_zx279132 ? 1 : 0'), 2)
         # Compile & run real zte_woe_cpu_dmad_epoch() wraparound + monotonicity test
         with tempfile.TemporaryDirectory() as tmp:
@@ -469,6 +484,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define ZTE_WOE_CPU_RING_DEPTH 8U
 #define READ_ONCE(x) (x)
+#define likely(x) (x)
 #define spin_lock_irqsave(l, f) do { assert(!*(l)); *(l)=1; (f)=1; } while (0)
 #define spin_unlock_irqrestore(l, f) do { assert(*(l) && (f)); *(l)=0; } while (0)
 struct zte_woe_port_ctx {

@@ -33,9 +33,10 @@ use crate::oaf::{oaf_build_sqm_cmds, oaf_error_to_errno};
 use crate::parse::{format_mac_str, parse_mac_str, parse_weights_str, valid_ifname};
 use crate::policy::{
     append_mac_nft_set_elements, build_apply_kcmd_prefix, build_autorate_args_content,
-    build_mac_guard_sig, build_nft_table, collect_uci_mac_policies, compute_apply_params,
-    compute_blocked_neigh_sig, dedup_effective_mac_policies, emit_kernel_mac_policy_line,
-    find_client_limit_entry, find_static_host_limit, EffMacPol,
+    build_mac_guard_sig, build_nft_table, collect_uci_mac_policies_with_leases,
+    compute_apply_params, compute_blocked_neigh_sig, dedup_effective_mac_policies,
+    doc_has_hostname_mac_policy, emit_kernel_mac_policy_line, find_client_limit_entry,
+    find_static_host_limit, EffMacPol,
 };
 use crate::topology::{
     collect_lan_shaper_ports, collect_wan_phys_ports, is_companion_internal_port,
@@ -462,7 +463,13 @@ pub fn sync_mac_policy_runtime(
     let (tz_min, lt) = io.tz_offset_minutes();
     let cur_wday = lt.wday;
     let cur_min = lt.hour * 60 + lt.min;
-    let pols = collect_uci_mac_policies(doc, cur_wday, cur_min);
+    let has_host_pol = doc_has_hostname_mac_policy(doc);
+    let mut leases = if has_host_pol {
+        load_dhcp_leases(io, 128)
+    } else {
+        Vec::new()
+    };
+    let pols = collect_uci_mac_policies_with_leases(doc, &leases, cur_wday, cur_min);
 
     let wan = doc.find_named(Some("wan"), Some("wan"));
     let wan_en = wan.map(|w| w.get_bool("enabled", false)).unwrap_or(false);
@@ -470,7 +477,7 @@ pub fn sync_mac_policy_runtime(
         && wan
             .map(|w| !w.get("profile", "smart").eq_ignore_ascii_case("balanced"))
             .unwrap_or(false);
-    if !wan_en && pols.is_empty() {
+    if !wan_en && pols.is_empty() && !has_host_pol {
         return 0;
     }
 
@@ -480,11 +487,9 @@ pub fn sync_mac_policy_runtime(
     } else {
         Vec::new()
     };
-    let leases = if has_block {
-        load_dhcp_leases(io, 128)
-    } else {
-        Vec::new()
-    };
+    if has_block && !has_host_pol {
+        leases = load_dhcp_leases(io, 128);
+    }
     let neigh6 = if has_block {
         load_ipv6_neigh(io, 128)
     } else {
@@ -506,6 +511,8 @@ pub fn sync_mac_policy_runtime(
         }
     }
 
+    let mut sync_ok = true;
+
     // 1. Sync kernel timezone offset & MAC L7/time rules
     {
         let mut kb = String::with_capacity(1024);
@@ -516,7 +523,9 @@ pub fn sync_mac_policy_runtime(
             }
             emit_kernel_mac_policy_line(&mut kb, p);
         }
-        let _ = io.sqm_cmd(&kb);
+        if io.sqm_cmd(&kb).is_err() {
+            sync_ok = false;
+        }
     }
 
     // 2. Apply MAC policers & clear orphans
@@ -536,11 +545,20 @@ pub fn sync_mac_policy_runtime(
             nb.push_str("flush set inet zte_sqm zte_mac_vip\n");
         }
         append_mac_nft_set_elements(&mut nb, &eff, &arps, &leases, &neigh6, is_smart);
-        let _ = io.exec_pipe_stdin(&["/usr/sbin/nft", "-f", "-"], nb.as_bytes());
+        if io
+            .exec_pipe_stdin(&["/usr/sbin/nft", "-f", "-"], nb.as_bytes())
+            .is_err()
+        {
+            sync_ok = false;
+        }
     }
 
-    let _ = write_atomic(&st_path, sig_buf.as_bytes(), false);
-    0
+    if sync_ok {
+        let _ = write_atomic(&st_path, sig_buf.as_bytes(), false);
+        0
+    } else {
+        1
+    }
 }
 
 fn sync_dnsmasq_sets(io: &dyn CtlIo, enable_dns: bool, dnsmasq_rules: Option<&str>) {
@@ -935,7 +953,13 @@ fn apply_enabled_policy_once(
 
     // 0. Pure preparation BEFORE mutating hardware shapers, kernel classifier, or nftables
     let (tz_min, lt) = io.tz_offset_minutes();
-    let pols = collect_uci_mac_policies(doc, lt.wday, lt.hour * 60 + lt.min);
+    let has_host_pol = doc_has_hostname_mac_policy(doc);
+    let pre_leases = if has_host_pol {
+        load_dhcp_leases(io, 128)
+    } else {
+        Vec::new()
+    };
+    let pols = collect_uci_mac_policies_with_leases(doc, &pre_leases, lt.wday, lt.hour * 60 + lt.min);
     let (eff, has_block) = dedup_effective_mac_policies(&pols);
 
     let en_oaf = params.is_smart && wan.get_bool("enable_oaf_sigs", true);
@@ -995,7 +1019,9 @@ fn apply_enabled_policy_once(
         } else {
             Vec::new()
         };
-        let leases = if has_block {
+        let leases = if has_host_pol {
+            pre_leases
+        } else if has_block {
             load_dhcp_leases(io, 128)
         } else {
             Vec::new()
@@ -1310,8 +1336,8 @@ fn apply_enabled_policy_once(
         sync_dnsmasq_sets(io, false, None);
     }
 
-    if (params.is_smart || has_block) && !pols.is_empty() {
-        write_small_file(&gf_path, &format!("{}\n", pols.len()));
+    if (params.is_smart || has_block) && (!pols.is_empty() || has_host_pol) {
+        write_small_file(&gf_path, &format!("{}\n", pols.len().max(1)));
     } else {
         let _ = fs::remove_file(&gf_path);
     }

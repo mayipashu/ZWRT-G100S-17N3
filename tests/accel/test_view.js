@@ -2,44 +2,115 @@
 // LuCI view with offline RPC and form fixtures, run with node tests/accel/test_view.js.
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const src = require('node:fs').readFileSync(path.resolve(__dirname,
+const fs = require('node:fs');
+const src = fs.readFileSync(path.resolve(__dirname,
 	'../../package/zte/luci-app-zte-sqm/htdocs/luci-static/resources/view/network/zte-sqm.js'), 'utf8');
-const calls = [], notices = [];
+const acl = JSON.parse(fs.readFileSync(path.resolve(__dirname,
+	'../../package/zte/luci-app-zte-sqm/root/usr/share/rpcd/acl.d/luci-app-zte-sqm.json'), 'utf8'))['luci-app-zte-sqm'];
+const calls = [], notices = [], confirms = [];
 let config = { enabled: '1' }, sqm = { available: false };
-let data = {}, edits = {}, results = [], changes = {}, fields, inFlight = false;
+let data = {}, lowlat = null, diagStatus = null, diagRunResult = null, hostHints = {};
+let edits = {}, results = [], changes = {}, fields, vipFields, inFlight = false;
+let writable = true, confirmAccept = true;
+let macSections = {};
 const api = {
 	async exec_direct(cmd) { return cmd.endsWith('status') ? data : sqm; },
 	async exec(cmd, args) {
-		if (args[0] === 'status') return { code: 1 };
+		const fullCmd = [cmd, ...args].join(' ');
+		if (args[0] === 'status') {
+			if (cmd === '/usr/sbin/zte-lowlat') {
+				assert.deepEqual(acl.read.file[fullCmd], ['exec']);
+				return lowlat ? { code: 0, stdout: JSON.stringify(lowlat) } : { code: 1 };
+			}
+			if (cmd === '/usr/sbin/zte-diag') {
+				assert.deepEqual(acl.read.file[fullCmd], ['exec']);
+				return diagStatus ? { code: 0, stdout: JSON.stringify(diagStatus) } : { code: 1 };
+			}
+			return { code: 1 };
+		}
 		assert.equal(inFlight, false, 'parallel setters');
+		if (cmd === '/usr/sbin/zte-lowlat' || cmd === '/usr/sbin/zte-diag' || cmd === '/usr/sbin/zte-wifi7') {
+			assert.deepEqual(acl.write.file[fullCmd], ['exec'], 'missing write ACL for ' + fullCmd);
+			assert.equal(acl.read.file[fullCmd], undefined, 'mutating/active cmd must not be in read ACL: ' + fullCmd);
+		}
 		inFlight = true;
 		calls.push(args.join(' '));
 		await Promise.resolve();
 		inFlight = false;
+		if (cmd === '/usr/sbin/zte-diag' && args[0] === 'run')
+			return diagRunResult || { code: 1, stdout: '' };
 		return results.shift() || { code: 0, stdout: '{"ok":true}' };
 	}
 };
-const form = { Map: class {
-	constructor() { fields = {}; }
-	section() {
-		return { tab() {}, taboption(tab, type, name) {
-			return fields[name] = { option: name, choices: {}, value(k, v) { this.choices[k] = v; }, formvalue() { return config[name]; } };
-		} };
+const form = {
+	NamedSection: 'NamedSection',
+	TableSection: 'TableSection',
+	Flag: 'Flag',
+	Value: 'Value',
+	ListValue: 'ListValue',
+	DummyValue: 'DummyValue',
+	DynamicList: 'DynamicList',
+	Map: class {
+		constructor() { fields = {}; vipFields = {}; }
+		section(cls, stype) {
+			if (cls === form.TableSection && stype === 'mac_policy') {
+				return {
+					option(type, name) {
+						return vipFields[name] = {
+							option: name,
+							choices: {},
+							deps: [],
+							value(k, v) { this.choices[k] = v; },
+							depends(k, v) { this.deps.push([k, v]); },
+							formvalue(sid) { return (macSections[sid] || {})[name]; }
+						};
+					}
+				};
+			}
+			return {
+				tab() {},
+				taboption(tab, type, name) {
+					return fields[name] = {
+						option: name,
+						choices: {},
+						value(k, v) { this.choices[k] = v; },
+						formvalue() { return config[name]; }
+					};
+				}
+			};
+		}
+		async render() { return { tag: 'div', children: [] }; }
+		async save(cb) {
+			for (const key in edits) fields[key].write('wan', edits[key]);
+			if (cb) cb();
+		}
+		reset() {}
 	}
-	async render() { return { tag: 'div', children: [] }; }
-	async save(cb) {
-		for (const key in edits) fields[key].write('wan', edits[key]);
-		if (cb) cb();
-	}
-	reset() {}
-} };
+};
 const stubs = {
-	E: (tag, props, children) => ({ tag, children }),
-	view: { extend: obj => obj }, L: { resource: s => s, hasViewPermission: () => true },
-	document: { createTextNode: s => s, createElementNS: () => ({ appendChild() {}, setAttribute() {} }) },
+	E: (tag, props, children) => ({ tag, props, children }),
+	view: { extend: obj => obj }, L: { resource: s => s, hasViewPermission: () => writable },
+	window: { confirm: msg => { confirms.push(msg); return confirmAccept; } },
+	document: { createTextNode: s => ({ textNode: s }), createElementNS: () => ({ appendChild() {}, setAttribute() {} }) },
 	fs: api, dom: { content() {} }, form, widgets: {},
-	rpc: { declare: () => async config => calls.push('commit ' + config) },
-	uci: { load: async () => {}, changes: async () => changes, get: (_, sid, name) => name ? config[name] : config },
+	rpc: {
+		declare: spec => {
+			if (spec && spec.object === 'uci' && spec.method === 'commit')
+				return async cfg => calls.push('commit ' + cfg);
+			if (spec && spec.object === 'luci-rpc' && spec.method === 'getHostHints')
+				return async () => hostHints;
+			return async () => ({});
+		}
+	},
+	uci: {
+		load: async () => {},
+		changes: async () => changes,
+		get: (_, sid, name) => {
+			if (sid !== 'wan' && macSections[sid])
+				return name ? macSections[sid][name] : macSections[sid];
+			return name ? config[name] : config;
+		}
+	},
 	ui: { createHandlerFn() {}, changes: { init() {} },
 		addNotification: (_, el, type) => notices.push([type, el.children]) }
 };
@@ -343,5 +414,206 @@ const text = node => JSON.stringify(node);
 	assert.equal(page.applying, false, 'retrySqmApply must clear applying even when refreshStatus rejects');
 	page.refreshStatus = origRefresh;
 
-	console.log('LuCI status, save, error and readback fixtures passed');
+	// ── FerroOS 3.0 Pillar 2 & ZFP V4.0 UI Verification ───────────────────
+	// Static hygiene: zero background polling, zero backticks, zero innerHTML, zero <header>
+	assert.equal(src.includes("'require poll'"), false, 'zte-sqm.js must remain zero-polling');
+	assert.equal(/`/.test(src), false, 'zte-sqm.js must avoid template literals for jsmin compatibility');
+	assert.equal(/\.(?:inner|outer)HTML\s*=|insertAdjacentHTML/.test(src), false, 'zte-sqm.js must never use raw HTML sinks');
+	assert.equal(/\bE\(\s*['"]header['"]/.test(src), false, 'zte-sqm.js must never emit <header>');
+
+	// 1) Adaptive AQL (_lowlat_aql_mode) + ZFP V4.0 hardware data-plane chips
+	calls.length = 0;
+	changes = {};
+	edits = {};
+	lowlat = {
+		ok: true, running: true, aql_mode: 'auto', aql_effective: 'throughput',
+		active_game_flows: 0, hysteresis_enter_sec: 2, hysteresis_exit_sec: 20,
+		cpu_isolated: true, irq_isolated: true, mlo_heals: 0, updated_at: 1765890000
+	};
+	data = {
+		system: {},
+		offload: {
+			flow_offloading: true, flow_offloading_hw: true, ready: true, flowtable_hw: true,
+			fullcone: 2, fullcone_active: true, zcam_used: 142, zcam_capacity: 5120,
+			mcast_offload: true, mcast_active_groups: 3, mcast_active_acls: 6
+		}
+	};
+	hostHints = {
+		'aa:bb:cc:dd:ee:ff': { name: 'iPad', ipaddrs: ['192.168.1.50'] },
+		'11:22:33:44:55:66': { name: 'MacBook', ipaddrs: ['192.168.1.51'] }
+	};
+	sqm = {
+		available: true, qos_available: true, classifier_available: true,
+		experimental_sqm: 'Y', queue_split: true,
+		config: { enabled: 1, domain_rules: 12, sig_rules: 3 },
+		shapers: [], queues: [],
+		mac_policy: {
+			rules: [
+				{ uci_id: 'ipad_vip', name: '游戏 iPad', hostname: 'iPad', mac: '', resolved_mac: 'aa:bb:cc:dd:ee:ff', mac_source: 'hostname', mode: 'vip', target_queue: 1, active: true },
+				{ uci_id: 'pc_vip', name: '台式机', hostname: '', mac: '11:22:33:44:55:66', resolved_mac: '11:22:33:44:55:66', mac_source: 'static', mode: 'vip', target_queue: 1, active: true },
+				{ uci_id: 'offline_vip', name: '离线手机', hostname: 'iPhone', mac: '', resolved_mac: '', mac_source: 'unmatched', mode: 'vip', target_queue: 1, active: false }
+			]
+		}
+	};
+	macSections = {
+		ipad_vip: { enabled: '1', name: '游戏 iPad', hostname: 'iPad', mac: '', mode: 'vip', target_queue: '1' },
+		pc_vip: { enabled: '1', name: '台式机', hostname: '', mac: '11:22:33:44:55:66', mode: 'vip', target_queue: '1' },
+		offline_vip: { enabled: '1', name: '离线手机', hostname: 'iPhone', mac: '', mode: 'vip', target_queue: '1' },
+		new_empty: { enabled: '1', hostname: '', mac: '', mode: 'vip', target_queue: '1' }
+	};
+	const v3Page = newPage();
+	await v3Page.render(await v3Page.load());
+	assert.deepEqual(Object.keys(fields._lowlat_aql_mode.choices), ['auto', 'gaming', 'throughput']);
+	assert.equal(fields._lowlat_aql_mode.cfgvalue(), 'auto');
+	const zfp4Text = text(fields._npu_zfp4_info.renderWidget());
+	assert.match(zfp4Text, /硬件流表容量 142 \/ 5120/);
+	assert.match(zfp4Text, /原生组播卸载 已开启 · 3 组/);
+
+	// Unchanged AQL selection does not invoke set-aql
+	edits = { _lowlat_aql_mode: 'auto' };
+	await v3Page.handleSaveApply();
+	assert.deepEqual(calls, []);
+
+	// Changing AQL to gaming stages error on handleSave and requires readback on handleSaveApply
+	edits = { _lowlat_aql_mode: 'gaming' };
+	await assert.rejects(v3Page.handleSave(), /不能暂存/);
+	await v3Page.handleSaveApply();
+	assert.deepEqual(calls.splice(0), ['set-aql gaming']);
+	assert.match(notices.at(-1)[1], /回读/);
+	lowlat.aql_mode = 'gaming';
+	lowlat.aql_effective = 'gaming';
+	await v3Page.handleSaveApply();
+	assert.deepEqual(calls.splice(0), ['set-aql gaming']);
+	assert.equal(notices.at(-1)[0], 'info');
+	edits = {};
+
+	// 2) Hostname-Based Auto-VIP (mac_policy TableSection)
+	assert.ok(vipFields.hostname.choices.iPad, 'hostname dropdown must include DHCP host hints');
+	assert.ok(vipFields.mac.choices['aa:bb:cc:dd:ee:ff'], 'mac dropdown must include host hint MACs');
+	assert.notEqual(vipFields.hostname.validate('new_empty', ''), true, 'empty hostname + empty mac must fail');
+	assert.notEqual(vipFields.mac.validate('new_empty', ''), true, 'empty mac + empty hostname must fail');
+	assert.equal(vipFields.hostname.validate('ipad_vip', 'iPad'), true);
+	assert.equal(vipFields.mac.validate('ipad_vip', ''), true, 'hostname-only rule must allow empty static mac');
+	assert.equal(vipFields.mac.validate('pc_vip', '11:22:33:44:55:66'), true);
+	assert.equal(vipFields.hostname.validate('pc_vip', ''), true, 'static-mac rule must allow empty hostname');
+	assert.notEqual(vipFields.hostname.validate('ipad_vip', 'bad host!'), true);
+	assert.notEqual(vipFields.mac.validate('pc_vip', 'not-a-mac'), true);
+	assert.match(text(vipFields._resolved_status.renderWidget('ipad_vip')), /主机名追随 · aa:bb:\.\.:ee:ff/);
+	assert.match(text(vipFields._resolved_status.renderWidget('pc_vip')), /静态 MAC · 11:22:\.\.:55:66/);
+	assert.match(text(vipFields._resolved_status.renderWidget('offline_vip')), /等待租约匹配/);
+	assert.match(text(vipFields._resolved_status.renderWidget('new_empty')), /待应用/);
+
+	// 3) 5-Second One-Click Latency Self-Diagnostic Card & Safe Actions
+	assert.match(text(v3Page.buildDiagCard()), /开始 5 秒体检/);
+	const xssPayload = '<img src=x onerror=alert(1)>';
+	diagRunResult = {
+		code: 0,
+		stdout: JSON.stringify({
+			ok: true, has_result: true, elapsed_ms: 2450, timestamp: 1765890000,
+			verdict: 'vip_mac_mismatch',
+			verdict_zh: 'VIP 终端 MAC 未命中 ' + xssPayload,
+			summary_zh: '检测到 iPad 开启随机无线地址导致旧静态 MAC 失效。',
+			suggestions: [
+				{ id: 'aql', severity: 'warn', title_zh: '开启自适应低延迟 AQL', detail_zh: '检测游戏流自动切低延迟', action: 'set_aql_auto' },
+				{ id: 'mlo', severity: 'err', title_zh: 'MLO 链路异常', detail_zh: '触发一键自愈', action: 'heal_mlo' },
+				{ id: 'sqm', severity: 'warn', title_zh: '同步智能流控', detail_zh: '重新应用队列与 VIP 表', action: 'sqm_apply' },
+				{ id: 'manual', severity: 'info', title_zh: '固定 5G 信道 149', detail_zh: '对齐苹果 AWDL', action: 'manual' }
+			],
+			pon: { online: true, mode: 'XG-PON', state: 'O5', rx_dbm: -18.5, tx_dbm: 2.3 },
+			wifi: {
+				radio5g_channel: 149, radio5g_width_mhz: 80, radio5g_busy_pct: 10.5, radio5g_noise_dbm: -92,
+				awdl_aligned: true, mlo_configured: true, mlo_active: true, mlo_links: 2,
+				aql_mode: 'gaming', aql_effective: 'gaming',
+				clients: [
+					{ hostname: 'iPad ' + xssPayload, ip: '192.168.1.50', mac_suffix: '..:ee:ff', band: '5g', rssi_dbm: -62, tx_mbps: 1200.9, rx_mbps: 1200.9, pm_rate_per_s: 0.2, hw_offload_pct: 99.6 }
+				]
+			},
+			npu_sqm: {
+				sqm_enabled: true, sqm_active: true, autorate_active: true,
+				vip_rules: 1, vip_mac_mismatch: 1, vip_hits: 45,
+				fullcone: 2, fullcone_active: true, udp_hw_offload_pct: 98.4
+			},
+			probes: {
+				pppoe_gw: { target: '100.64.0.1', p50_ms: 1.9, p95_ms: 2.3, loss_pct: 0.0, ok: true },
+				dns_ali: { target: '223.5.5.5', p50_ms: 5.6, p95_ms: 6.1, loss_pct: 0.0, ok: true },
+				dns_dnspod: { target: '119.29.29.29', p50_ms: 7.8, p95_ms: 8.2, loss_pct: 0.0, ok: true },
+				game_udp: { target: null, p50_ms: null, p95_ms: null, loss_pct: null, ok: false }
+			}
+		})
+	};
+	await v3Page.runLatencyDiag();
+	assert.deepEqual(calls.splice(0), ['run']);
+	assert.equal(v3Page.diagRunning, false);
+	const diagRendered = text(v3Page.buildDiagCard());
+	assert.match(diagRendered, /① 本地无线/);
+	assert.match(diagRendered, /② 光猫光路与加速/);
+	assert.match(diagRendered, /③ 运营商骨干/);
+	assert.match(diagRendered, /XG-PON · O5 · -18\.50 dBm/);
+	assert.match(diagRendered, /P50 1\.9 ms · P95 2\.3 ms/);
+	assert.match(diagRendered, /P50 5\.6 ms · P95 6\.1 ms/);
+	assert.match(diagRendered, /当前无活跃游戏流，已跳过/);
+	assert.match(diagRendered, /无线终端链路明细（1 台）/);
+	assert.match(diagRendered, /"textNode":"VIP 终端 MAC 未命中 <img src=x onerror=alert\(1\)>"/);
+	assert.match(diagRendered, /"textNode":"iPad <img src=x onerror=alert\(1\)>"/);
+
+	// Safe one-click diag actions, structured error surfacing, readback verification & unknown action rejection
+	let resetCalls = 0;
+	const origReset = v3Page.formMap.reset;
+	v3Page.formMap.reset = () => { resetCalls++; };
+	// Unverified AQL readback must fail instead of claiming success
+	lowlat.aql_mode = 'gaming';
+	await v3Page.runDiagAction('set_aql_auto');
+	assert.deepEqual(calls.splice(0), ['set-aql auto']);
+	assert.equal(notices.at(-1)[0], 'error');
+	assert.match(notices.at(-1)[1], /回读与请求不符/);
+	assert.equal(resetCalls, 0, 'quick-fix must never reset unsaved form edits');
+
+	// Verified AQL readback succeeds without resetting form
+	lowlat.aql_mode = 'auto';
+	await v3Page.runDiagAction('set_aql_auto');
+	assert.deepEqual(calls.splice(0), ['set-aql auto']);
+	assert.equal(notices.at(-1)[0], 'info');
+	assert.equal(resetCalls, 0, 'quick-fix must preserve unsaved form edits');
+	v3Page.formMap.reset = origReset;
+
+	// Structured JSON error on non-zero exit must be surfaced
+	confirmAccept = true;
+	results = [{ code: 1, stdout: '{"ok":false,"error":"DFS CAC active"}' }];
+	await v3Page.runDiagAction('heal_mlo');
+	assert.deepEqual(calls.splice(0), ['heal']);
+	assert.equal(notices.at(-1)[0], 'error');
+	assert.match(notices.at(-1)[1], /DFS CAC active/);
+
+	confirmAccept = false;
+	await v3Page.runDiagAction('heal_mlo');
+	assert.deepEqual(calls, [], 'declined MLO heal confirmation must not run');
+	confirmAccept = true;
+	const origRefreshWifi7 = v3Page.refreshWifi7;
+	v3Page.refreshWifi7 = async () => { v3Page.wifi7Data = { mlo: { active: true } }; };
+	await v3Page.runDiagAction('heal_mlo');
+	assert.deepEqual(calls.splice(0), ['heal']);
+	assert.equal(notices.at(-1)[0], 'info');
+	v3Page.refreshWifi7 = origRefreshWifi7;
+
+	await v3Page.runDiagAction('sqm_apply');
+	assert.deepEqual(calls.splice(0), ['apply']);
+	assert.equal(notices.at(-1)[0], 'info');
+
+	await v3Page.runDiagAction('rm -rf /');
+	assert.deepEqual(calls, [], 'unknown action ID must be rejected');
+
+	// Read-only permission blocks diag run & actions
+	writable = false;
+	await v3Page.runLatencyDiag();
+	await v3Page.runDiagAction('set_aql_gaming');
+	assert.deepEqual(calls, [], 'read-only user must not execute diag run or quick fixes');
+	writable = true;
+
+	// Failed diag run records error and clears diagRunning
+	diagRunResult = { code: 1, stdout: '{"ok":false,"error":"probe timeout"}' };
+	await v3Page.runLatencyDiag();
+	assert.equal(v3Page.diagRunning, false);
+	assert.match(v3Page.diagError, /probe timeout/);
+
+	console.log('LuCI status, save, error, AQL, Auto-VIP, 5s diag and readback fixtures passed');
 })().catch(err => { console.error(err); process.exitCode = 1; });

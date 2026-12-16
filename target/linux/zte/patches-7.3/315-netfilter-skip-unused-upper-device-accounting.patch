@@ -2,7 +2,7 @@ Subject: [PATCH] netfilter: skip accounting for absent upper devices
 
 --- a/net/netfilter/nf_flow_table_offload.c
 +++ b/net/netfilter/nf_flow_table_offload.c
-@@ -901,6 +901,12 @@
+@@ -947,6 +947,12 @@
  
  	/* Aggregate endpoint bytes never enter an arbitrary Conntrack record. */
  	nf_flow_clients_account_scope(scope->src, scope->dst, bytes);

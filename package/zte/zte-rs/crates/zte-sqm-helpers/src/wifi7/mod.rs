@@ -97,7 +97,7 @@ pub fn run_with_mode(cli_args: &[String], mode: ApplyMode) -> i32 {
 
     let arg = cli_args.get(1).map(|s| s.as_str()).unwrap_or("");
     if locked && matches!((cmd, cli_args.len(), arg),
-        ("migrate-lowlat", 1, _) | ("set-mlo", 2, "0" | "1"))
+        ("migrate-lowlat", 1, _) | ("heal", 1, _) | ("set-mlo", 2, "0" | "1"))
     {
         ctx.prepare_for_write();
     } else {
@@ -117,6 +117,23 @@ pub fn run_with_mode(cli_args: &[String], mode: ApplyMode) -> i32 {
     match (cmd, cli_args.len(), arg) {
         ("status", 1, _) => {
             print_reply(&ctx.state, "");
+        }
+        ("heal", 1, _) => {
+            if ctx.state.pending {
+                print_reply(&ctx.state, "已有无线操作正在处理");
+                exit_code = 1;
+            } else {
+                match ctx.heal_mlo() {
+                    Ok(_) => {
+                        print_reply(&ctx.state, "");
+                        exit_code = 0;
+                    }
+                    Err(err) => {
+                        print_reply(&ctx.state, err);
+                        exit_code = 1;
+                    }
+                }
+            }
         }
         ("migrate-lowlat", 1, _) => match ctx.migrate_lowlat() {
             Ok(()) => {

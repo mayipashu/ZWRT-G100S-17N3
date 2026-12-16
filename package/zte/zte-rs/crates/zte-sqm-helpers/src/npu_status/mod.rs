@@ -142,6 +142,10 @@ pub fn render_status_json(st: &StatusSnapshot) -> String {
     write_opt_bool(&mut w, "zx279201_2500basex_link", st.bridge.link_2500basex);
     write_opt_u64(&mut w, "zx279201_speed_mbps", st.bridge.speed_mbps);
     w.kv_opt_str("zx279201_duplex", st.bridge.duplex.as_deref());
+    write_opt_u64(&mut w, "zcam_capacity", st.flows.zcam_capacity);
+    write_opt_bool(&mut w, "mcast_offload", st.mcast.enabled);
+    write_opt_u64(&mut w, "mcast_active_groups", st.mcast.active_groups);
+    write_opt_u64(&mut w, "mcast_active_acls", st.mcast.active_acls);
     w.end_obj();
 
     // 3. system

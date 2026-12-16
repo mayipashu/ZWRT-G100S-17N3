@@ -19,6 +19,12 @@ typedef uint32_t u32;
 #define ZX279133_WLTBL_STAID_FOOTER 0xc0U
 #define ZX279133_WLTBL_MUL_SELECTOR 7U
 #define ZX279133_WLTBL_MUL_FOOTER 0xa7U
+#define ZTE_REORDER_CMD_SETUP 0U
+#define ZTE_REORDER_CMD_BAR_SSN 1U
+#define ZTE_REORDER_CMD_DELETE 2U
+#define ZX279133_WIFI_BA_DEL_MAX_RETRIES 3U
+#define ZX279133_WIFI_BA_SETUP_MAX_RETRIES 5U
+#define dev_warn_ratelimited(...) ((void)0)
 #define BIT(n) (1U<<(n))
 #define READ_ONCE(x) (x)
 #define ether_addr_equal(a,b) (memcmp((a),(b),6)==0)
@@ -36,7 +42,9 @@ struct zte_nppt { int unused; };
 #include "zx279133-tcf-queue.h"
 struct zx279133_eth {
     struct zx133_tcf_book tcf;
-    bool wifi_woe_hw_active, wifi_woe_ppu_armed;
+    int dev;
+    bool wifi_woe_hw_active, wifi_woe_ppu_armed, wifi_reorder_enabled;
+    u32 wifi_reorder_max_baids;
     struct zte_nppt *flow_offload;
     struct zx279133_wifi_sta_entry wifi_stas[ZX279133_WIFI_MAX_WCIDS];
     struct zx279133_wifi_ba_entry wifi_bas[ZTE_WOE_REORDER_MAX_BAIDS];
@@ -112,6 +120,18 @@ static int zx279133_mld5_program(struct zx279133_eth *eth,
 }
 static bool read_error;
 static u32 queue_depth;
+static int zx279133_np_wltbl_baid_update_locked(struct zx279133_eth *e, u8 baid,
+                                                u16 wcid, u8 vport, u8 tid, bool valid)
+{
+    (void)e; (void)baid; (void)wcid; (void)vport; (void)tid; (void)valid;
+    return 0;
+}
+static int zx279133_np_reorder_ba_cmd_locked(struct zx279133_eth *e, u8 baid,
+                                             u8 cmd, u16 win, u16 ssn, u8 max_amsdu)
+{
+    (void)e; (void)baid; (void)cmd; (void)win; (void)ssn; (void)max_amsdu;
+    return 0;
+}
 static int zx279133_tcf_depth_locked(struct zx279133_eth *eth,u16 qid,u32 *n)
 {
     assert(!locked && eth->tcf.enabled && qid == 65 && !visible);

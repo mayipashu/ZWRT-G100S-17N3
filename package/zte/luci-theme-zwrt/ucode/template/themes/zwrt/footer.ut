@@ -1,6 +1,6 @@
 {#
  SPDX-License-Identifier: GPL-2.0-only
- ZWRT Clean White-Blue Global LuCI 25.12 Theme Footer
+ FerroOS Clean White-Blue Global LuCI 25.12 Theme Footer
 -#}
 
 {%
@@ -21,7 +21,7 @@
 				</div>
 				<div class="zwrt-footer" id="zwrtFooter" role="contentinfo">
 					<span class="zwrt-footer-copy">
-						ZWRT{% if (footer_ver): %} {{ entityencode(footer_ver, true) }}{% endif %}
+						FerroOS{% if (footer_ver): %} {{ entityencode(footer_ver, true) }}{% endif %}
 						·
 						<a href="{{ entityencode(version?.disturl ?? '#', true) }}" target="_blank" rel="noreferrer">{{ entityencode(dist_label || 'iStoreOS', true) }}</a>
 						{% if (lua_active): %}

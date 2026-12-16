@@ -372,9 +372,9 @@ function buildSvgDefs() {
 			[null, '#1a4ddc'], ['1', '#009fff']
 		]),
 		svgEl('symbol', { id: 'zwrt-logo', viewBox: '0 0 38 38' }, [
-			svgEl('path', { fill: 'url(#zwrt-z2)', d: 'M1 33.5 9 25h25l-5.7 7c-.7 1-1.6 1.5-3 1.5Z' }),
-			svgEl('path', { fill: 'url(#zwrt-z1)', d: 'M4 13 9.5 6q1.2-1.6 3.4-1.6H37L17.5 25H9L1 33.5l2-6.2q.5-1.5 1.6-2.7l11-11.6Z' }),
-			svgEl('path', { fill: '#defbff', opacity: '.25', d: 'M16 13h9L9 25h-5Z' })
+			svgEl('path', { fill: 'url(#zwrt-z1)', d: 'M6 8Q6 4 10 4H33L29.5 11.5H14.5V16.5H27.5L24.2 23.5H14.5V34H8.5Q6 34 6 31.5Z' }),
+			svgEl('path', { fill: 'url(#zwrt-z2)', d: 'M21.5 26.5H32.5L29.2 34H18.2Z' }),
+			svgEl('path', { fill: '#defbff', opacity: '.28', d: 'M14.5 4H33L29.5 11.5H14.5Z' })
 		]),
 		makeRadialGrad('zwrt-sh', [
 			[null, '#1a477f', '.45'], ['.65', '#467abb', '.18'], ['1', '#638cc9', '0']
@@ -419,11 +419,11 @@ function buildSvgDefs() {
 				svgEl('text', {
 					'text-anchor': 'middle',
 					'font-family': 'Arial,sans-serif',
-					'font-size': '14',
+					'font-size': '11.5',
 					'font-weight': '800',
 					fill: '#8c9bb0',
-					'letter-spacing': '.3',
-					text: 'ZWRT'
+					'letter-spacing': '.2',
+					text: 'FerroOS'
 				})
 			]),
 			vents,
@@ -979,7 +979,7 @@ return view.extend({
 			svgEl('svg', { 'class': 'logo', 'aria-hidden': 'true' }, [
 				svgEl('use', { href: '#zwrt-logo' })
 			]),
-			el('strong', { text: 'ZWRT' }),
+			el('strong', { text: 'FerroOS' }),
 			refs.brandVer,
 			refs.navClose
 		]);
@@ -1704,7 +1704,7 @@ return view.extend({
 			var clients = d.clients || {};
 
 			/* Device identity & uptime */
-			var model = dev.model ? String(dev.model) : 'ZWRT';
+			var model = dev.model ? String(dev.model) : 'FerroOS';
 			var osName = dev.os ? String(dev.os) : 'iStoreOS 25.12';
 			refs.devModelSide.textContent = model;
 			refs.devOsSide.textContent = osName;
@@ -2066,6 +2066,10 @@ return view.extend({
 			function probe() {
 				if (state.disposed)
 					return;
+				if (typeof document !== 'undefined' && document.hidden) {
+					state.otaFlashTimer = setTimeout(probe, 3000);
+					return;
+				}
 				callPonHome().then(function(data) {
 					if (state.disposed)
 						return;
@@ -2573,7 +2577,7 @@ return view.extend({
 				var ovTotal = dev.overlay_total_kb != null ? (Number(dev.overlay_total_kb) / 1024).toFixed(1) + ' MiB' : '--';
 
 				appendSection(refs.detailBody, dev.model ? String(dev.model) : '设备信息', [
-					[ '系统版本', 'ZWRT ' + String(otaVer).replace(/^v/i, '') + ' \u00b7 ' + (dev.os || 'iStoreOS 25.12') ],
+					[ '系统版本', 'FerroOS ' + String(otaVer).replace(/^v/i, '') + ' \u00b7 ' + (dev.os || 'iStoreOS 25.12') ],
 					[ '运行时间', fmtUptime(dev.uptime_sec) ],
 					[ '内核版本', dev.kernel ? ('Linux ' + String(dev.kernel)) : '--' ],
 					[ '可用存储空间', ovFree + ' / ' + ovTotal ],
@@ -2606,17 +2610,31 @@ return view.extend({
 			} else if (key === 'accel') {
 				title = '硬件加速';
 				ico = 'bolt';
-				appendSection(refs.detailBody, '硬件转发引擎', [
+				var zcamLabel = npu.zcam_used != null
+					? (npu.zcam_capacity != null && Number(npu.zcam_capacity) > 0
+						? (String(npu.zcam_used) + ' / ' + String(npu.zcam_capacity))
+						: String(npu.zcam_used))
+					: '--';
+				var accelPairs = [
 					[ '硬件加速连接占比', npu.hw_flow_pct != null ? (Number(npu.hw_flow_pct).toFixed(1) + '%') : '--' ],
 					[ '硬件加速连接', npu.conntrack_hw != null ? npu.conntrack_hw : '--' ],
 					[ '软件加速连接', npu.conntrack_sw != null ? npu.conntrack_sw : '--' ],
 					[ '全部连接', npu.conntrack_total != null ? npu.conntrack_total : '--' ],
-					[ '硬件流表占用', npu.zcam_used != null ? String(npu.zcam_used) : '--' ],
+					[ '硬件流表占用', zcamLabel ],
 					[ '硬件流表加速', npu.hw_offload_enabled === true ? '已开启' : '未开启' ],
 					[ 'NAT 转发模式', Number(npu.fullcone) === 2 ? 'FullCone v2' : (Number(npu.fullcone) >= 1 ? 'FullCone NAT' : '标准 NAT') ],
 					[ '2.5G 桥接链路', npu.zx279201_ready === true ? ((npu.zx279201_speed_mbps || 2500) + ' Mbps 就绪') : (npu.zx279201_ready === false ? '未就绪' : '--') ],
 					[ '无线硬件卸载', wifi.woe_enabled === true ? '已激活' : '未激活' ]
-				]);
+				];
+				if (typeof npu.mcast_offload === 'boolean') {
+					accelPairs.push([
+						'原生组播卸载',
+						npu.mcast_offload
+							? ('已开启' + (npu.mcast_active_groups != null ? (' · ' + npu.mcast_active_groups + ' 个活跃组') : ''))
+							: '未开启'
+					]);
+				}
+				appendSection(refs.detailBody, '硬件转发引擎', accelPairs);
 				appendRouteJump(refs.detailBody, 'accel');
 			} else if (key === 'gateway') {
 				title = dev.model ? String(dev.model) : '网关概览';

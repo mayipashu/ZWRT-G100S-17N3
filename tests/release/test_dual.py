@@ -316,18 +316,18 @@ class ReleaseTests(unittest.TestCase):
         files["etc/config/sqm-npu"] = b"option autorate_reflectors '223.5.5.5 119.29.29.29 114.114.114.114'\n"
         files["etc/hotplug.d/net/99-zte-wifi-fw4"] = b"case \"$INTERFACE\" in phy*-ap*|zte-mld[0-9]*) ;; esac\nzx279133-pon g100s-lowlat\n"
         files["etc/uci-defaults/95-g100s-17n3-defaults"] = (
-            b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.3.1/packages.adb\n"
+            b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v3.0.0/packages.adb\n"
             b"g100s-lowlat zwrt-ttyd-reload ucitrack ksmbd smartd g100s_dns_init\n"
         )
         files["etc/apk/repositories.d/distfeeds.list"] = (
             b"https://downloads.openwrt.org/releases/25.12.6/packages/aarch64_cortex-a53/base/packages.adb\n"
         )
-        files["etc/zwrt_version"] = b"2.3.1\n"
+        files["etc/zwrt_version"] = b"3.0.0\n"
         files["usr/share/luci/menu.d/luci-app-zte-home.json"] = b'{"admin/zwrt-home":{"action":{"type":"view","path":"zte-home/index"}}}\n'
         files["www/luci-static/resources/view/network/zte-sqm.js"] = b"range(1,500) range(1,1000)"
         files["etc/modules.d/mt7996e"] = b"mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1 zte_mru=1\n"
         mesh = "etc/uci-defaults/96-g100s-wifi-mesh"
-        files[mesh] = b"factory_eht160 zte-wifi7 migrate-lowlat json_get_type kind ok"
+        files[mesh] = b"factory_eht160 zte-wifi7 migrate-lowlat json_get_type kind ok ssid=ZWRT encryption=none disabled=0"
         files["etc/uci-defaults/97-g100-zx201-conduit"] = b"network.zx201_conduit"
         old_wpad = b"mld_link_id mld_sta"
         capabilities = (b"dtim_period", b"uapsd_advertisement_enabled", b"mlo_5g_steered", b"mlo_prefer_5ghz")
@@ -474,13 +474,13 @@ class ReleaseTests(unittest.TestCase):
             ("kmod-mac80211", "7.3.8.6.18.55-r11"),
             ("wpad-openssl", "2025.08.26-r10"),
             ("usteer", "2025.10.04-r4"),
-            ("zte-core", "2.3.1-r29"),
+            ("zte-core", "3.0.0-r30"),
             ("zte-miniolt", "1.0.0-r4"),
             ("kmod-npu-tun", "7.3.8-r18"),
-            ("luci-app-zte-home", "2.3.1-r5"),
-            ("luci-theme-zwrt", "2.3.1-r4"),
+            ("luci-app-zte-home", "3.0.0-r6"),
+            ("luci-theme-zwrt", "3.0.0-r5"),
             ("luci-app-zte-pon", "4.0.0-r11"),
-            ("luci-app-zte-sqm", "2.3.1-r16"),
+            ("luci-app-zte-sqm", "3.0.0-r17"),
             ("luci-app-zte-roam", "1.0.0-r5"),
             ("luci-app-zte-iptv", "2.0.0-r12"),
             ("zte-iptv-omcproxy", "1.0.0-r3"),

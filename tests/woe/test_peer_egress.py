@@ -56,7 +56,7 @@ def driver(api, flow, hosts):
     # Only extract the LAN selector, after the original odev/VLAN classification.
     parse = flow[flow.index('zx279133_flow_parse('):flow.index('static int zx279133_flow_peer_validate(')]
     lan = parse[parse.index('if (spec->multi_port && *egress == ZX279133_FLOW_PORT_LAN &&\n'
-                            '\t\t    *gemport >= 16U'):parse.index('/*\n\t\t * D-17b:')]
+                            '\t\t    *gemport >= 16U'):parse.index('/*\n\t\t * zfp-wmm:')]
     return (
         function(api, 'static bool zx279133_peer_bridge_ok_rcu(') +
         function(api, 'int zte_nppt_wifi_peer_port(') +
@@ -117,6 +117,10 @@ typedef uint16_t u16;
 #define spin_unlock_bh(...) ((void)0)
 #define zx279133_hosts_ready(m) 0
 #define list_for_each_entry(p,h,n) for (p = *(h); p; p = NULL)
+#define zx279133_host_mac_hash(m) ((void)(m), 0U)
+#define host_by_mac hosts
+#define hash_for_each_possible(ht, p, member, key) \
+    for ((void)(key), (p) = (ht); (p); (p) = NULL)
 #define netif_running(d) (!(d)->down)
 #define netif_carrier_ok(d) (!(d)->down)
 #define netif_is_bridge_master(d) ((d) == &bridge_dev)
@@ -170,7 +174,8 @@ struct zx279133_l2_fdb_rec {
 };
 struct zx279133_wifi_sta_snap { u8 mac[6]; u16 vport; };
 struct zx279133_host_manager {
-    struct zte_nppt *np; struct zx279133_l2_fdb_rec *l2_fdb_cache; struct zte_nppt_host *hosts;
+    struct zte_nppt *np; struct zx279133_l2_fdb_rec *l2_fdb_cache;
+    struct zte_nppt_host *hosts;
 };
 static struct net_device ap = {.port=16, .stp=3, .pvid=1, .untagged=true};
 static struct net_device bridge_dev = {.pvid=1}, vlan = {.vid=2}, lan = {.port=3};
@@ -408,7 +413,8 @@ struct zx279133_eth {
     struct zx279133_wifi_slot wifi_slots[ZX279133_WIFI_DYN_VPORT_COUNT];
 };
 struct ops { void (*resync)(void *); };
-struct zte_nppt { struct zx279133_eth *eth; int access; struct ops *ops; void *client; };
+struct zte_nppt { struct zx279133_eth *eth; int access; struct ops *ops; void *client; void *mcast; };
+#define zx279133_mcast_schedule_sync(m) ((void)(m))
 static bool tcf_pending;
 static bool zx279133_tcf_reap_locked(struct zx279133_eth *eth)
 {

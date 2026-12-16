@@ -1163,9 +1163,21 @@ impl Wifi7Context {
 
         let cfg = resolve_path(CFG_PATH);
         let cand_clone = self.candidate_bytes.clone();
-        if !self.check_running(target, &cand_clone, &[], None)
-            || fs::read(&cfg).ok().as_deref() != Some(cand_clone.as_slice())
+        let mut ready = self.check_running(target, &cand_clone, &[], None);
+        // OpenWrt partial `wifi reload` can leave `zte-mld0` degraded at links=1;
+        // escalate once to full `wifi down && wifi up` unless DFS CAC is active.
+        if !ready
+            && target == 1
+            && self.state.links == 1
+            && !hostapd_any_dfs_cac(IFNAME)
+            && fs::read(&cfg).ok().as_deref() == Some(cand_clone.as_slice())
         {
+            let _ = run_cmd_status_code("wifi", &["down"]);
+            if run_cmd_status_code("wifi", &["up"]) == 0 {
+                ready = self.check_running(target, &cand_clone, &[], None);
+            }
+        }
+        if !ready || fs::read(&cfg).ok().as_deref() != Some(cand_clone.as_slice()) {
             // Never interrupt a partially restored AP pair or restart DFS CAC on timeout.
             if target == 0 && !iw_dev_info_ok(IFNAME) {
                 self.changed = false;
@@ -1223,6 +1235,63 @@ impl Wifi7Context {
             let _ = fs::rename(&res_new, &res_final);
         }
     }
+
+    /// Heal degraded MLO (`links < 2`) after partial `wifi reload` by issuing full
+    /// `wifi down && wifi up`, refusing to interrupt active DFS CAC.
+    pub fn heal_mlo(&mut self) -> Result<bool, &'static str> {
+        if !self.state.configured || !self.state.managed {
+            return Err("当前未启用受管 MLO，无需修复");
+        }
+        if has_staged_uci() {
+            return Err("请先应用或撤销其他待提交的 UCI 配置");
+        }
+        if !command_exists("iw") || !command_exists("wifi") || !command_exists("hostapd_cli") {
+            return Err("缺少无线状态或重载工具，无法执行 MLO 修复");
+        }
+        self.refresh_runtime();
+        if self.state.active && self.state.links >= 2 {
+            return Ok(false);
+        }
+        if hostapd_any_dfs_cac(IFNAME) {
+            return Err("DFS 雷达检测进行中，暂不重启无线");
+        }
+        let _ = run_cmd_status_code("wifi", &["down"]);
+        if run_cmd_status_code("wifi", &["up"]) != 0 {
+            return Err("完整重启无线失败，请检查无线配置");
+        }
+        for _ in 0..40 {
+            self.refresh_runtime();
+            if self.state.active && self.state.links >= 2 {
+                self.state.last_error.clear();
+                return Ok(true);
+            }
+            if hostapd_any_dfs_cac(IFNAME) {
+                return Err("已触发完整无线重启，5 GHz 正在进行 DFS 雷达检测");
+            }
+            poll_sleep_tick();
+        }
+        Err("完整重启无线后仍未恢复双链路，请检查射频信道与带宽配置")
+    }
+}
+
+fn hostapd_any_dfs_cac(ifname: &str) -> bool {
+    let mut got_any_status = false;
+    for link_id in ["0", "1"] {
+        if let Some(status) = run_cmd_stdout("hostapd_cli", &["-i", ifname, "-l", link_id, "status"])
+        {
+            got_any_status = true;
+            if status.lines().any(|l| {
+                matches!(
+                    l,
+                    "state=DFS" | "state=COUNTRY_UPDATE" | "state=HT_SCAN" | "cac_time_left_seconds=1"
+                ) || (l.starts_with("cac_time_left_seconds=") && l != "cac_time_left_seconds=0")
+            }) {
+                return true;
+            }
+        }
+    }
+    // Fail closed if hostapd_cli could not query either link (e.g. hostapd busy/restarting).
+    !got_any_status
 }
 
 fn lowlat_settings(sec: &UciOrderedSection) -> Option<(u16, bool)> {
@@ -2538,5 +2607,120 @@ exit 1
         ctx_foreign.prepare();
         assert!(!ctx_foreign.state.managed);
         assert!(!ctx_foreign.state.supported);
+    }
+
+    #[test]
+    fn heal_mlo_handles_healthy_dfs_cac_and_single_link_recovery() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnvGuard::new("zte-wifi7-heal.");
+        env.install_mock_bins();
+
+        let mlo_cfg = format!(
+            "config wifi-device 'radio0'\n\
+             \toption type 'mac80211'\n\
+             \toption path 'test/phy'\n\
+             \toption band '2g'\n\
+             \toption radio '0'\n\
+             \toption htmode 'EHT20'\n\n\
+             config wifi-device 'radio1'\n\
+             \toption type 'mac80211'\n\
+             \toption path 'test/phy'\n\
+             \toption band '5g'\n\
+             \toption radio '1'\n\
+             \toption htmode 'EHT80'\n\
+             \toption channel '149'\n\n\
+             config wifi-iface '{SECTION}'\n\
+             \tlist device 'radio0'\n\
+             \tlist device 'radio1'\n\
+             \toption mode 'ap'\n\
+             \toption network 'lan'\n\
+             \toption ifname 'zte-mld0'\n\
+             \toption mlo '1'\n\
+             \toption ssid 'ParityHome'\n\
+             \toption zte_owner '{OWNER}'\n"
+        );
+        env.write("etc/config/wireless", &mlo_cfg, false);
+        env.write("var/run/hostapd/phy0-ap0", "", false);
+
+        let wifi_log = env.root.join("wifi.log");
+        let links_file = env.root.join("mlo_links");
+        let cac_file = env.root.join("dfs_cac");
+        env.write(
+            "iw",
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"dev\" ] && [ \"$2\" = \"zte-mld0\" ] && [ \"$3\" = \"info\" ]; then\n\
+                   n=$(cat \"{}\" 2>/dev/null || echo 2)\n\
+                   echo \"Interface zte-mld0\"\n\
+                   echo \"    type AP\"\n\
+                   echo \"    MLD with links:\"\n\
+                   echo \"     - link ID  0 link addr omitted\"\n\
+                   echo \"       channel 1 (2412 MHz), width: 20 MHz\"\n\
+                   if [ \"$n\" = \"2\" ]; then\n\
+                     echo \"     - link ID  1 link addr omitted\"\n\
+                     echo \"       channel 149 (5745 MHz), width: 80 MHz\"\n\
+                   fi\n\
+                   exit 0\n\
+                 fi\n\
+                 [ \"$1\" = \"dev\" ] && exit 0\n\
+                 exit 1\n",
+                links_file.display()
+            ),
+            true,
+        );
+        env.write(
+            "hostapd_cli",
+            &format!(
+                "#!/bin/sh\n\
+                 if [ -f \"{}\" ]; then\n\
+                   echo \"state=DFS\"\n\
+                   echo \"cac_time_left_seconds=42\"\n\
+                 else\n\
+                   echo \"state=ENABLED\"\n\
+                 fi\n",
+                cac_file.display()
+            ),
+            true,
+        );
+        env.write(
+            "wifi",
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 if [ \"$1\" = \"up\" ]; then\n\
+                   printf '2\\n' > \"{}\"\n\
+                 fi\n\
+                 exit 0\n",
+                wifi_log.display(),
+                links_file.display()
+            ),
+            true,
+        );
+
+        // 1. Healthy 2-link MLO: no-op, wifi never called.
+        fs::write(&links_file, "2\n").unwrap();
+        let mut ctx = Wifi7Context::new();
+        ctx.prepare();
+        assert_eq!(ctx.heal_mlo(), Ok(false));
+        assert!(ctx.state.active && ctx.state.links == 2);
+        assert!(!wifi_log.exists(), "healthy MLO must not trigger wifi down/up");
+
+        // 2. Degraded links=1 during active DFS CAC: MUST refuse to interrupt CAC.
+        fs::write(&links_file, "1\n").unwrap();
+        fs::write(&cac_file, "1\n").unwrap();
+        let mut ctx_cac = Wifi7Context::new();
+        ctx_cac.prepare();
+        let cac_err = ctx_cac.heal_mlo().expect_err("DFS CAC must refuse heal");
+        assert!(cac_err.contains("DFS"), "unexpected error: {cac_err}");
+        assert!(!wifi_log.exists(), "DFS CAC must not be interrupted");
+        let _ = fs::remove_file(&cac_file);
+
+        // 3. Degraded links=1 outside DFS CAC: executes full wifi down && wifi up -> recovers links=2.
+        let mut ctx_heal = Wifi7Context::new();
+        ctx_heal.prepare();
+        assert_eq!(ctx_heal.heal_mlo(), Ok(true));
+        assert!(ctx_heal.state.active && ctx_heal.state.links == 2);
+        let calls = fs::read_to_string(&wifi_log).unwrap();
+        assert_eq!(calls.lines().collect::<Vec<_>>(), vec!["down", "up"]);
     }
 }

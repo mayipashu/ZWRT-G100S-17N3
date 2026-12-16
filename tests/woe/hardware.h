@@ -44,7 +44,7 @@ struct zx279133_wifi_slot {
 	u32 mld_gen;
 	struct zx279133_mld_retire mld_last;
 	bool mld5_reserved, mld5_draining, mld5_pinned, used, up, is_usb, is_wan, explicit_reg;
-	bool isolate, hairpin_cpu, mc2uc;
+	bool isolate, hairpin_cpu, mc2uc, is_mesh_backhaul;
 	u32 mld5_policy;
 	bool hw_programmed;
 	u16 mld5_wcid;
@@ -62,6 +62,7 @@ struct zx279133_eth {
 	struct zx279133_wifi_ba_entry wifi_bas[ZTE_WOE_REORDER_MAX_BAIDS];
 	struct zx279133_wifi_slot wifi_slots[3];
 	unsigned long wifi_sta_slot_used[1];
+	unsigned long wifi_wcid_valid[1];
 	unsigned int wifi_roam_stale_del_ignored;
 };
 struct zte_woe_dev { bool paired_ports, pair_ready; };
@@ -107,8 +108,14 @@ static unsigned long find_first_zero_bit(unsigned long *value, unsigned long n)
 	return i;
 }
 #define set_bit(i, p) (*(p) |= 1ul << (i))
+#define __set_bit(i, p) (*(p) |= 1ul << (i))
+#define __clear_bit(i, p) (*(p) &= ~(1ul << (i)))
+#define for_each_set_bit(bit, addr, size) \
+	for ((bit) = 0; (bit) < (size); (bit)++) \
+		if ((addr)[0] & (1ul << (bit)))
 #define bitmap_empty(v, n) ((v)[0] == 0)
 #define ether_addr_equal(a, b) (!memcmp(a, b, ETH_ALEN))
+#define is_zero_ether_addr(mac) (!memcmp(mac, (u8[ETH_ALEN]){0}, ETH_ALEN))
 #define is_valid_ether_addr(mac) (!((mac)[0] & 1) && memcmp(mac, (u8[ETH_ALEN]){0}, ETH_ALEN))
 #define ether_addr_copy(d, s) memcpy(d, s, ETH_ALEN)
 #define eth_zero_addr(d) memset(d, 0, ETH_ALEN)

@@ -38,7 +38,7 @@ class VendorKernels(unittest.TestCase):
         subprocess.run([binary], check=True)
 
     def test_series_dry_run_and_lifetimes(self):
-        self.assertEqual([p[:3] for p in self.checked], ['771', '772', '773'])
+        self.assertEqual([p[:3] for p in self.checked], ['259', '749'])
         summary = region(self.api, 'static ssize_t offload_summary_show', 'static DEVICE_ATTR_RO(offload_summary)')
         self.assertIn('version=1 ready=%u generation=%llu zcam_used=%u zcam_capacity=%u', summary)
         self.assertNotIn('xa_for_each', summary)

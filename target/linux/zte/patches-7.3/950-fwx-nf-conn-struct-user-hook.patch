@@ -1,6 +1,8 @@
+diff --git a/include/net/netfilter/nf_conntrack.h b/include/net/netfilter/nf_conntrack.h
+index c998993b1..c2c58d3d8 100644
 --- a/include/net/netfilter/nf_conntrack.h
 +++ b/include/net/netfilter/nf_conntrack.h
-@@ -75,6 +75,16 @@
+@@ -75,6 +75,16 @@ struct nf_conntrack_net {
  #include <net/netfilter/ipv4/nf_conntrack_ipv4.h>
  #include <net/netfilter/ipv6/nf_conntrack_ipv6.h>
  
@@ -17,7 +19,7 @@
  struct nf_conn {
  	/* Usage count in here is 1 for hash table, 1 per skb,
  	 * plus 1 for any connection(s) we are `master' for
-@@ -125,6 +135,9 @@ struct nf_conn {
+@@ -128,6 +138,9 @@ struct nf_conn {
  	/* Extensions */
  	struct nf_ct_ext *ext;
  
@@ -26,7 +28,10 @@
 +
  	/* Storage reserved for other modules, must be the last member */
  	union nf_conntrack_proto proto;
- };
+ 
+diff --git a/include/net/netfilter/nf_fwx_user.h b/include/net/netfilter/nf_fwx_user.h
+new file mode 100644
+index 000000000..a410dacbc
 --- /dev/null
 +++ b/include/net/netfilter/nf_fwx_user.h
 @@ -0,0 +1,19 @@
@@ -49,6 +54,8 @@
 +void nf_fwx_user_conn_del(struct nf_conn *ct);
 +
 +#endif
+diff --git a/net/netfilter/nf_conntrack_core.c b/net/netfilter/nf_conntrack_core.c
+index 4da6647f5..51b9f785d 100644
 --- a/net/netfilter/nf_conntrack_core.c
 +++ b/net/netfilter/nf_conntrack_core.c
 @@ -47,6 +47,7 @@
@@ -59,7 +66,7 @@
  #include <net/netfilter/nf_nat.h>
  #include <net/netfilter/nf_nat_helper.h>
  #include <net/netns/hash.h>
-@@ -100,6 +101,56 @@
+@@ -100,6 +101,56 @@ static DEFINE_MUTEX(nf_conntrack_mutex);
  #define MAX_CHAINLEN	(80u - MIN_CHAINLEN)
  
  static struct conntrack_gc_work conntrack_gc_work;
@@ -116,7 +123,7 @@
  
  void nf_conntrack_lock(spinlock_t *lock) __acquires(lock)
  {
-@@ -1708,6 +1760,8 @@ __nf_conntrack_alloc(struct net *net,
+@@ -1708,6 +1759,8 @@ __nf_conntrack_alloc(struct net *net,
  	WRITE_ONCE(ct->timeout, 0);
  	write_pnet(&ct->ct_net, net);
  	memset_after(ct, 0, __nfct_init_offset);
@@ -125,7 +132,7 @@
  
  	nf_ct_zone_add(ct, zone);
  
-@@ -1754,6 +1808,7 @@ void nf_conntrack_free(struct nf_conn *ct)
+@@ -1754,6 +1807,7 @@ void nf_conntrack_free(struct nf_conn *ct)
  	nf_ct_timeout_put(ct);
  	rcu_read_unlock();
  
@@ -133,6 +140,8 @@
  	kfree(ct->ext);
  	kmem_cache_free(nf_conntrack_cachep, ct);
  	cnet = nf_ct_pernet(net);
+diff --git a/net/netfilter/nf_conntrack_standalone.c b/net/netfilter/nf_conntrack_standalone.c
+index f4f2d8219..a98884833 100644
 --- a/net/netfilter/nf_conntrack_standalone.c
 +++ b/net/netfilter/nf_conntrack_standalone.c
 @@ -25,6 +25,12 @@
@@ -148,7 +157,7 @@
  static bool enable_hooks __read_mostly;
  MODULE_PARM_DESC(enable_hooks, "Always enable conntrack hooks");
  module_param(enable_hooks, bool, 0000);
-@@ -344,6 +350,13 @@ static int ct_show(struct seq_file *s, void *v)
+@@ -344,6 +350,13 @@ static int ct_seq_show(struct seq_file *s, void *v)
  
  	print_tuple(s, &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple,
  		    l4proto);
@@ -162,7 +171,7 @@
  
  	ct_show_zone(s, ct, NF_CT_ZONE_DIR_ORIG);
  
-@@ -374,6 +387,10 @@ static int ct_show(struct seq_file *s, void *v)
+@@ -374,6 +387,10 @@ static int ct_seq_show(struct seq_file *s, void *v)
  #if defined(CONFIG_NF_CONNTRACK_MARK)
  	seq_printf(s, "mark=%u ", READ_ONCE(ct->mark));
  #endif

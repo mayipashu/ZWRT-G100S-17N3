@@ -14,8 +14,9 @@ use crate::npu_status::parsers::{
     awk_i64, format_mdeg, has_ws_adjacent, nft_flowtables_has_ft, parse_bridge_snapshot,
     parse_conntrack, parse_eth_telemetry, parse_flow_debug, parse_fw_bool, parse_fw_fullcone,
     parse_hostapd_status, parse_iw_inventory, parse_iw_stations, parse_kv, parse_loadavg,
-    parse_meminfo_swaps, parse_uptime, parse_wifi_telemetry, update_sysctl_tcp_cc_conf,
-    BridgeStatus, ConntrackStats, EthTelemetry, FlowDebugStats, MemStats, RadioRow, WifiTelemetry,
+    parse_mcast_debug, parse_meminfo_swaps, parse_uptime, parse_wifi_telemetry,
+    update_sysctl_tcp_cc_conf, BridgeStatus, ConntrackStats, EthTelemetry, FlowDebugStats,
+    McastOffloadStats, MemStats, RadioRow, WifiTelemetry,
 };
 use crate::uci_compat::{
     require_clean_uci_config, uci_cli_commit, uci_cli_delete_quiet, uci_cli_get_quiet,
@@ -25,6 +26,8 @@ use crate::uci_compat::{
 pub const ETH_SYS: &str = "/sys/devices/platform/soc/19000000.ethernet";
 pub const FLOW_DBG: &str = "/sys/kernel/debug/zx279133-flows-19000000.ethernet";
 pub const L2BR_DBG: &str = "/sys/kernel/debug/zx279133-l2br";
+pub const MCAST_DBG: &str = "/sys/kernel/debug/zx279133-mcast";
+pub const MCAST_PARAM: &str = "/sys/module/npu/parameters/mcast_offload";
 pub const CPU_POL: &str = "/sys/devices/system/cpu/cpufreq/policy0";
 pub const TCP_CFG: &str = "/etc/sysctl.d/95-g100s-opt.conf";
 pub const FW_INIT: &str = "/etc/init.d/firewall";
@@ -362,6 +365,7 @@ pub struct StatusSnapshot {
     pub fullcone_active: Option<bool>,
     pub eth: EthTelemetry,
     pub flows: FlowDebugStats,
+    pub mcast: McastOffloadStats,
     pub flowtable_hw: Option<bool>,
     pub conntrack: Option<ConntrackStats>,
     pub wan_ports: String,
@@ -453,9 +457,20 @@ pub fn collect_status() -> StatusSnapshot {
     let wan_ports = read_text(&format!("{ETH_SYS}/wan_ports"))
         .map(|s| collapse_whitespace(&s))
         .unwrap_or_default();
-    let flows = read_text(FLOW_DBG)
+    let mut flows = read_text(FLOW_DBG)
         .map(|s| parse_flow_debug(&s))
         .unwrap_or_default();
+    if let Some(sum) = read_text(&format!("{ETH_SYS}/offload_summary")) {
+        if let Some(u) = parse_kv(&sum, "zcam_used").and_then(|v| v.parse::<i64>().ok()) {
+            if flows.zcam_used == 0 {
+                flows.zcam_used = u;
+            }
+        }
+        if let Some(c) = parse_kv(&sum, "zcam_capacity").and_then(|v| v.parse::<u64>().ok()) {
+            flows.zcam_capacity = Some(c);
+        }
+    }
+    let mcast = parse_mcast_debug(read_text(MCAST_DBG).as_deref(), read_trimmed(MCAST_PARAM).as_deref());
     let l2br_armed = read_text(L2BR_DBG)
         .and_then(|s| parse_kv(&s, "ppu_armed").map(|v| v == "1"))
         .unwrap_or(false);
@@ -536,6 +551,7 @@ pub fn collect_status() -> StatusSnapshot {
         fullcone_active,
         eth,
         flows,
+        mcast,
         flowtable_hw,
         conntrack,
         wan_ports,

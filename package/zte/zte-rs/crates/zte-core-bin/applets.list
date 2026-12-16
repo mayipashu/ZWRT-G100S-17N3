@@ -21,6 +21,7 @@ production npu-qos zte_npu_ctl::main_npu_qos -
 production client-limits zte_npu_ctl::main_client_limits sbin
 production zx279133-wan-ports zte_npu_ctl::main_wan_ports libexec
 production cpupin zte_npu_ctl::main_cpupin sbin
+production zte-lowlat zte_npu_ctl::main_zte_lowlat sbin
 production sqm-npu-ctl zte_sqm_ctl::main_sqm_npu_ctl -
 production sqm-npu-autorate zte_sqm_engine::main_sqm_npu_autorate -
 production zte-pon-calibrate zte_sqm_engine::main_pon_calibrate -
@@ -32,6 +33,7 @@ production zte-pon-mgr zte_pon_mgr::main_zte_pon_mgr -
 production zte-npu-status zte_sqm_helpers::main_zte_npu_status -
 production zte-mru zte_sqm_helpers::main_zte_mru -
 production zte-wifi7 zte_sqm_helpers::main_zte_wifi7 -
+production zte-diag zte_sqm_helpers::main_zte_diag sbin
 production zte-fwslot zte_hw_utils::main_zte_fwslot -
 production zte-wlan-caldata zte_hw_utils::main_zte_wlan_caldata -
 production zx-sec-ctl zte_hw_utils::main_zx_sec_ctl -

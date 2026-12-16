@@ -48,6 +48,10 @@ function makeIcon(name, size) {
 			['path', { d: 'M9 16a5 5 0 0 1 6 0' }],
 			['circle', { cx: 12, cy: 19.5, r: 0.9, fill: 'currentColor', stroke: 'none' }]
 		];
+	} else if (name === 'activity') {
+		shapes = [
+			['path', { d: 'M2 12.5h4.5L10 3.5l4.5 17 3.2-8H22' }]
+		];
 	}
 	shapes.forEach(function(item) {
 		var el = document.createElementNS(ns, item[0]);
@@ -171,14 +175,56 @@ function notify(type, msg) {
 
 var NPU = '/usr/sbin/zte-npu-status';
 var SQM = '/usr/sbin/sqm-npu-ctl';
+var LOWLAT = '/usr/sbin/zte-lowlat';
+var DIAG = '/usr/sbin/zte-diag';
+var WIFI7_BIN = '/usr/sbin/zte-wifi7';
 var commitConfig = rpc.declare({ object: 'uci', method: 'commit', params: ['config'], reject: true });
+var callHostHints = rpc.declare({ object: 'luci-rpc', method: 'getHostHints', expect: { '': {} } });
+
+var AQL_MODES = {
+	auto: '自动切换（推荐 · 检测游戏流自动切低延迟）',
+	gaming: '始终低延迟（最低空口排队抖动）',
+	throughput: '始终高吞吐（适合大文件下载与测速）'
+};
+
+var AQL_SHORT_LABELS = {
+	auto: '自动',
+	gaming: '低延迟',
+	throughput: '高吞吐'
+};
+
+var VERDICT_META = {
+	optimal:               { tone: 'ok',   label: '状态良好' },
+	local_wifi_2g:         { tone: 'warn', label: '终端位于 2.4GHz' },
+	awdl_channel_mismatch: { tone: 'warn', label: '5G 信道未对齐' },
+	evening_congestion:    { tone: 'warn', label: '晚高峰拥塞' },
+	sqm_standby:           { tone: 'warn', label: '流控待机' },
+	vip_mac_mismatch:      { tone: 'err',  label: 'VIP MAC 未命中' },
+	isp_cross_province:    { tone: 'warn', label: '跨省绕路' }
+};
+
+var DIAG_ACTIONS = {
+	set_aql_auto:   { label: '切换 AQL 为自动',   cmd: LOWLAT,    args: ['set-aql', 'auto'] },
+	set_aql_gaming: { label: '切换 AQL 为低延迟', cmd: LOWLAT,    args: ['set-aql', 'gaming'] },
+	heal_mlo:       { label: '一键自愈 MLO',      cmd: WIFI7_BIN, args: ['heal'], confirm: '确认触发 MLO 链路自愈？无线连接可能短暂闪断，建议有线环境操作。' },
+	sqm_apply:      { label: '重新应用智能流控',   cmd: SQM,       args: ['apply'] }
+};
 
 function runChecked(command, args) {
 	return fs.exec(command, args).then(function(result) {
-		if (!result || result.code !== 0)
+		var isJsonHelper = command === NPU || command === LOWLAT || command === WIFI7_BIN;
+		var parsed = isJsonHelper ? parseJsonSafe(result && result.stdout, null) : null;
+		if (!result || result.code !== 0) {
+			if (parsed && typeof parsed.error === 'string' && parsed.error)
+				throw new Error(parsed.error);
 			throw new Error(args[0] + ' 执行失败，请检查权限和系统日志。');
-		if (command === NPU && (parseJsonSafe(result.stdout, null) || {}).ok !== true)
-			throw new Error(args[0] + ' 未返回成功确认。');
+		}
+		if (isJsonHelper) {
+			if (!parsed || parsed.ok !== true)
+				throw new Error((parsed && typeof parsed.error === 'string' && parsed.error) || (args[0] + ' 未返回成功确认。'));
+			return parsed;
+		}
+		return result;
 	});
 }
 
@@ -196,6 +242,84 @@ function fetchSqmStatus() {
 			data.qos_available !== false && data.classifier_available !== false &&
 			data.config && Array.isArray(data.queues) ? data : {};
 	}).catch(function() { return {}; });
+}
+
+function fetchLowlatStatus() {
+	return fs.exec(LOWLAT, ['status']).then(function(result) {
+		if (!result || result.code !== 0)
+			return {};
+		var data = parseJsonSafe(result.stdout, null);
+		return data && data.ok === true && typeof data.aql_mode === 'string' ? data : {};
+	}).catch(function() { return {}; });
+}
+
+function fetchDiagStatus() {
+	return fs.exec(DIAG, ['status']).then(function(result) {
+		if (!result || result.code !== 0)
+			return null;
+		var data = parseJsonSafe(result.stdout, null);
+		return data && data.ok === true ? data : null;
+	}).catch(function() { return null; });
+}
+
+function fetchHostHintsSafe() {
+	if (typeof callHostHints !== 'function')
+		return Promise.resolve({});
+	return Promise.resolve().then(function() {
+		return callHostHints();
+	}).then(function(res) {
+		return (res && typeof res === 'object') ? res : {};
+	}).catch(function() { return {}; });
+}
+
+function fmtNum(val, digits) {
+	if (val == null || !isFinite(Number(val)))
+		return '--';
+	return Number(val).toFixed(digits != null ? digits : 1);
+}
+
+function fmtProbeLine(probe) {
+	if (!probe || typeof probe !== 'object' || probe.ok !== true)
+		return '未探测 / 不可达';
+	var parts = [];
+	if (probe.p50_ms != null && isFinite(Number(probe.p50_ms)))
+		parts.push('P50 ' + Number(probe.p50_ms).toFixed(1) + ' ms');
+	if (probe.p95_ms != null && isFinite(Number(probe.p95_ms)))
+		parts.push('P95 ' + Number(probe.p95_ms).toFixed(1) + ' ms');
+	if (probe.loss_pct != null && isFinite(Number(probe.loss_pct)))
+		parts.push('丢包 ' + Number(probe.loss_pct).toFixed(1) + '%');
+	return parts.length ? parts.join(' · ') : '正常';
+}
+
+function findMacPolicyRule(sqmData, sid, hostname, mac) {
+	var mp = sqmData && sqmData.mac_policy;
+	var rules = (mp && Array.isArray(mp.rules)) ? mp.rules : [];
+	var i, r;
+	for (i = 0; i < rules.length; i++) {
+		r = rules[i];
+		if (r && r.uci_id && sid && r.uci_id === sid)
+			return r;
+	}
+	var hostLo = String(hostname || '').trim().toLowerCase();
+	var macLo = String(mac || '').trim().toLowerCase();
+	for (i = 0; i < rules.length; i++) {
+		r = rules[i];
+		if (!r) continue;
+		if (hostLo && r.hostname && String(r.hostname).trim().toLowerCase() === hostLo)
+			return r;
+		if (macLo && r.mac && String(r.mac).trim().toLowerCase() === macLo)
+			return r;
+	}
+	return null;
+}
+
+function shortenMac(mac) {
+	var s = String(mac || '').trim();
+	if (!s) return '';
+	var parts = s.split(':');
+	if (parts.length === 6)
+		return parts[0] + ':' + parts[1] + ':..:' + parts[4] + ':' + parts[5];
+	return s;
 }
 
 var WIFI7 = {
@@ -258,10 +382,19 @@ return view.extend({
 	npuData: null,
 	sqmData: null,
 	wifi7Data: null,
+	lowlatData: null,
+	diagData: null,
+	hostHints: null,
 	formMap: null,
+	formStatus: null,
+	formLowlat: null,
 	pendingSys: null,
 	sqmNeedsApply: false,
 	sqmRetryContainer: null,
+	diagContainer: null,
+	diagRunning: false,
+	diagActionBusy: '',
+	diagError: '',
 
 	load: function() {
 		ensureCss();
@@ -269,14 +402,20 @@ return view.extend({
 			uci.load('sqm-npu'),
 			fetchNpuStatus(),
 			fetchWifi7(),
-			fetchSqmStatus()
+			fetchSqmStatus(),
+			fetchLowlatStatus(),
+			fetchDiagStatus(),
+			fetchHostHintsSafe()
 		]).then(function(res) {
 			if (!uci.get('sqm-npu', 'wan'))
 				uci.add('sqm-npu', 'wan', 'wan');
 			return {
 				npu: res[1] || {},
 				wifi7: res[2],
-				sqm: res[3] || {}
+				sqm: res[3] || {},
+				lowlat: res[4] || {},
+				diag: res[5] || null,
+				hostHints: res[6] || {}
 			};
 		});
 	},
@@ -304,13 +443,14 @@ return view.extend({
 	},
 
 	retrySqmApply: function() {
-		if (this.applying || this.wifi7Busy) {
+		if (this.applying || this.wifi7Busy || this.diagRunning || this.diagActionBusy) {
 			notify('warning', '另一项设置正在应用，请稍后再试。');
 			return Promise.resolve();
 		}
 		var self = this;
 		self.applying = true;
 		self.renderSqmRetryBanner();
+		self.renderDiagCard();
 		return Promise.resolve().then(function() {
 			return runChecked(SQM, ['apply']);
 		}).then(function() {
@@ -330,6 +470,7 @@ return view.extend({
 		}).finally(function() {
 			self.applying = false;
 			self.renderSqmRetryBanner();
+			self.renderDiagCard();
 			if (ui.changes && typeof ui.changes.init === 'function')
 				return ui.changes.init();
 		});
@@ -337,7 +478,7 @@ return view.extend({
 
 	canSwitchWifi7: function(key) {
 		var state = this.wifi7Data[key] || {};
-		if (this.wifi7Busy || this.applying || this.formMap.readonly || !L.hasViewPermission() ||
+		if (this.wifi7Busy || this.applying || this.diagRunning || this.diagActionBusy || this.formMap.readonly || !L.hasViewPermission() ||
 		    typeof state.configured !== 'boolean') return false;
 		if (key === 'mlo') {
 			if (state.pending) return false;
@@ -475,6 +616,8 @@ return view.extend({
 			return new Promise(function(resolve) { window.setTimeout(resolve, 2000); }).then(readBack);
 		}
 		function readBack() {
+			if (key === 'mlo' && typeof document !== 'undefined' && document.hidden)
+				return pollAgain();
 			return wifi7Request(key).then(function(state) {
 				if (key === 'mlo' && state.pending) return pollAgain();
 				if (key === 'mlo' && state.last_error) throw new Error(state.last_error);
@@ -503,12 +646,334 @@ return view.extend({
 	refreshStatus: function() {
 		var self = this;
 		var seq = self.statusSeq = (self.statusSeq || 0) + 1;
-		return Promise.all([fetchNpuStatus(), fetchSqmStatus()]).then(function(r) {
+		return Promise.all([fetchNpuStatus(), fetchSqmStatus(), fetchLowlatStatus()]).then(function(r) {
 			if (seq !== self.statusSeq) return;
 			self.npuData = r[0];
 			self.sqmData = r[1];
+			self.lowlatData = r[2] || {};
 			if (self.autorateStandbyEl) self.updateAutorateStandbyBanner();
 		});
+	},
+
+	renderDiagCard: function() {
+		if (this.diagContainer)
+			dom.content(this.diagContainer, this.buildDiagCard());
+	},
+
+	runLatencyDiag: function() {
+		if (!L.hasViewPermission()) {
+			notify('warning', '当前账号无权执行全链路延迟体检。');
+			return Promise.resolve();
+		}
+		if (this.diagRunning || this.diagActionBusy || this.applying || this.wifi7Busy) {
+			notify('warning', '另一项诊断或配置操作正在进行，请稍后再试。');
+			return Promise.resolve();
+		}
+		var self = this;
+		self.diagRunning = true;
+		self.diagError = '';
+		self.renderDiagCard();
+		return fs.exec(DIAG, ['run']).then(function(result) {
+			var parsed = parseJsonSafe(result && result.stdout, null);
+			if (!result || result.code !== 0 || !parsed || parsed.ok !== true)
+				throw new Error((parsed && typeof parsed.error === 'string' && parsed.error) || '全链路延迟体检执行失败，请检查助手权限或系统日志。');
+			self.diagData = parsed;
+			self.diagError = '';
+		}).catch(function(err) {
+			self.diagError = (err && err.message) ? err.message : String(err);
+		}).finally(function() {
+			self.diagRunning = false;
+			self.renderDiagCard();
+		});
+	},
+
+	runDiagAction: function(actionId) {
+		var spec = Object.prototype.hasOwnProperty.call(DIAG_ACTIONS, actionId) ? DIAG_ACTIONS[actionId] : null;
+		if (!spec)
+			return Promise.resolve();
+		if (!L.hasViewPermission() || (this.formMap && this.formMap.readonly)) {
+			notify('warning', '当前账号仅具备只读权限，无法执行快捷修复。');
+			return Promise.resolve();
+		}
+		if (this.diagRunning || this.diagActionBusy || this.applying || this.wifi7Busy) {
+			notify('warning', '另一项操作正在进行，请稍后再试。');
+			return Promise.resolve();
+		}
+		if (spec.confirm && typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(spec.confirm))
+			return Promise.resolve();
+
+		var self = this;
+		self.diagActionBusy = actionId;
+		self.renderDiagCard();
+		return runChecked(spec.cmd, spec.args).then(function() {
+			var refreshes = [self.refreshStatus()];
+			if (actionId === 'heal_mlo')
+				refreshes.push(self.refreshWifi7());
+			return Promise.all(refreshes);
+		}).then(function() {
+			if (actionId === 'set_aql_auto' || actionId === 'set_aql_gaming') {
+				var expectedMode = spec.args[1];
+				if (!self.lowlatData || self.lowlatData.ok !== true || self.lowlatData.aql_mode !== expectedMode)
+					throw new Error('空口低延迟模式回读与请求不符，请刷新后检查。');
+				self.formLowlat = self.lowlatData;
+			} else if (actionId === 'sqm_apply') {
+				try {
+					checkSqm(self.sqmData);
+					self.sqmNeedsApply = false;
+				} catch (e) {
+					self.sqmNeedsApply = true;
+					self.renderSqmRetryBanner();
+					throw e;
+				}
+				self.renderSqmRetryBanner();
+			} else if (actionId === 'heal_mlo') {
+				var mloState = (self.wifi7Data && self.wifi7Data.mlo) || {};
+				if (mloState.last_error)
+					throw new Error(mloState.last_error);
+				if (mloState.active !== true)
+					throw new Error('MLO 链路状态尚未确认就绪，请稍后刷新检查。');
+			}
+			notify('info', '已执行「' + spec.label + '」并核对状态，建议再次点击体检复核链路指标。');
+		}).catch(function(err) {
+			notify('error', spec.label + ' 未完成：' + ((err && err.message) ? err.message : String(err)));
+		}).finally(function() {
+			self.diagActionBusy = '';
+			self.renderDiagCard();
+		});
+	},
+
+	buildDiagCard: function() {
+		var self = this;
+		var d = this.diagData;
+		var hasResult = !!(d && d.ok === true && d.has_result === true);
+		var canRun = L.hasViewPermission() && !this.diagRunning && !this.diagActionBusy && !this.applying && !this.wifi7Busy;
+		var verdictInfo = hasResult && d.verdict && VERDICT_META[d.verdict]
+			? VERDICT_META[d.verdict]
+			: { tone: 'info', label: '已完成' };
+
+		var headLeft = [
+			E('h3', { 'class': 'zont-card-title' }, [
+				makeIcon('activity', 18),
+				E('span', {}, '全链路延迟体检')
+			])
+		];
+		if (hasResult) {
+			headLeft.push(E('span', {
+				'class': 'zont-pill is-sm is-' + verdictInfo.tone,
+				'style': 'align-self:flex-start;margin-top:4px;'
+			}, [
+				E('span', { 'class': 'zont-dot', 'aria-hidden': 'true' }),
+				E('span', {}, [document.createTextNode(d.verdict_zh || verdictInfo.label)])
+			]));
+		}
+
+		var body = [
+			E('div', { 'class': 'zont-card-head' }, [
+				E('div', { 'class': 'zont-card-head-left' }, headLeft),
+				E('div', { 'class': 'zont-card-head-right' }, [
+					E('button', {
+						'type': 'button',
+						'class': 'zont-pill-cta is-dark',
+						'disabled': canRun ? null : 'disabled',
+						'click': ui.createHandlerFn(self, 'runLatencyDiag')
+					}, this.diagRunning ? '体检中（约 5 秒）…' : (hasResult ? '重新 5 秒体检' : '开始 5 秒体检'))
+				])
+			])
+		];
+
+		if (this.diagRunning) {
+			body.push(E('div', {
+				'class': 'alert-message',
+				'style': 'margin-bottom:12px;border-radius:12px;'
+			}, '正在探测本地无线、光猫光路与运营商骨干延迟（约 5 秒），请稍候…'));
+		} else if (this.diagError) {
+			body.push(E('div', {
+				'class': 'alert-message error',
+				'style': 'margin-bottom:12px;border-radius:12px;'
+			}, [document.createTextNode(this.diagError)]));
+		}
+
+		if (!hasResult) {
+			body.push(E('p', { 'class': 'zont-card-sub', 'style': 'margin-bottom:0;' },
+				'点击右侧按钮即可在 5 秒内完成「本地无线 → 光猫光路 → 运营商骨干」三段定位，快速排查 2.4G 误连、5G 信道冲突、晚高峰拥塞或随机 MAC 导致 VIP 未命中等问题。'));
+			return E('div', { 'class': 'zont-card' }, body);
+		}
+
+		var elapsedStr = (d.elapsed_ms != null && isFinite(Number(d.elapsed_ms)))
+			? ('耗时 ' + (Number(d.elapsed_ms) / 1000).toFixed(2) + ' 秒')
+			: '';
+		var tsStr = '';
+		if (d.timestamp != null && isFinite(Number(d.timestamp)) && Number(d.timestamp) > 0) {
+			try {
+				tsStr = new Date(Number(d.timestamp) * 1000).toLocaleTimeString();
+			} catch (e) {}
+		}
+		var metaParts = [];
+		if (elapsedStr) metaParts.push(elapsedStr);
+		if (tsStr) metaParts.push('采样于 ' + tsStr);
+
+		var summaryClass = verdictInfo.tone === 'err' ? 'alert-message error'
+			: (verdictInfo.tone === 'warn' ? 'alert-message warning' : 'zont-context-bar');
+		body.push(E('div', {
+			'class': summaryClass,
+			'style': 'display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;margin-bottom:14px;'
+		}, [
+			E('div', { 'style': 'min-width:0;' }, [
+				E('strong', {}, [document.createTextNode(d.verdict_zh || verdictInfo.label)]),
+				d.summary_zh ? E('span', { 'style': 'margin-left:8px;' }, [document.createTextNode(d.summary_zh)]) : ''
+			]),
+			metaParts.length ? E('span', { 'class': 'zont-mono zont-muted', 'style': 'font-size:12px;' }, [document.createTextNode(metaParts.join(' · '))]) : ''
+		]));
+
+		function kvRow(k, v) {
+			return E('div', { 'class': 'zont-kv-row' }, [
+				E('span', { 'class': 'zont-kv-k' }, k),
+				E('span', { 'class': 'zont-kv-v zont-mono' }, [document.createTextNode(String(v))])
+			]);
+		}
+
+		var wf = d.wifi || {};
+		var pon = d.pon || null;
+		var ns = d.npu_sqm || {};
+		var pr = d.probes || {};
+
+		var chText = wf.radio5g_channel != null
+			? ('CH ' + wf.radio5g_channel + (wf.radio5g_width_mhz ? (' · ' + wf.radio5g_width_mhz + ' MHz') : ''))
+			: '--';
+		var awdlText = wf.awdl_aligned === true ? '已对齐 (推荐)' : (wf.awdl_aligned === false ? '未对齐 (建议 CH 149)' : '--');
+		var rfBusyText = (wf.radio5g_busy_pct != null ? (fmtNum(wf.radio5g_busy_pct, 1) + '%') : '--') +
+			' / ' + (wf.radio5g_noise_dbm != null ? (wf.radio5g_noise_dbm + ' dBm') : '--');
+		var mloDiagText = wf.mlo_configured === true
+			? (wf.mlo_active === true ? ('运行中 · ' + (wf.mlo_links != null ? wf.mlo_links : 2) + ' 链路') : '已配置 · 链路异常')
+			: (wf.mlo_configured === false ? '未启用' : '--');
+		var aqlDiagText = (AQL_SHORT_LABELS[wf.aql_mode] || wf.aql_mode || '--') +
+			(wf.aql_effective ? ('（当前：' + (AQL_SHORT_LABELS[wf.aql_effective] || wf.aql_effective) + '）') : '');
+
+		var wifiRows = [
+			kvRow('5G 信道 / 频宽', chText),
+			kvRow('苹果 AWDL 对齐', awdlText),
+			kvRow('信道繁忙 / 底噪', rfBusyText),
+			kvRow('MLO 多链路', mloDiagText),
+			kvRow('空口 AQL 模式', aqlDiagText)
+		];
+
+		var gwRows = [];
+		if (pon && typeof pon === 'object') {
+			var ponStateStr = pon.state ? String(pon.state) : (pon.online === true ? '在线' : '离线');
+			var ponRxStr = pon.rx_dbm != null && isFinite(Number(pon.rx_dbm)) ? (Number(pon.rx_dbm).toFixed(2) + ' dBm') : '--';
+			gwRows.push(kvRow('光路状态 / 收光', (pon.mode ? (String(pon.mode) + ' · ') : '') + ponStateStr + ' · ' + ponRxStr));
+		}
+		gwRows.push(kvRow('网关首跳 RTT', fmtProbeLine(pr.pppoe_gw)));
+		var sqmDiagText = ns.sqm_enabled === true
+			? (ns.sqm_active === true ? ('已激活' + (ns.autorate_active === true ? ' · 动态调速运行' : '')) : '已启用 · 待机')
+			: (ns.sqm_enabled === false ? '未启用' : '--');
+		gwRows.push(kvRow('智能流控 (SQM)', sqmDiagText));
+		var natDiagText = (Number(ns.fullcone) === 2 ? 'FullCone v2' : (Number(ns.fullcone) >= 1 ? 'FullCone' : '标准 NAT')) +
+			(ns.udp_hw_offload_pct != null ? (' · UDP 硬件 ' + fmtNum(ns.udp_hw_offload_pct, 1) + '%') : '');
+		gwRows.push(kvRow('NAT / UDP 卸载', natDiagText));
+		var vipDiagText = (ns.vip_rules != null ? (ns.vip_rules + ' 条规则') : '--') +
+			(ns.vip_hits != null ? (' · 命中 ' + ns.vip_hits) : '') +
+			(Number(ns.vip_mac_mismatch) > 0 ? (' · ' + ns.vip_mac_mismatch + ' 条未匹配') : '');
+		gwRows.push(kvRow('VIP 追随与命中', vipDiagText));
+
+		var ispRows = [
+			kvRow('阿里 DNS (223.5.5.5)', fmtProbeLine(pr.dns_ali)),
+			kvRow('腾讯 DNS (119.29.29.29)', fmtProbeLine(pr.dns_dnspod)),
+			kvRow('游戏 UDP 探针', (pr.game_udp && pr.game_udp.ok === true)
+				? ((pr.game_udp.target ? (String(pr.game_udp.target) + ' · ') : '') + fmtProbeLine(pr.game_udp))
+				: '当前无活跃游戏流，已跳过')
+		];
+
+		body.push(E('div', { 'class': 'zont-grid-3', 'style': 'margin-bottom:14px;' }, [
+			E('div', { 'class': 'zont-fact' }, [
+				E('div', { 'class': 'zont-fact-label', 'style': 'margin-bottom:8px;' }, '① 本地无线'),
+				E('div', { 'class': 'zont-kv-list' }, wifiRows)
+			]),
+			E('div', { 'class': 'zont-fact' }, [
+				E('div', { 'class': 'zont-fact-label', 'style': 'margin-bottom:8px;' }, '② 光猫光路与加速'),
+				E('div', { 'class': 'zont-kv-list' }, gwRows)
+			]),
+			E('div', { 'class': 'zont-fact' }, [
+				E('div', { 'class': 'zont-fact-label', 'style': 'margin-bottom:8px;' }, '③ 运营商骨干'),
+				E('div', { 'class': 'zont-kv-list' }, ispRows)
+			])
+		]));
+
+		var suggestions = Array.isArray(d.suggestions) ? d.suggestions : [];
+		if (suggestions.length > 0) {
+			var canAct = L.hasViewPermission() && !(this.formMap && this.formMap.readonly) &&
+				!this.diagRunning && !this.diagActionBusy && !this.applying && !this.wifi7Busy;
+			body.push(E('div', { 'class': 'zont-action-list', 'style': 'margin-bottom:12px;' }, suggestions.map(function(sg) {
+				var sev = sg && sg.severity === 'err' ? 'err' : (sg && sg.severity === 'warn' ? 'warn' : 'info');
+				var actId = sg && typeof sg.action === 'string' ? sg.action : 'manual';
+				var actSpec = Object.prototype.hasOwnProperty.call(DIAG_ACTIONS, actId) ? DIAG_ACTIONS[actId] : null;
+				var rightEl;
+				if (actSpec) {
+					rightEl = E('button', {
+						'type': 'button',
+						'class': 'zont-btn-outline',
+						'disabled': canAct ? null : 'disabled',
+						'click': function() { return self.runDiagAction(actId); }
+					}, self.diagActionBusy === actId ? '执行中…' : actSpec.label);
+				} else {
+					rightEl = E('span', { 'class': 'zont-pill is-sm' }, '建议手动调整');
+				}
+				return E('div', { 'class': 'zont-action-item' }, [
+					E('div', {}, [
+						E('div', { 'class': 'zont-action-title', 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;' }, [
+							E('span', { 'class': 'zont-pill is-sm is-' + sev }, sev === 'err' ? '异常' : (sev === 'warn' ? '建议' : '提示')),
+							E('span', {}, [document.createTextNode((sg && sg.title_zh) || '优化建议')])
+						]),
+						sg && sg.detail_zh ? E('div', { 'class': 'zont-action-desc' }, [document.createTextNode(sg.detail_zh)]) : ''
+					]),
+					rightEl
+				]);
+			})));
+		}
+
+		var clients = Array.isArray(wf.clients) ? wf.clients : [];
+		if (clients.length > 0) {
+			var rows = clients.map(function(c) {
+				var band = String((c && c.band) || '').toLowerCase();
+				var bandCls = band === '5g' ? 'is-ok' : (band === 'mlo' ? 'is-info' : (band === '2g' || band === '2.4g' ? 'is-warn' : ''));
+				var bandLabel = band === '5g' ? '5 GHz' : (band === 'mlo' ? 'MLO' : (band === '2g' || band === '2.4g' ? '2.4 GHz' : (band || '--')));
+				var name = (c && c.hostname) ? String(c.hostname) : ((c && c.ip) ? String(c.ip) : '未知终端');
+				var subMeta = [(c && c.ip) || '', (c && c.mac_suffix) || ''].filter(Boolean).join(' · ');
+				return E('tr', {}, [
+					E('td', {}, [
+						E('div', { 'style': 'font-weight:560;' }, [document.createTextNode(name)]),
+						subMeta ? E('div', { 'class': 'zont-mono zont-muted', 'style': 'font-size:11.5px;' }, [document.createTextNode(subMeta)]) : ''
+					]),
+					E('td', {}, [E('span', { 'class': 'zont-pill is-sm ' + bandCls }, bandLabel)]),
+					E('td', { 'class': 'zont-mono' }, (c && c.rssi_dbm != null) ? (c.rssi_dbm + ' dBm') : '--'),
+					E('td', { 'class': 'zont-mono' }, fmtNum(c && c.tx_mbps, 0) + ' / ' + fmtNum(c && c.rx_mbps, 0) + ' Mbps'),
+					E('td', { 'class': 'zont-mono' }, (c && c.pm_rate_per_s != null) ? (fmtNum(c.pm_rate_per_s, 1) + ' /s') : '--'),
+					E('td', { 'class': 'zont-mono' }, (c && c.hw_offload_pct != null) ? (fmtNum(c.hw_offload_pct, 1) + '%') : '--')
+				]);
+			});
+			body.push(E('details', { 'class': 'zont-drawer' }, [
+				E('summary', {}, '无线终端链路明细（' + clients.length + ' 台）'),
+				E('div', { 'class': 'zont-drawer-body', 'style': 'padding:12px 16px;' }, [
+					E('div', { 'class': 'zont-table-wrap' }, [
+						E('table', { 'class': 'zont-table' }, [
+							E('thead', {}, [
+								E('tr', {}, [
+									E('th', {}, '终端'),
+									E('th', {}, '频段'),
+									E('th', {}, '信号'),
+									E('th', {}, '协商速率 (TX/RX)'),
+									E('th', {}, '节能切换'),
+									E('th', {}, '硬件卸载')
+								])
+							]),
+							E('tbody', {}, rows)
+						])
+					])
+				])
+			]));
+		}
+
+		return E('div', { 'class': 'zont-card' }, body);
 	},
 
 	render: function(data) {
@@ -516,6 +981,9 @@ return view.extend({
 		this.npuData = (data && data.npu) || {};
 		this.sqmData = (data && data.sqm) || {};
 		this.wifi7Data = (data && data.wifi7) || {};
+		this.lowlatData = (data && data.lowlat) || {};
+		this.diagData = (data && data.diag) || null;
+		this.hostHints = (data && data.hostHints) || {};
 		this.pendingSys = {};
 		this.sqmNeedsApply = false;
 		if (this.sqmData && this.sqmData.available === true) {
@@ -527,9 +995,11 @@ return view.extend({
 		}
 		// Keep a clean baseline of loaded system settings for unsaved edit diffs.
 		this.formStatus = this.npuData;
+		this.formLowlat = this.lowlatData;
 
 		var off = this.npuData.offload || {};
 		var sys = this.npuData.system || {};
+		var lowlat = this.lowlatData || {};
 
 		var m = new form.Map('sqm-npu', '硬件加速', '');
 		this.formMap = m;
@@ -669,6 +1139,46 @@ return view.extend({
 			};
 			cpuMaxOpt.write = function(sid, value) { self.pendingSys.cpu_max = value; };
 			cpuMaxOpt.remove = function() {};
+		}
+
+		if (lowlat.ok === true && Object.prototype.hasOwnProperty.call(AQL_MODES, lowlat.aql_mode)) {
+			var aqlDescParts = ['自动模式可在检测到游戏低延迟流时收紧空口排队上限，空闲或大流量下载时切回高吞吐（2 秒进入 / 20 秒退出防抖）。'];
+			if (lowlat.aql_effective) {
+				aqlDescParts.push('当前生效：' + (AQL_SHORT_LABELS[lowlat.aql_effective] || lowlat.aql_effective) +
+					(lowlat.active_game_flows != null ? (' · 活跃游戏流 ' + lowlat.active_game_flows + ' 条') : '') + '。');
+			}
+			o = s.taboption('accel', form.ListValue, '_lowlat_aql_mode', '无线空口低延迟模式 (AQL)', aqlDescParts.join(' '));
+			Object.keys(AQL_MODES).forEach(function(k) { o.value(k, AQL_MODES[k]); });
+			o.default = 'auto';
+			o.rmempty = false;
+			o.cfgvalue = function() {
+				var cur = self.formLowlat || {};
+				return Object.prototype.hasOwnProperty.call(AQL_MODES, cur.aql_mode) ? cur.aql_mode : 'auto';
+			};
+			o.write = function(sid, value) {
+				if (value !== this.cfgvalue(sid))
+					self.pendingSys.aql_mode = value;
+			};
+			o.remove = function() {};
+		}
+
+		if (off.zcam_capacity != null || off.mcast_offload != null) {
+			o = s.taboption('accel', form.DummyValue, '_npu_zfp4_info', '硬件数据面引擎');
+			o.renderWidget = function() {
+				var curOff = (self.npuData && self.npuData.offload) || off;
+				var chips = [];
+				if (curOff.zcam_capacity != null && Number(curOff.zcam_capacity) > 0) {
+					var used = (curOff.zcam_used != null && Number(curOff.zcam_used) >= 0) ? String(curOff.zcam_used) : '--';
+					chips.push(E('span', { 'class': 'zont-pill is-sm is-info' }, '硬件流表容量 ' + used + ' / ' + curOff.zcam_capacity));
+				}
+				if (typeof curOff.mcast_offload === 'boolean') {
+					var mText = curOff.mcast_offload
+						? ('原生组播卸载 已开启' + (curOff.mcast_active_groups != null ? (' · ' + curOff.mcast_active_groups + ' 组') : ''))
+						: '原生组播卸载 未开启';
+					chips.push(E('span', { 'class': 'zont-pill is-sm ' + (curOff.mcast_offload ? 'is-ok' : '') }, mText));
+				}
+				return E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:8px;padding:6px 0;' }, chips);
+			};
 		}
 
 		/* =====================================================================
@@ -879,6 +1389,132 @@ return view.extend({
 		o.datatype = 'range(1,365)';
 		o.placeholder = '30';
 
+		/* =====================================================================
+		 * Section 2: 终端 VIP 优先策略（支持按 DHCP 主机名自动追随随机 MAC）
+		 * ===================================================================== */
+		if (form.TableSection) {
+			var vipSec = m.section(form.TableSection, 'mac_policy', '终端 VIP 优先策略（支持主机名自动追随）',
+				'填写 DHCP 主机名（如 iPad、iPhone）后，系统每 2 秒自动同步最新租约 MAC，开启私有无线地址也能持续命中 VIP 硬件队列；也可填写静态 MAC 作为兜底。');
+			vipSec.anonymous = true;
+			vipSec.addremove = true;
+			vipSec.addbtntitle = '新增终端策略';
+
+			var vo = vipSec.option(form.Flag, 'enabled', '启用');
+			vo.default = '1';
+			vo.rmempty = false;
+
+			vo = vipSec.option(form.Value, 'name', '备注');
+			vo.placeholder = '如：游戏 iPad';
+			vo.rmempty = true;
+
+			var hostOpt, macOpt;
+			hostOpt = vipSec.option(form.Value, 'hostname', '主机名（自动追随）');
+			hostOpt.placeholder = '如：iPad';
+			hostOpt.rmempty = true;
+
+			macOpt = vipSec.option(form.Value, 'mac', '静态 MAC（兜底）');
+			macOpt.placeholder = '留空则仅按主机名';
+			macOpt.rmempty = true;
+
+			var seenHosts = Object.create(null);
+			var hints = this.hostHints || {};
+			Object.keys(hints).forEach(function(macKey) {
+				var info = hints[macKey] || {};
+				var hname = String(info.name || '').trim();
+				var ip = (Array.isArray(info.ipaddrs) && info.ipaddrs[0]) ? String(info.ipaddrs[0]) : '';
+				if (hname && !seenHosts[hname.toLowerCase()]) {
+					seenHosts[hname.toLowerCase()] = true;
+					hostOpt.value(hname, ip ? (hname + ' (' + ip + ')') : hname);
+				}
+				if (/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(macKey)) {
+					var macLower = macKey.toLowerCase();
+					macOpt.value(macLower, hname ? (macLower + ' (' + hname + ')') : macLower);
+				}
+			});
+
+			hostOpt.validate = function(sid, value) {
+				var h = String(value || '').trim();
+				var mVal = String((macOpt && typeof macOpt.formvalue === 'function' ? macOpt.formvalue(sid) : '') || uci.get('sqm-npu', sid, 'mac') || '').trim();
+				if (!h && !mVal)
+					return '请至少填写主机名或静态 MAC 其中一项。';
+				if (h && !/^[A-Za-z0-9._-]{1,63}$/.test(h))
+					return '主机名仅支持 1–63 位字母、数字、点、横线或下划线。';
+				return true;
+			};
+
+			macOpt.validate = function(sid, value) {
+				var mVal = String(value || '').trim();
+				var h = String((hostOpt && typeof hostOpt.formvalue === 'function' ? hostOpt.formvalue(sid) : '') || uci.get('sqm-npu', sid, 'hostname') || '').trim();
+				if (!mVal && !h)
+					return '请至少填写主机名或静态 MAC 其中一项。';
+				if (mVal && !/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(mVal))
+					return '请输入标准 MAC 地址（如 aa:bb:cc:dd:ee:ff），或留空仅按主机名追随。';
+				return true;
+			};
+
+			vo = vipSec.option(form.ListValue, 'mode', '策略模式');
+			vo.value('vip', 'VIP 低延迟优先');
+			vo.value('queue', '指定硬件队列');
+			vo.value('low', '限速降级');
+			vo.value('block', '暂停联网');
+			vo.default = 'vip';
+			vo.rmempty = false;
+
+			vo = vipSec.option(form.ListValue, 'target_queue', '优先队列');
+			vo.value('0', 'Q0 最高（游戏/语音）');
+			vo.value('1', 'Q1 高优先（VIP 推荐）');
+			vo.value('2', 'Q2 实时互动');
+			vo.value('3', 'Q3 流媒体');
+			vo.default = '1';
+			vo.rmempty = true;
+			if (typeof vo.depends === 'function') {
+				vo.depends('mode', 'vip');
+				vo.depends('mode', 'queue');
+			}
+
+			vo = vipSec.option(form.DummyValue, '_resolved_status', '追随状态');
+			vo.cfgvalue = function(sid) {
+				var h = uci.get('sqm-npu', sid, 'hostname') || '';
+				var mc = uci.get('sqm-npu', sid, 'mac') || '';
+				var live = findMacPolicyRule(self.sqmData, sid, h, mc);
+				if (!live)
+					return '待应用';
+				var src = String(live.mac_source || '');
+				var rmac = shortenMac(live.resolved_mac || live.mac || '');
+				if (src === 'hostname')
+					return '主机名追随 · ' + (rmac || '已匹配');
+				if (src === 'static')
+					return '静态 MAC · ' + (rmac || '已生效');
+				if (src === 'unmatched')
+					return '等待 DHCP 租约匹配';
+				return rmac || '已生效';
+			};
+			vo.renderWidget = function(sid) {
+				var h = uci.get('sqm-npu', sid, 'hostname') || '';
+				var mc = uci.get('sqm-npu', sid, 'mac') || '';
+				var live = findMacPolicyRule(self.sqmData, sid, h, mc);
+				var cls = 'zont-pill is-sm';
+				var label = '待应用';
+				if (live) {
+					var src = String(live.mac_source || '');
+					var rmac = shortenMac(live.resolved_mac || live.mac || '');
+					if (src === 'hostname') {
+						cls += ' is-ok';
+						label = '主机名追随' + (rmac ? (' · ' + rmac) : '');
+					} else if (src === 'static') {
+						cls += ' is-info';
+						label = '静态 MAC' + (rmac ? (' · ' + rmac) : '');
+					} else if (src === 'unmatched') {
+						cls += ' is-warn';
+						label = '等待租约匹配';
+					} else {
+						label = rmac || '已生效';
+					}
+				}
+				return E('span', { 'class': cls }, [document.createTextNode(label)]);
+			};
+		}
+
 		var headerEl = E('div', { 'class': 'zont-header' }, [
 			E('div', { 'class': 'zont-header-left' }, [
 				E('div', { 'class': 'zont-header-icon' }, [makeIcon('bolt', 20)]),
@@ -897,8 +1533,9 @@ return view.extend({
 
 		return m.render().then(function(mapNode) {
 			self.wifi7Container = E('div', {}, [self.buildWifi7()]);
+			self.diagContainer = E('div', {}, [self.buildDiagCard()]);
 			self.sqmRetryContainer = E('div', {}, [self.buildSqmRetryBanner()]);
-			var nodes = [headerEl, self.wifi7Container, self.sqmRetryContainer];
+			var nodes = [headerEl, self.wifi7Container, self.diagContainer, self.sqmRetryContainer];
 			if (unavailableNotice)
 				nodes.push(unavailableNotice);
 			nodes.push(mapNode);
@@ -916,7 +1553,7 @@ return view.extend({
 	},
 
 	handleSaveApply: function() {
-		if (this.applying || this.wifi7Busy) {
+		if (this.applying || this.wifi7Busy || this.diagRunning || this.diagActionBusy) {
 			notify('warning', '另一项设置正在应用，请稍后再试。');
 			return Promise.resolve();
 		}
@@ -924,6 +1561,7 @@ return view.extend({
 		this.pendingSys = {};
 		self.applying = true;
 		self.renderSqmRetryBanner();
+		self.renderDiagCard();
 		var applied = [];
 		var checks = [];
 		var changedSqm = false;
@@ -997,10 +1635,23 @@ return view.extend({
 				});
 			}
 		}).then(function() {
+			var ps = self.pendingSys;
+			if (ps.aql_mode !== undefined) {
+				return runChecked(LOWLAT, ['set-aql', ps.aql_mode]).then(function() {
+					applied.push('空口低延迟 (AQL)');
+					checks.push({
+						label: '空口低延迟 (AQL)',
+						matches: function(off, sys, lowlat) {
+							return lowlat && lowlat.ok === true && lowlat.aql_mode === ps.aql_mode;
+						}
+					});
+				});
+			}
+		}).then(function() {
 			return self.refreshStatus();
 		}).then(function() {
 			checks.forEach(function(check) {
-				if (!check.matches(self.npuData.offload || {}, self.npuData.system || {}))
+				if (!check.matches(self.npuData.offload || {}, self.npuData.system || {}, self.lowlatData || {}))
 					throw new Error(check.label + ' 回读与请求不符或状态不可用。');
 			});
 			if (changedSqm) {
@@ -1008,6 +1659,7 @@ return view.extend({
 				self.sqmNeedsApply = false;
 			}
 			if (typeof (self.npuData.offload || {}).flow_offloading === 'boolean') self.formStatus = self.npuData;
+			if (self.lowlatData && self.lowlatData.ok === true) self.formLowlat = self.lowlatData;
 			return self.formMap.reset();
 		}).then(function() {
 			notify('info', applied.length ? '已提交并核对运行状态：' + applied.join('、') + '。' : '配置未发生变化。');
@@ -1023,6 +1675,7 @@ return view.extend({
 		}).finally(function() {
 			self.applying = false;
 			self.renderSqmRetryBanner();
+			self.renderDiagCard();
 			if (ui.changes && typeof ui.changes.init === 'function')
 				return ui.changes.init();
 		});

@@ -593,10 +593,9 @@ pub struct HistFlushState {
     pub pre_midnight_done: bool,
 }
 
-fn current_minute_stamp() -> Option<i32> {
-    let now = libc_ffi::realtime_sec() as i64;
-    let lt = epoch_to_local(now)?;
-    Some((lt.wday * 1440 + lt.hour * 60 + lt.min) as i32)
+fn current_mac_sync_bucket() -> i32 {
+    // 5-second cadence tracks Apple Private MAC rotation promptly while remaining lightweight.
+    (libc_ffi::realtime_sec() / 5) as i32
 }
 
 fn sqm_ctl_bin() -> String {
@@ -606,17 +605,15 @@ fn sqm_ctl_bin() -> String {
         .unwrap_or_else(|| "/usr/sbin/sqm-npu-ctl".to_string())
 }
 
-pub fn maybe_sync_mac_policies(last_min_stamp: &mut i32) {
+pub fn maybe_sync_mac_policies(last_bucket: &mut i32) {
     if !Path::new(GUARD_FLAG_PATH).exists() {
         return;
     }
-    let Some(cur_stamp) = current_minute_stamp() else {
-        return;
-    };
-    if cur_stamp == *last_min_stamp {
+    let cur_bucket = current_mac_sync_bucket();
+    if cur_bucket == *last_bucket {
         return;
     }
-    *last_min_stamp = cur_stamp;
+    *last_bucket = cur_bucket;
     let _ = Command::new(sqm_ctl_bin()).arg("sync-mac-policy").status();
 }
 

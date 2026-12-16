@@ -18,7 +18,9 @@ KERNEL_PATCHVER:=7.3
 # v2.2.0 hardens 765 TOP CRM ioctl write-block and adds 777 explicit-only Wi-Fi WMM QoS gate.
 # v2.2.1 adds 778 MLD retire diagnostics/rearm and 765 readback-failure hardening.
 # v2.3.0 adds the G100P-17N6 device trees and port mapping (779).
-LINUX_RELEASE:=18
+# v3.0.0 rebases onto upstream ZFP V4.0 (735..738/740, O(1) zcam, native mcast,
+# #228/#266) with consolidated G100S/17N6/FTTR/MLO/TCF/PS/Dual-WAN patches (742..749).
+LINUX_RELEASE:=19
 
 DEVICE_TYPE:=basic
 

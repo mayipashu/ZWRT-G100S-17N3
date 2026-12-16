@@ -20,7 +20,9 @@ HOTPLUG_FW4 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/net/99-
 HOTPLUG_IEEE80211 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/ieee80211/99-g100s-lowlat"
 HOTPLUG_IFACE = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/iface/99-g100s-lowlat"
 DEFAULTS_95 = ROOT / "target/linux/zte/zx279133/base-files/etc/uci-defaults/95-g100s-17n3-defaults"
+SQM_NPU_CFG = ROOT / "package/zte/sqm-npu-policy/files/sqm-npu.config"
 CPUPIN_RS = ROOT / "package/zte/zte-rs/crates/zte-npu-ctl/src/cpupin.rs"
+LOWLAT_RS = ROOT / "package/zte/zte-rs/crates/zte-npu-ctl/src/lowlat.rs"
 PATCH_428 = ROOT / "target/linux/zte/patches-7.3/428-net-zx279133-wifi-woe-offload.patch"
 
 
@@ -156,81 +158,81 @@ class LowlatBundleTest(unittest.TestCase):
             subprocess.run(["sh", "-n", str(script)], check=True)
 
     def test_lowlat_aql_apply_and_restore(self):
-        text = LOWLAT_INIT.read_text(encoding="utf-8")
-        # Extract the pure-POSIX helper functions (skip rc.common shebang)
+        # FerroOS 3.0 delegates AQL profiles and adaptive hysteresis to pure-Rust zte-lowlat.
+        lowlat_rs = LOWLAT_RS.read_text(encoding="utf-8")
         for expected in (
-            "printf '0 2000 5000\\n'",
-            "printf '1 2000 6000\\n'",
-            "printf '2 2000 5000\\n'",
-            "printf '3 1500 3000\\n'",
-            "printf '12000\\n'",
-            "printf '0 5000 12000\\n'",
-            "printf '3 5000 12000\\n'",
-            "printf '24000\\n'",
+            "(0, 2000, 5000)",
+            "(1, 2000, 6000)",
+            "(2, 2000, 5000)",
+            "(3, 1500, 3000)",
+            "Self::Gaming => 12000",
+            "(0, 5000, 12000)",
+            "(3, 5000, 12000)",
+            "Self::Throughput => 24000",
+            "pub const ENTER_HYSTERESIS_SEC: u32 = 2;",
+            "pub const EXIT_HYSTERESIS_SEC: u32 = 20;",
+            "fn irq_plan_and_aql_sysfs_apply_and_uci_rewrite()",
+            "fn adaptive_aql_hysteresis_2s_enter_20s_exit_no_flapping()",
         ):
-            self.assertIn(expected, text)
+            self.assertIn(expected, lowlat_rs)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            phy0 = Path(tmp) / "phy0"
-            phy0.mkdir()
-            lim = phy0 / "aql_txq_limit"
-            thr = phy0 / "aql_threshold"
-            lim.write_text("", encoding="utf-8")
-            thr.write_text("", encoding="utf-8")
+        sqm_cfg = SQM_NPU_CFG.read_text(encoding="utf-8")
+        self.assertIn("option aql_mode 'auto'", sqm_cfg)
 
-            # Source script functions and invoke lowlat_apply_aql in both modes
-            runner = (
-                f'LOWLAT_AQL_ROOT="{tmp}"\n'
-                f'. "{LOWLAT_INIT}"\n'
-                'lowlat_apply_aql lowlat\n'
-            )
-            subprocess.run(["sh", "-c", runner], check=True)
-            self.assertEqual(thr.read_text(encoding="utf-8").strip(), "12000")
-            # Last write to a regular file is AC_BK (3 1500 3000)
-            self.assertEqual(lim.read_text(encoding="utf-8").strip(), "3 1500 3000")
-
-            restore = (
-                f'LOWLAT_AQL_ROOT="{tmp}"\n'
-                f'. "{LOWLAT_INIT}"\n'
-                'lowlat_apply_aql default\n'
-            )
-            subprocess.run(["sh", "-c", restore], check=True)
-            self.assertEqual(thr.read_text(encoding="utf-8").strip(), "24000")
-            self.assertEqual(lim.read_text(encoding="utf-8").strip(), "3 5000 12000")
+        init_src = LOWLAT_INIT.read_text(encoding="utf-8")
+        init_code = "\n".join(ln for ln in init_src.splitlines() if not ln.lstrip().startswith("#"))
+        self.assertIn("USE_PROCD=1", init_code)
+        self.assertIn('procd_set_param command "$LOWLAT_BIN" daemon', init_code)
+        self.assertIn('procd_add_reload_trigger "sqm-npu" "wireless"', init_code)
+        self.assertNotIn("sleep ", init_code, "Pure-Rust procd wrapper must have zero shell sleep loops")
 
     def test_hotplug_defaults_and_hardware_wmm_invariants(self):
+        def code_lines(text: str) -> str:
+            return "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+
         hotplug = HOTPLUG_FW4.read_text(encoding="utf-8")
-        self.assertIn("*zx279133-pon*)", hotplug)
-        self.assertIn("*mt7996e*)", hotplug)
-        self.assertIn("zte_wifi_set_irq_mask \"$irq\" 1", hotplug)
-        self.assertIn("/etc/init.d/g100s-lowlat enabled", hotplug)
-        self.assertIn("/etc/init.d/g100s-lowlat reload", hotplug)
-        # Ensure g100s-lowlat reload runs AFTER fw4 reload and has delayed re-apply
-        # to defeat procd packet_steering resetting mt76-tx affinity.
-        fw4_pos = hotplug.index("fw4 reload")
-        post_reload_pos = hotplug.index("zte_wifi_reload_lowlat", fw4_pos)
-        self.assertGreater(post_reload_pos, fw4_pos)
-        self.assertIn("sleep 6", hotplug[post_reload_pos:])
+        self.assertIn("zx279133-pon", hotplug)
+        self.assertIn("zte-mld[0-9]*", hotplug)
+        self.assertIn("g100s-lowlat", hotplug)
+        self.assertIn("notify-wifi-add", hotplug)
+        self.assertIn("--fw4-only", hotplug)
+        self.assertNotIn("sleep ", code_lines(hotplug), "Pure-Rust hotplug wrapper must have zero shell sleep loops")
 
         ieee_hotplug = HOTPLUG_IEEE80211.read_text(encoding="utf-8")
         self.assertIn("add|change)", ieee_hotplug)
-        self.assertIn("/etc/init.d/g100s-lowlat enabled", ieee_hotplug)
-        self.assertIn("/etc/init.d/g100s-lowlat reload", ieee_hotplug)
-        self.assertIn("lowlat_safe_reload", ieee_hotplug)
+        self.assertIn('enabled 2>/dev/null', ieee_hotplug)
+        self.assertIn('"$LOWLAT_BIN" reload', ieee_hotplug)
+        self.assertIn('"$LOWLAT_STOPPED"', ieee_hotplug)
+        self.assertNotIn("sleep ", code_lines(ieee_hotplug))
 
         lowlat_init_src = LOWLAT_INIT.read_text(encoding="utf-8")
-        self.assertIn("lowlat_with_state_lock", lowlat_init_src)
-        self.assertIn("lowlat_do_reload", lowlat_init_src)
-        self.assertIn("lowlat_do_stop", lowlat_init_src)
-        reload_body = lowlat_init_src.split("reload() {", 1)[1].split("stop() {", 1)[0]
-        self.assertNotIn("rm -f", reload_body, "reload() must never clear the stopped marker")
+        self.assertIn("USE_PROCD=1", lowlat_init_src)
+        self.assertIn("start_service()", lowlat_init_src)
+        self.assertIn("reload_service()", lowlat_init_src)
+        self.assertIn("stop_service()", lowlat_init_src)
+        reload_body = lowlat_init_src.split("reload_service() {", 1)[1].split("stop_service() {", 1)[0]
+        self.assertNotIn("rm -f", reload_body, "reload_service() must never clear the stopped marker")
+        self.assertIn('"$LOWLAT_STOPPED"', reload_body)
 
         iface_hotplug = HOTPLUG_IFACE.read_text(encoding="utf-8")
         self.assertIn("ifup|ifupdate|reload)", iface_hotplug)
-        self.assertIn("g100s-lowlat-iface.lock", iface_hotplug)
-        self.assertIn("g100s-lowlat-iface.rearm", iface_hotplug)
-        self.assertIn("/etc/init.d/g100s-lowlat enabled", iface_hotplug)
-        self.assertIn("/etc/init.d/g100s-lowlat reload", iface_hotplug)
+        self.assertIn('enabled 2>/dev/null', iface_hotplug)
+        self.assertIn('"$LOWLAT_BIN" reload', iface_hotplug)
+        self.assertIn('"$LOWLAT_STOPPED"', iface_hotplug)
+        self.assertNotIn("sleep ", code_lines(iface_hotplug))
+
+        lowlat_rs = LOWLAT_RS.read_text(encoding="utf-8")
+        for marker in (
+            "zx279133-pon",
+            "mt7996e",
+            "zx-woe",
+            "mt76-tx*",
+            "FW4_DEBOUNCE_SEC",
+            "POST_FW4_REPIN_SEC",
+            "MLO_DEGRADED_TRIGGER_SEC",
+            "stopped_guard_blocks_reload_and_fw4_only_never_clears_stopped",
+        ):
+            self.assertIn(marker, lowlat_rs)
 
         cpupin_rs = CPUPIN_RS.read_text(encoding="utf-8")
         self.assertIn("--kthread-only", cpupin_rs)
@@ -257,219 +259,170 @@ class LowlatBundleTest(unittest.TestCase):
         self.assertIn("wifi_wmm_qos = true;", p428)
         self.assertIn("movi r25[5:0], 0x20 (q2 -> AC_VI CS4)", p428)
 
-    def test_lowlat_wifi_threads_prefers_zte_core_and_falls_back_to_taskset(self):
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_lowlat_procd_init_delegates_to_pure_rust_supervisor(self):
+        with tempfile.TemporaryDirectory(prefix="lowlat-procd-") as tmp:
             root = Path(tmp)
-            proc = root / "proc"
-            bin_dir = root / "bin"
-            proc.mkdir()
-            bin_dir.mkdir()
-            (proc / "cpuinfo").write_text("processor\t: 0\nprocessor\t: 1\n", encoding="utf-8")
-            _mk_proc(proc, 3794, "mt76-tx phy0", b"", [3794])
-            _mk_proc(proc, 3795, "mt76-tx-user", b"/usr/bin/mt76-tx-user\0", [3795])
-
-            zc_log = root / "zte-core.log"
-            ts_log = root / "taskset.log"
-            zc = bin_dir / "zte-core"
-            zc.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{zc_log}"\nexit 0\n', encoding="utf-8")
-            zc.chmod(0o755)
-            ts = bin_dir / "taskset"
-            ts.write_text(
-                f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{ts_log}"\n'
-                'case "$2" in 0x*) exit 0;; esac\n'
-                '[ "${REQUIRE_HEX:-0}" = "1" ] && exit 1\nexit 0\n',
+            call_log = root / "lowlat.log"
+            procd_log = root / "procd.log"
+            stopped = root / "g100s-lowlat.stopped"
+            mock_bin = root / "zte-lowlat"
+            mock_bin.write_text(
+                f'#!/bin/sh\nprintf "bin:%s\\n" "$*" >> "{call_log}"\nexit 0\n',
                 encoding="utf-8",
             )
-            ts.chmod(0o755)
-            env = dict(os.environ, PATH=f"{bin_dir}:/usr/bin:/bin")
+            mock_bin.chmod(0o755)
 
-            # 1) Primary zte-core cpupin path pins CPU1 and restores all without invoking taskset
-            subprocess.run(
-                [
-                    "sh",
-                    "-c",
-                    f'LOWLAT_PROC_ROOT="{proc}"\nLOWLAT_ZTE_CORE="{zc}"\n'
-                    f'. "{LOWLAT_INIT}"\nlowlat_pin_wifi_threads 2\nlowlat_pin_wifi_threads all\n',
-                ],
-                env=env,
-                check=True,
+            harness = (
+                f'LOWLAT_BIN="{mock_bin}"\n'
+                f'LOWLAT_STOPPED="{stopped}"\n'
+                f'procd_open_instance() {{ printf "open:%s\\n" "$*" >> "{procd_log}"; }}\n'
+                f'procd_set_param() {{ printf "param:%s\\n" "$*" >> "{procd_log}"; }}\n'
+                f'procd_close_instance() {{ printf "close\\n" >> "{procd_log}"; }}\n'
+                f'procd_add_reload_trigger() {{ printf "trigger:%s\\n" "$*" >> "{procd_log}"; }}\n'
+                f'. "{LOWLAT_INIT}"\n'
+                'is_ram_rescue() { return 1; }\n'
             )
-            self.assertEqual(
-                zc_log.read_text(encoding="utf-8").splitlines(),
-                [
-                    f"cpupin --proc-root {proc} --cpu 1 --kthread-only --comm mt76-tx*",
-                    f"cpupin --proc-root {proc} --cpu all --kthread-only --comm mt76-tx*",
-                ],
-            )
-            self.assertFalse(ts_log.exists())
 
-            # 2) Older zte-core returning non-zero falls back cleanly to taskset (including 0x retry)
-            zc_fail = bin_dir / "zte-core-old"
-            zc_fail.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
-            zc_fail.chmod(0o755)
-            env_hex = dict(env, REQUIRE_HEX="1")
-            subprocess.run(
-                [
-                    "sh",
-                    "-c",
-                    f'LOWLAT_PROC_ROOT="{proc}"\nLOWLAT_ZTE_CORE="{zc_fail}"\n'
-                    f'. "{LOWLAT_INIT}"\nlowlat_pin_wifi_threads 2\n',
-                ],
-                env=env_hex,
-                check=True,
-            )
-            self.assertEqual(
-                ts_log.read_text(encoding="utf-8").splitlines(),
-                ["-p 2 3794", "-p 0x2 3794"],
-            )
+            # 1) stop_service marks stopped and delegates restore to zte-lowlat stop
+            subprocess.run(["sh", "-c", harness + "stop_service\n"], check=True, timeout=5)
+            self.assertTrue(stopped.exists())
+            self.assertEqual(call_log.read_text(encoding="utf-8").splitlines(), ["bin:stop"])
+
+            # 2) reload_service while stopped MUST NOT clear stopped or call zte-lowlat reload
+            call_log.write_text("", encoding="utf-8")
+            subprocess.run(["sh", "-c", harness + "reload_service\n"], check=True, timeout=5)
+            self.assertTrue(stopped.exists())
+            self.assertEqual(call_log.read_text(encoding="utf-8"), "")
+
+            # 3) start_service clears stopped and registers procd daemon instance
+            subprocess.run(["sh", "-c", harness + "start_service\nservice_triggers\n"], check=True, timeout=5)
+            self.assertFalse(stopped.exists())
+            procd_lines = procd_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("open:lowlat", procd_lines)
+            self.assertIn(f"param:command {mock_bin} daemon", procd_lines)
+            self.assertIn("param:respawn 3600 5 5", procd_lines)
+            self.assertIn("close", procd_lines)
+            self.assertIn("trigger:sqm-npu wireless", procd_lines)
+
+            # 4) reload_service while active delegates to zte-lowlat reload
+            subprocess.run(["sh", "-c", harness + "reload_service\n"], check=True, timeout=5)
+            self.assertEqual(call_log.read_text(encoding="utf-8").splitlines(), ["bin:reload"])
 
     def test_iface_hotplug_reapplies_lowlat_after_wan_reconnect(self):
         with tempfile.TemporaryDirectory(prefix="lowlat-iface-") as tmp:
             root = Path(tmp)
-            init_dir = root / "etc/init.d"
-            tmp_dir = root / "tmp"
-            bin_dir = root / "bin"
-            for d in (init_dir, tmp_dir, bin_dir):
-                d.mkdir(parents=True)
-
             call_log = root / "lowlat.log"
-            mock_init = init_dir / "g100s-lowlat"
+            stopped = root / "g100s-lowlat.stopped"
+            mock_init = root / "g100s-lowlat"
             mock_init.write_text(
-                f'#!/bin/sh\n[ "$1" = "enabled" ] && exit "${{LOWLAT_ENABLED:-0}}"\n'
-                f'printf "%s\\n" "$*" >> "{call_log}"\n',
+                '#!/bin/sh\n[ "$1" = "enabled" ] && exit "${LOWLAT_ENABLED:-0}"\nexit 0\n',
                 encoding="utf-8",
             )
             mock_init.chmod(0o755)
-
-            sleep_log = root / "sleep.log"
-            rearm_once = root / "rearm_once"
-            fake_sleep = bin_dir / "sleep"
-            fake_sleep.write_text(
-                f'#!/bin/sh\nprintf "%s\\n" "$1" >> "{sleep_log}"\n'
-                f'if [ -e "{rearm_once}" ]; then\n'
-                f'    rm -f "{rearm_once}"\n'
-                f'    ACTION=ifupdate INTERFACE=wan sh "{root / "99-g100s-lowlat"}"\n'
-                f'fi\nexit 0\n',
+            mock_bin = root / "zte-lowlat"
+            mock_bin.write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{call_log}"\nexit 0\n',
                 encoding="utf-8",
             )
-            fake_sleep.chmod(0o755)
+            mock_bin.chmod(0o755)
 
-            src = HOTPLUG_IFACE.read_text(encoding="utf-8")
-            src = src.replace("/tmp/", str(tmp_dir) + "/")
-            src = src.replace("/etc/init.d/g100s-lowlat", str(mock_init))
-            src = src.replace(") >/dev/null 2>&1 &", ") >/dev/null 2>&1")
-            hp = root / "99-g100s-lowlat"
-            hp.write_text(src, encoding="utf-8")
-            hp.chmod(0o755)
+            env = dict(
+                os.environ,
+                LOWLAT_BIN=str(mock_bin),
+                LOWLAT_INIT=str(mock_init),
+                LOWLAT_STOPPED=str(stopped),
+                LOWLAT_ENABLED="0",
+            )
 
-            env = dict(os.environ, PATH=f"{bin_dir}:/usr/bin:/bin", LOWLAT_ENABLED="0")
-
-            # 1) ifup / ifupdate / reload each wait past 1000ms debounce and reload once
+            # 1) ifup / ifupdate / reload signal pure-Rust supervisor via zte-lowlat reload
             for action in ("ifup", "ifupdate", "reload"):
                 call_log.write_text("", encoding="utf-8")
-                sleep_log.write_text("", encoding="utf-8")
                 subprocess.run(
-                    ["sh", str(hp)],
+                    ["sh", str(HOTPLUG_IFACE)],
                     env=dict(env, ACTION=action, INTERFACE="wan"),
                     check=True,
                     timeout=5,
                 )
                 self.assertEqual(call_log.read_text(encoding="utf-8").splitlines(), ["reload"])
-                sleeps = [int(s) for s in sleep_log.read_text(encoding="utf-8").splitlines()]
-                self.assertTrue(sleeps and sleeps[0] >= 2, f"Must clear 1000ms debounce: {sleeps}")
-                self.assertFalse((tmp_dir / "g100s-lowlat-iface.lock").exists())
 
-            # 2) Concurrent ifupdate arriving during sleep triggers a second reload via .rearm
+            # 2) Ignored on ifdown, when disabled, or when manually stopped
             call_log.write_text("", encoding="utf-8")
-            rearm_once.write_text("1", encoding="utf-8")
-            subprocess.run(
-                ["sh", str(hp)],
-                env=dict(env, ACTION="ifup", INTERFACE="wan"),
-                check=True,
-                timeout=5,
-            )
-            self.assertEqual(call_log.read_text(encoding="utf-8").splitlines(), ["reload", "reload"])
-            self.assertFalse((tmp_dir / "g100s-lowlat-iface.lock").exists())
-
-            # 3) Ignored on ifdown, when disabled, or when manually stopped
-            call_log.write_text("", encoding="utf-8")
-            subprocess.run(["sh", str(hp)], env=dict(env, ACTION="ifdown", INTERFACE="wan"), check=True, timeout=5)
-            subprocess.run(["sh", str(hp)], env=dict(env, ACTION="ifup", INTERFACE="wan", LOWLAT_ENABLED="1"), check=True, timeout=5)
-            (tmp_dir / "g100s-lowlat.stopped").write_text("", encoding="utf-8")
-            subprocess.run(["sh", str(hp)], env=dict(env, ACTION="ifup", INTERFACE="wan"), check=True, timeout=5)
+            subprocess.run(["sh", str(HOTPLUG_IFACE)], env=dict(env, ACTION="ifdown", INTERFACE="wan"), check=True, timeout=5)
+            subprocess.run(["sh", str(HOTPLUG_IFACE)], env=dict(env, ACTION="ifup", INTERFACE="wan", LOWLAT_ENABLED="1"), check=True, timeout=5)
+            stopped.write_text("", encoding="utf-8")
+            subprocess.run(["sh", str(HOTPLUG_IFACE)], env=dict(env, ACTION="ifup", INTERFACE="wan"), check=True, timeout=5)
             self.assertEqual(call_log.read_text(encoding="utf-8"), "")
 
-    def test_wifi_fw4_hotplug_rearm_runs_fw4_reload_for_second_event(self):
-        with tempfile.TemporaryDirectory(prefix="wifi-fw4-rearm-") as tmp:
+    def test_wifi_fw4_hotplug_delegates_to_pure_rust_supervisor_and_respects_stopped_guard(self):
+        with tempfile.TemporaryDirectory(prefix="wifi-fw4-rust-") as tmp:
             root = Path(tmp)
-            init_dir = root / "etc/init.d"
-            sbin_dir = root / "sbin"
-            tmp_dir = root / "tmp"
-            bin_dir = root / "bin"
-            for d in (init_dir, sbin_dir, tmp_dir, bin_dir):
-                d.mkdir(parents=True)
-
             events_log = root / "events.log"
-            mock_lowlat = init_dir / "g100s-lowlat"
-            mock_lowlat.write_text(
-                f'#!/bin/sh\n[ "$1" = "enabled" ] && exit 0\n'
-                f'printf "lowlat:%s\\n" "$*" >> "{events_log}"\n',
+            stopped = root / "g100s-lowlat.stopped"
+            mock_init = root / "g100s-lowlat"
+            mock_init.write_text(
+                '#!/bin/sh\n[ "$1" = "enabled" ] && exit "${LOWLAT_ENABLED:-0}"\nexit 0\n',
                 encoding="utf-8",
             )
-            mock_lowlat.chmod(0o755)
-
-            mock_fw_init = init_dir / "firewall"
-            mock_fw_init.write_text('#!/bin/sh\n[ "$1" = "enabled" ] && exit 0\nexit 0\n', encoding="utf-8")
-            mock_fw_init.chmod(0o755)
-
-            mock_fw4 = sbin_dir / "fw4"
-            mock_fw4.write_text(f'#!/bin/sh\nprintf "fw4:%s\\n" "$*" >> "{events_log}"\n', encoding="utf-8")
-            mock_fw4.chmod(0o755)
-
-            mock_uci = bin_dir / "uci"
-            mock_uci.write_text('#!/bin/sh\necho 1\n', encoding="utf-8")
-            mock_uci.chmod(0o755)
-
-            inject_on_sleep6 = root / "inject_second_ap"
-            inject_on_sleep6.write_text("1", encoding="utf-8")
-            hp = root / "99-zte-wifi-fw4"
-
-            fake_sleep = bin_dir / "sleep"
-            fake_sleep.write_text(
-                f'#!/bin/sh\n'
-                f'if [ "$1" = "6" ] && [ -e "{inject_on_sleep6}" ]; then\n'
-                f'    rm -f "{inject_on_sleep6}"\n'
-                f'    ACTION=add INTERFACE=phy1-ap0 sh "{hp}"\n'
-                f'fi\nexit 0\n',
+            mock_init.chmod(0o755)
+            mock_bin = root / "zte-lowlat"
+            mock_bin.write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{events_log}"\nexit 0\n',
                 encoding="utf-8",
             )
-            fake_sleep.chmod(0o755)
+            mock_bin.chmod(0o755)
 
-            src = HOTPLUG_FW4.read_text(encoding="utf-8")
-            src = src.replace("/tmp/", str(tmp_dir) + "/")
-            src = src.replace("/etc/init.d/g100s-lowlat", str(mock_lowlat))
-            src = src.replace("/etc/init.d/firewall", str(mock_fw_init))
-            src = src.replace("/sbin/fw4", str(mock_fw4))
-            src = src.replace("fw4 reload", f"{mock_fw4} reload")
-            src = src.replace(") >/dev/null 2>&1 &", ") >/dev/null 2>&1")
-            hp.write_text(src, encoding="utf-8")
-            hp.chmod(0o755)
+            env = dict(
+                os.environ,
+                LOWLAT_BIN=str(mock_bin),
+                LOWLAT_INIT=str(mock_init),
+                LOWLAT_STOPPED=str(stopped),
+                LOWLAT_ENABLED="0",
+            )
 
-            env = dict(os.environ, PATH=f"{bin_dir}:{sbin_dir}:/usr/bin:/bin")
+            # 1) Enabled + active WLAN add (including MLO zte-mld0) -> notify-wifi-add
+            for iface in ("phy0-ap0", "phy1-ap0", "zte-mld0"):
+                subprocess.run(
+                    ["sh", str(HOTPLUG_FW4)],
+                    env=dict(env, ACTION="add", INTERFACE=iface),
+                    check=True,
+                    timeout=5,
+                )
+            self.assertEqual(
+                events_log.read_text(encoding="utf-8").splitlines(),
+                ["notify-wifi-add", "notify-wifi-add", "notify-wifi-add"],
+            )
+
+            # 2) Disabled or manually stopped -> fw4-only (never re-enables lowlat pinning/AQL)
+            events_log.write_text("", encoding="utf-8")
             subprocess.run(
-                ["sh", str(hp)],
-                env=dict(env, ACTION="add", INTERFACE="phy0-ap0"),
+                ["sh", str(HOTPLUG_FW4)],
+                env=dict(env, ACTION="add", INTERFACE="phy0-ap0", LOWLAT_ENABLED="1"),
                 check=True,
                 timeout=5,
             )
-            events = events_log.read_text(encoding="utf-8").splitlines()
-            fw4_reloads = [e for e in events if e == "fw4:reload"]
-            self.assertEqual(
-                len(fw4_reloads),
-                2,
-                f"Second WLAN netdev arriving during sleep 6 must trigger a second fw4 reload, got: {events}",
+            stopped.write_text("", encoding="utf-8")
+            subprocess.run(
+                ["sh", str(HOTPLUG_FW4)],
+                env=dict(env, ACTION="add", INTERFACE="phy1-ap0", LOWLAT_ENABLED="0"),
+                check=True,
+                timeout=5,
             )
-            self.assertFalse((tmp_dir / "zte-wifi-fw4.lock").exists())
+            self.assertEqual(
+                events_log.read_text(encoding="utf-8").splitlines(),
+                ["notify-wifi-add --fw4-only", "notify-wifi-add --fw4-only"],
+            )
+
+            # 3) Non-WiFi interfaces or ACTION!=add are ignored
+            events_log.write_text("", encoding="utf-8")
+            stopped.unlink()
+            for action, iface in (("remove", "phy0-ap0"), ("add", "lan1"), ("add", "pon")):
+                subprocess.run(
+                    ["sh", str(HOTPLUG_FW4)],
+                    env=dict(env, ACTION=action, INTERFACE=iface),
+                    check=True,
+                    timeout=5,
+                )
+            self.assertEqual(events_log.read_text(encoding="utf-8"), "")
 
 
 if __name__ == "__main__":

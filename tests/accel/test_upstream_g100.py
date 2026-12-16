@@ -75,46 +75,23 @@ int main(void)
 """)
 
     def test_gc_preserves_teardown_race(self):
-        # Run the pre-/post-fix expressions against identical event sequences.
-        patch, = KPATCH.glob("761-*.patch")
-        lines = patch.read_text().splitlines()
-        def expr(sign):
-            source = "\n".join(line[1:] for line in lines if line.startswith((sign, " ")))
-            return re.search(r"kick_gc\s*=.*?;", source, re.S).group()
-        compile_run(r"""
-#include <assert.h>
-#include <stdbool.h>
-enum { FLOW_CLS_REPLACE, FLOW_CLS_STATS, FLOW_CLS_DESTROY };
-#define NF_FLOW_TEARDOWN 0
-#define test_bit(bit, ptr) (!!(*(ptr) & (1U << (bit))))
-static bool kick(int cmd, int teardown, bool after)
-{
-    struct flow { unsigned flags; } flow = { teardown };
-    struct offload { int cmd; struct flow *flow; } o = {cmd, &flow}, *offload = &o;
-    bool kick_gc;
-    if (after) {
-""" + expr("+") + "\n    } else {\n" + expr("-") + r"""
-    }
-    return kick_gc;
-}
-int main(void)
-{
-    for (int cmd = FLOW_CLS_REPLACE; cmd <= FLOW_CLS_DESTROY; cmd++) {
-        for (int t = 0; t <= 1; t++) {
-            assert(kick(cmd, t, false) == (cmd == FLOW_CLS_DESTROY || t));
-            assert(kick(cmd, t, true) == (cmd != FLOW_CLS_DESTROY && t));
-        }
-    }
-}
-""")
+        # ZFP V4.0 replaces the 761 kick_gc workaround in 300/317 with an explicit
+        # NF_FLOW_WANT_DEL lock-free handoff loop inside flow_offload_work_handler().
+        p317 = (KPATCH / "317-netfilter-flowtable-sqm-learn.patch").read_text()
+        offload_part = p317[p317.index("--- a/net/netfilter/nf_flow_table_offload.c"):]
+        idx = offload_part.index("+\tfor (;;) {\n+\t\tif (offload->cmd != FLOW_CLS_DESTROY")
+        block = offload_part[idx:idx + 1200]
+        self.assertIn("offload->cmd != FLOW_CLS_DESTROY", block)
+        self.assertIn("test_and_clear_bit(NF_FLOW_WANT_DEL", block)
+        self.assertIn("set_bit(NF_FLOW_HW_DYING", block)
+        self.assertIn("clear_bit(NF_FLOW_PENDING", block)
+        self.assertIn("test_and_set_bit(NF_FLOW_PENDING", block)
 
     def test_reconnect_only_rearms_confirmed_loss(self):
+        # ZFP V4.0 generalizes 762 into universal zx201_rj45_sync_work_fn (2500BASE-X + SGMII).
         src = patched("drivers/mfd/zx279201.c")
-        program = src[src.index("static int zx201_recover_rj45_pcs("):
+        program = src[src.index("static void zx201_rj45_sync_work_fn("):
                       src.index("static void zx201_cleanup_rj45_notifier(")]
-        self.assertIn("of_machine_is_compatible(\"zte,g100s-17n3\")", src)
-        self.assertIn("of_machine_is_compatible(\"zte,g100p-17n3-256m\")", src)
-        self.assertIn('of_machine_is_compatible("zte,g100p-17n6")', src)
         self.assertNotIn("ZX201_PON_", program)
         cleanup = function(src, "static void zx201_cleanup_rj45_notifier(")
         self.assertLess(cleanup.index("unregister_netdevice_notifier"),
@@ -128,29 +105,40 @@ int main(void)
 #define BIT(n) (1U << (n))
 #define ZX201_INNERPORT_STATUS 0x0b0021
 #define ZX201_INNERPORT_XMAC3_LINK BIT(1)
-#define ZX201_RJ45_PLL_STATUS 0x0800cc
-#define ZX201_RJ45_PLL_LOCK 7U
-#define ZX201_RJ45_UNI_CTRL 0x080054
+typedef int phy_interface_t;
 #define PHY_INTERFACE_MODE_2500BASEX 4
+#define PHY_INTERFACE_MODE_SGMII 5
+#define PHY_INTERFACE_MODE_1000BASEX 6
+#define SPEED_2500 2500
+#define SPEED_1000 1000
+#define DUPLEX_FULL 1
+#define DUPLEX_HALF 0
 #define NETDEV_CHANGE 1
 #define NETDEV_DOWN 2
 #define NETDEV_UP 3
 #define NOTIFY_DONE 0
 struct notifier_block { int unused; };
 struct work_struct { int scheduled; };
+struct device { int unused; };
+struct spi_device { struct device dev; };
 struct node { int unused; };
-struct regmap { int up, err, verify_err, writes, locked, reads, pll_down; };
+struct regmap { int up, verify_err, reconfig_err, reconfigs, reads; };
 struct net_device { struct phy_device *phydev; int running, carrier; };
 struct phy_device {
     struct { struct { struct node *of_node; } dev; } mdio;
-    int lock, link, interface;
+    int lock, link, interface, speed, duplex;
     struct net_device *attached_dev;
 };
 struct zx201_bus {
+    struct spi_device *spi;
     struct regmap *regmap;
     struct node *rj45_phy_np;
     struct notifier_block netdev_nb;
     struct work_struct rj45_sync_work;
+    int rj45_lock;
+    phy_interface_t rj45_cur_iface;
+    int rj45_cur_speed, rj45_cur_duplex;
+    bool rj45_cur_sgmii_an;
     int rj45_link_dropped;
 };
 static struct phy_device phy;
@@ -158,8 +146,9 @@ static struct phy_device *of_phy_find_device(struct node *np)
 {
     return np == phy.mdio.dev.of_node ? &phy : NULL;
 }
+static bool zx201_phy_uses_sgmii_an(struct phy_device *p) { (void)p; return true; }
+#define phy_modes(m) ((void)(m), "mode")
 static int atomic_xchg(int *v, int n) { int old = *v; *v = n; return old; }
-#define atomic_read(v) (*(v))
 #define atomic_set(v,n) (*(v) = (n))
 #define mutex_lock(p) assert(!(*(p))++)
 #define mutex_unlock(p) assert(!(--(*(p))))
@@ -169,40 +158,43 @@ static int atomic_xchg(int *v, int n) { int old = *v; *v = n; return old; }
 #define netif_running(d) ((d)->running)
 #define netif_carrier_ok(d) ((d)->carrier)
 #define schedule_work(w) ((w)->scheduled++)
-#define dev_warn_ratelimited(...) ((void)0)
-#define usleep_range(a,b) ((void)0)
-#define regmap_read_poll_timeout(m,r,v,cond,p,t) \
-    (assert(!phy.lock), ++(m)->reads, (v) = (r) == ZX201_RJ45_PLL_STATUS ? \
-     ((m)->pll_down ? 0 : 7U) : ((m)->up ? 2U : 0), \
-     ((m)->err ? (m)->err : ((cond) ? 0 : -ETIMEDOUT)))
+#define dev_warn(...) ((void)0)
+#define dev_info(...) ((void)0)
 static int regmap_read(struct regmap *map, int reg, unsigned *v)
 {
     assert(!phy.lock && reg == ZX201_INNERPORT_STATUS);
-    *v = map->up ? 2U : 0;
+    map->reads++;
+    *v = map->up ? ZX201_INNERPORT_XMAC3_LINK : 0;
     return map->verify_err;
 }
-static int regmap_clear_bits(struct regmap *map, int reg, unsigned bits)
+static int zx201_configure_rj45_port(struct device *dev, struct regmap *map,
+                                     phy_interface_t iface, int speed,
+                                     int duplex, bool sgmii_an, bool rearm)
 {
-    assert(!phy.lock && !map->writes && reg == ZX201_RJ45_UNI_CTRL && bits == 1);
-    map->writes++;
-    return 0;
-}
-static int regmap_set_bits(struct regmap *map, int reg, unsigned bits)
-{
-    assert(!phy.lock && map->writes == 1 && reg == ZX201_RJ45_UNI_CTRL && bits == 1);
-    map->writes++;
+    (void)dev; (void)iface; (void)speed; (void)duplex; (void)sgmii_an;
+    assert(!phy.lock && rearm);
+    map->reconfigs++;
+    if (map->reconfig_err)
+        return map->reconfig_err;
     map->up = 1;
     return 0;
 }
 """ + program + r"""
 int main(void)
 {
+    struct spi_device spi = {0};
     struct node node = {0}, foreign = {0};
     struct regmap regs = {.up = 1};
     struct net_device net = {.phydev = &phy, .running = 1, .carrier = 1};
-    struct zx201_bus bus = {.rj45_phy_np = &node, .regmap = &regs};
+    struct zx201_bus bus = {
+        .spi = &spi, .rj45_phy_np = &node, .regmap = &regs,
+        .rj45_cur_iface = PHY_INTERFACE_MODE_2500BASEX,
+        .rj45_cur_speed = SPEED_2500, .rj45_cur_duplex = DUPLEX_FULL,
+    };
     phy.attached_dev = &net;
     phy.interface = PHY_INTERFACE_MODE_2500BASEX;
+    phy.speed = SPEED_2500;
+    phy.duplex = DUPLEX_FULL;
     phy.link = true;
     phy.mdio.dev.of_node = &foreign;
     zx201_netdev_event(&bus.netdev_nb, NETDEV_DOWN, &net);
@@ -212,32 +204,30 @@ int main(void)
     assert(bus.rj45_link_dropped && !bus.rj45_sync_work.scheduled);
     zx201_netdev_event(&bus.netdev_nb, NETDEV_UP, &net);
     assert(bus.rj45_sync_work.scheduled && !regs.reads);
+    /* 2500BASE-X with XMAC3 link already up: 0 reconfig writes. */
     zx201_rj45_sync_work_fn(&bus.rj45_sync_work);
-    assert(!bus.rj45_link_dropped && !regs.writes && regs.reads == 1);
+    assert(!bus.rj45_link_dropped && !regs.reconfigs && regs.reads == 1);
+    /* Link drop + XMAC3 link lost -> triggers re-arm; failure re-arms flag. */
     net.carrier = 0;
     zx201_netdev_event(&bus.netdev_nb, NETDEV_CHANGE, &net);
     assert(bus.rj45_link_dropped);
     net.carrier = 1;
-    phy.link = false;
     regs.up = 0;
+    regs.reconfig_err = -EIO;
     zx201_rj45_sync_work_fn(&bus.rj45_sync_work);
-    assert(bus.rj45_link_dropped && !regs.writes);
-    phy.link = true;
-    regs.err = -EIO;
+    assert(bus.rj45_link_dropped && regs.reconfigs == 1);
+    regs.reconfig_err = 0;
     zx201_rj45_sync_work_fn(&bus.rj45_sync_work);
-    assert(bus.rj45_link_dropped && !regs.writes);
-    regs.err = regs.verify_err = -ETIMEDOUT;
+    assert(!bus.rj45_link_dropped && regs.up && regs.reconfigs == 2);
+    /* Steady state: no redundant reconfig. */
     zx201_rj45_sync_work_fn(&bus.rj45_sync_work);
-    assert(bus.rj45_link_dropped && !regs.writes);
-    regs.err = regs.verify_err = 0;
+    assert(regs.reconfigs == 2);
+    /* Mode switch to SGMII 1000M reconfigures cleanly. */
+    phy.interface = PHY_INTERFACE_MODE_SGMII;
+    phy.speed = SPEED_1000;
     zx201_rj45_sync_work_fn(&bus.rj45_sync_work);
-    assert(!bus.rj45_link_dropped && regs.up && regs.writes == 2);
-    zx201_rj45_sync_work_fn(&bus.rj45_sync_work);
-    assert(regs.writes == 2);
-    regs = (struct regmap){.pll_down = 1};
-    bus.rj45_link_dropped = 1;
-    zx201_rj45_sync_work_fn(&bus.rj45_sync_work);
-    assert(bus.rj45_link_dropped && regs.writes == 2);
+    assert(regs.reconfigs == 3 && bus.rj45_cur_iface == PHY_INTERFACE_MODE_SGMII);
+    return 0;
 }
 """)
 

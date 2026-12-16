@@ -445,6 +445,55 @@ pub fn arm_serve_safety_guard(
     Ok(guard)
 }
 
+/// Configures the ZX279201 Mini-OLT PON SerDes upstream rate via sibling `miniolt_power` sysfs
+/// (`"gpon"` for 1.244G US standard GPON vs `"gpon-sym"` for 2.488G US GPON-SYM, matching OEM
+/// `plat_132.ko:mode_gpon_cfg_201` vs `mode_gpon_syn_cfg_201` on chip `0x201d`).
+/// Falls back cleanly to `"1"` on older kernels that only accept boolean `0`/`1`.
+pub fn configure_miniolt_serdes_mode(
+    fttr_ctrl_path: Option<&Path>,
+    family: PonFamily,
+) -> Result<Option<&'static str>> {
+    let token = match family {
+        PonFamily::Gpon => "gpon",
+        PonFamily::GponSym => "gpon-sym",
+        _ => return Ok(None),
+    };
+    let Some(ctrl) = fttr_ctrl_path else {
+        return Ok(None);
+    };
+    let power_path = ctrl.with_file_name("miniolt_power");
+    if !power_path.exists() {
+        return Ok(None);
+    }
+    write_miniolt_power_with_fallback(&power_path, token, |p, data| fs::write(p, data))
+}
+
+fn write_miniolt_power_with_fallback<F>(
+    power_path: &Path,
+    token: &'static str,
+    mut writer: F,
+) -> Result<Option<&'static str>>
+where
+    F: FnMut(&Path, &str) -> std::io::Result<()>,
+{
+    match writer(power_path, &format!("{token}\n")) {
+        Ok(()) => Ok(Some(token)),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            writer(power_path, "1\n").map_err(|e2| {
+                OltError::SafetyInterlock(format!(
+                    "设置 miniolt_power 回退 1 失败 ({}): {e2}",
+                    power_path.display()
+                ))
+            })?;
+            Ok(Some("1"))
+        }
+        Err(e) => Err(OltError::SafetyInterlock(format!(
+            "设置 miniolt_power={token} 失败 ({}): {e}",
+            power_path.display()
+        ))),
+    }
+}
+
 // The environment flag alone is not proof: the waiting init supervisor
 // records its PID before spawning serve. Never trust a CLI-selected state path.
 fn supervised_laser(marker: Option<&str>, status: &Path, owner: &Path) -> bool {
@@ -724,6 +773,12 @@ pub fn run_cli(args: &[String]) -> i32 {
                 return 1;
             }
         };
+        if let Err(e) = configure_miniolt_serdes_mode(linux_bus.fttr_ctrl_path(), family) {
+            let _ = guard.shutdown_safe_off();
+            daemon::write_serve_fault_file(&opts.state_file, &format_olt_error_zh(&e));
+            eprintln!("{}", format_olt_error_zh(&e));
+            return 1;
+        }
         engine = engine.with_safety_guard(guard);
 
         return match engine.run_serve_loop(&opts, &SERVE_STOP_FLAG, None) {
@@ -1574,5 +1629,57 @@ mod integration_tests {
         .unwrap_err();
         assert!(matches!(flood_err, OltError::Timeout(_)));
         assert_eq!(flood_cnt, 128);
+    }
+
+    #[test]
+    fn test_configure_miniolt_serdes_mode_selects_gpon_vs_gpon_sym_with_legacy_fallback() {
+        use crate::{configure_miniolt_serdes_mode, write_miniolt_power_with_fallback};
+        let dir = std::env::temp_dir().join(format!("zwrt_olt_serdes_mode_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ctrl = dir.join("fttr_ctrl");
+        let power = dir.join("miniolt_power");
+        fs::write(&ctrl, "").unwrap();
+        fs::write(&power, "0\n").unwrap();
+
+        // 1. Standard GPON selects 1.244G US ("gpon").
+        assert_eq!(
+            configure_miniolt_serdes_mode(Some(&ctrl), PonFamily::Gpon).unwrap(),
+            Some("gpon")
+        );
+        assert_eq!(fs::read_to_string(&power).unwrap(), "gpon\n");
+
+        // 2. Symmetric GPON selects 2.488G US ("gpon-sym").
+        assert_eq!(
+            configure_miniolt_serdes_mode(Some(&ctrl), PonFamily::GponSym).unwrap(),
+            Some("gpon-sym")
+        );
+        assert_eq!(fs::read_to_string(&power).unwrap(), "gpon-sym\n");
+
+        // 3. Older kernel rejecting "gpon" with EINVAL falls back cleanly to "1".
+        let mut writes = Vec::new();
+        let res = write_miniolt_power_with_fallback(&power, "gpon", |_p, s| {
+            writes.push(s.to_string());
+            if s == "gpon\n" {
+                Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "EINVAL"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(res, Some("1"));
+        assert_eq!(writes, vec!["gpon\n".to_string(), "1\n".to_string()]);
+
+        // 4. Non-GPON family or missing miniolt_power is a clean no-op.
+        assert_eq!(
+            configure_miniolt_serdes_mode(Some(&ctrl), PonFamily::XgPon).unwrap(),
+            None
+        );
+        let _ = fs::remove_file(&power);
+        assert_eq!(
+            configure_miniolt_serdes_mode(Some(&ctrl), PonFamily::Gpon).unwrap(),
+            None
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

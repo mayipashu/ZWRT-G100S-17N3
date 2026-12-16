@@ -1451,7 +1451,8 @@ static void mt7996_woe_release_tx_token(struct mt76_dev *mdev, void *txwi)
 		mt76_set_tx_blocked(mdev, false);
 }
 
-static void mt7996_woe_abort_txwi(struct mt76_dev *mdev, void *txwi,
+static void mt7996_woe_abort_txwi(struct mt76_dev *mdev,
+				  struct mt76_wcid *wcid, void *txwi,
 				  struct mt76_txwi_cache *t,
 				  struct mt76_tx_info *tx_info)
 {
@@ -1466,19 +1467,20 @@ static void mt7996_woe_abort_txwi(struct mt76_dev *mdev, void *txwi,
 		u8 pktid = cb->pktid;
 
 		if (pktid >= MT_PACKET_ID_FIRST) {
-			struct mt76_wcid *wcid;
+			struct mt76_wcid *target = wcid;
 
 			rcu_read_lock();
 			spin_lock_bh(&mdev->status_lock);
-			if (cb->wcid < ARRAY_SIZE(mdev->wcid)) {
-				wcid = rcu_dereference(mdev->wcid[cb->wcid]);
-				if (wcid) {
-					idr_remove(&wcid->pktid, pktid);
-					if (idr_is_empty(&wcid->pktid))
-						list_del_init(&wcid->list);
-				}
+			if (!target && cb->wcid < ARRAY_SIZE(mdev->wcid))
+				target = rcu_dereference(mdev->wcid[cb->wcid]);
+			if (target &&
+			    idr_find(&target->pktid, pktid) == t->skb) {
+				idr_remove(&target->pktid, pktid);
+				if (idr_is_empty(&target->pktid))
+					list_del_init(&target->list);
 			}
 			cb->pktid = MT_PACKET_ID_NO_SKB;
+			cb->wcid = U16_MAX;
 			spin_unlock_bh(&mdev->status_lock);
 			rcu_read_unlock();
 		}
@@ -1490,6 +1492,7 @@ static void mt7996_woe_abort_txwi(struct mt76_dev *mdev, void *txwi,
 
 static int mt7996_woe_op_tx_add_buf(struct mt76_dev *mdev,
 				    struct mt76_queue *q,
+				    struct mt76_wcid *wcid,
 				    void *txwi,
 				    struct mt76_txwi_cache *t,
 				    struct mt76_tx_info *tx_info)
@@ -1506,7 +1509,7 @@ static int mt7996_woe_op_tx_add_buf(struct mt76_dev *mdev,
 
 	if (!b || !txwi || !tx_info) {
 		atomic64_inc(&zte_woe_tx_err);
-		mt7996_woe_abort_txwi(mdev, txwi, t, tx_info);
+		mt7996_woe_abort_txwi(mdev, wcid, txwi, t, tx_info);
 		return -ENODEV;
 	}
 
@@ -1524,7 +1527,7 @@ static int mt7996_woe_op_tx_add_buf(struct mt76_dev *mdev,
 	if (!cpu_txd) {
 		atomic64_inc(&zte_woe_tx_err);
 		spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
-		mt7996_woe_abort_txwi(mdev, txwi, t, tx_info);
+		mt7996_woe_abort_txwi(mdev, wcid, txwi, t, tx_info);
 		return -ENOMEM;
 	}
 
@@ -1533,7 +1536,7 @@ static int mt7996_woe_op_tx_add_buf(struct mt76_dev *mdev,
 		atomic64_inc(&zte_woe_tx_err);
 		zte_woe_rollback_cpu_txd(b->woe_id, txd_idx);
 		spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
-		mt7996_woe_abort_txwi(mdev, txwi, t, tx_info);
+		mt7996_woe_abort_txwi(mdev, wcid, txwi, t, tx_info);
 		return -ENOMEM;
 	}
 

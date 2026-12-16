@@ -13,7 +13,7 @@ sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[2]
 PATCHES = ROOT / 'target/linux/zte/patches-7.3'
-PATCH_766 = PATCHES / '766-net-zx279133-companion-fttr-0702-datapath.patch'
+PATCH_744 = PATCHES / '744-net-zx279133-companion-fttr-0702-datapath.patch'
 FTTR_FILES = (
     'drivers/net/ethernet/zte/zx279133.h',
     'drivers/net/ethernet/zte/zx279133-main.c',
@@ -36,7 +36,7 @@ def extract_struct(src, struct_prefix):
     return src[start:end] + '\n'
 
 
-def apply_fttr_series(root, verify_strict_from=766):
+def apply_fttr_series(root, verify_strict_from=744):
     wanted = {f.encode() for f in FTTR_FILES}
     (root / 'drivers/net/ethernet/zte').mkdir(parents=True, exist_ok=True)
     checked = []
@@ -88,22 +88,22 @@ class FttrClientIsolateTests(unittest.TestCase):
     def test_patch_series_dry_run_zero_fuzz_zero_offset(self):
         self.assertEqual(
             [name[:3] for name in self.checked],
-            ['766', '767', '768', '769', '770'],
+            ['744', '745', '746', '748', '749'],
         )
-        raw = PATCH_766.read_text()
-        header = raw.split('--- a/', 1)[0]
+        raw = PATCH_744.read_text()
+        header = raw.split('diff --git ', 1)[0]
         self.assertIn('fttr_client_isolate', header)
         self.assertIn('fttr_isolate_stats', header)
         self.assertIn('switchdev', header)
         self.assertIn('isolate_lock', header)
         for rel in FTTR_FILES:
             self.assertIn(f'--- a/{rel}\n+++ b/{rel}\n', raw)
-        # Ensure zero trailing whitespace on added lines in 766
+        # Ensure zero trailing whitespace on added lines in 744
         for lineno, line in enumerate(raw.splitlines(), 1):
             if line.startswith('+') and not line.startswith('+++'):
                 self.assertEqual(
                     line, line.rstrip(' \t'),
-                    f'766 patch line {lineno} has trailing whitespace',
+                    f'744 patch line {lineno} has trailing whitespace',
                 )
 
     def test_sysfs_and_hotpath_invariants(self):

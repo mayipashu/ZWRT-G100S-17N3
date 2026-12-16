@@ -246,18 +246,15 @@ fn prepare_uapi_headers(tmp_root: &Path) -> PathBuf {
     fs::create_dir_all(&linux_dir).expect("create uapi_inc/linux");
 
     let patch_npu = repo.join("target/linux/zte/patches-7.3/425-net-zx279133-ctl-ioctl.patch");
-    let patch_768 = repo.join("target/linux/zte/patches-7.3/768-net-zx279133-issue183-safety-fixes.patch");
     let patch_pon = repo.join("target/linux/zte/patches-7.3/420-net-zx279133-pon.patch");
 
     let npu_base = extract_new_file_from_patch(&patch_npu, "include/uapi/linux/zte_npu_ctl.h");
     let pon_hdr = extract_new_file_from_patch(&patch_pon, "include/uapi/linux/zte_pon.h");
 
-    // Verify patch 768 defines ZTE_NPU_FLOW_F_STAT_SHARED (1U << 5)
-    let p768_text = fs::read_to_string(&patch_768)
-        .unwrap_or_else(|e| panic!("failed to read {}: {}", patch_768.display(), e));
+    // Verify patch 425 defines ZTE_NPU_FLOW_F_STAT_SHARED (1U << 5)
     assert!(
-        p768_text.contains("+#define ZTE_NPU_FLOW_F_STAT_SHARED\t(1U << 5)"),
-        "patch 768 missing expected ZTE_NPU_FLOW_F_STAT_SHARED definition"
+        npu_base.contains("#define ZTE_NPU_FLOW_F_STAT_SHARED\t(1U << 5)"),
+        "patch 425 missing expected ZTE_NPU_FLOW_F_STAT_SHARED definition"
     );
 
     // Cross-check against /tmp/zte-uapi-extract/linux if present
@@ -315,7 +312,7 @@ fn prepare_uapi_headers(tmp_root: &Path) -> PathBuf {
 
     // Include only the additive UAPI hunk; never mirror its definitions in test code.
     let wan_patch = fs::read_to_string(repo.join(
-        "target/linux/zte/patches-7.3/773-net-zx279133-wan-binding-index.patch"
+        "target/linux/zte/patches-7.3/749-net-zx279133-dual-wan-binding-and-offload-summary.patch"
     )).expect("read WAN binding patch");
     let uapi = wan_patch.split_once("+++ b/include/uapi/linux/zte_npu_ctl.h\n")
         .expect("missing WAN UAPI hunk").1.split("\n--- a/").next().unwrap();

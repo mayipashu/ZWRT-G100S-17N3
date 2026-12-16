@@ -17,7 +17,7 @@ FILES = {NET + name for name in (
 )} | {SEC, 'include/uapi/linux/zte_npu_ctl.h', 'include/linux/zte_nppt_offload.h'}
 
 
-def replay(work, stop=773):
+def replay(work, stop=749):
     for file in FILES:
         (work / file).parent.mkdir(parents=True, exist_ok=True)
     checked = []
@@ -27,7 +27,7 @@ def replay(work, stop=773):
             break
         blocks = re.split(rb'(?m)(?=^--- (?:a/|/dev/null))', patch.read_bytes())
         selected = [b for b in blocks if any(('+++ b/' + f + '\n').encode() in b for f in FILES)]
-        if n in (771, 772, 773):
+        if n in (259, 749):
             assert selected and len(selected) == len(blocks) - 1, patch
             data = patch.read_bytes()
             p = subprocess.run(['patch', '--dry-run', '-p1', '-f', '-F0'],
@@ -46,6 +46,6 @@ def replay(work, stop=773):
 if __name__ == '__main__':
     with TemporaryDirectory() as tmp:
         done = replay(Path(tmp))
-        assert len(done) == 3
+        assert len(done) == 2
         for name in done:
             print('dry-run, no fuzz or offset:', name)

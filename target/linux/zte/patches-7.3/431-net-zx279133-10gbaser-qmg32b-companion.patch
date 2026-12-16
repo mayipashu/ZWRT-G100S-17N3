@@ -18,7 +18,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
 
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -76,6 +76,11 @@
+@@ -77,6 +77,11 @@
  #define ZX279133_LAN_MAX_MTU		(ZX279133_MAX_MTU + VLAN_HLEN)
  #define ZX279133_TX_RECLAIM_DELAY_MS	10
  #define ZX279133_MAX_PHYS_PORTS		4
@@ -30,7 +30,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  #define ZX279133_DATAPATH_USER_WAN	BIT(0)
  #define ZX279133_DATAPATH_USER_LAN	BIT(1)
  #define ZX279133_DATAPATH_USER_PORT(p)	BIT(2 + (p))
-@@ -999,6 +1004,10 @@
+@@ -1006,6 +1011,10 @@
  	bool is_zx279132;
  	bool has_pon_port;
  	bool multi_port_mode;
@@ -41,7 +41,33 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	u8 primary_xmac_index;
  	u8 primary_hw_port;
  	struct zx279133_phys_port phys_ports[ZX279133_MAX_PHYS_PORTS];
-@@ -1628,6 +1637,8 @@
+@@ -1340,6 +1349,17 @@
+ 	return eth->primary_hw_port == 6 ? 0U : 6U;
+ }
+ 
++static inline void zx279133_vlan_board_words(const struct zx279133_eth *eth,
++					     u32 words[ZX279133_SMMU0_WORDS])
++{
++	words[0] = 0xffc00000U;
++	words[1] = 0x0000ffffU;
++	words[2] = 0xffffffffU;
++	words[3] = 0x00003fffU;
++	if (eth && eth->zx201_tagging)
++		words[0] |= 0x000c0000U;
++}
++
+ static inline bool zx279133_is_pon_hw_port(const struct zx279133_eth *eth,
+ 					   u8 hw_port)
+ {
+@@ -1630,6 +1650,7 @@
+ 				    unsigned int smac_idx);
+ void zx279133_xmac_stats_work(struct work_struct *work);
+ 
++u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth);
+ int zx279133_hardware_prepare(struct zx279133_eth *eth);
+ int zx279133_vlan_config_sync(struct zx279133_eth *eth,
+ 			      const unsigned long *vids);
+@@ -1638,6 +1659,8 @@
  			    u16 vid, bool add);
  void zx279133_hardware_unprepare(struct zx279133_eth *eth);
  void zx279133_shutdown(struct zx279133_eth *eth);
@@ -52,7 +78,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  extern const struct zx279133_lan_service_ops zx279133_lan_service_ops;
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -1490,6 +1490,13 @@
+@@ -1601,6 +1601,13 @@
  			eth->primary_hw_port = 6;
  		}
  	}
@@ -66,7 +92,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
  		zx279133_netdev_stats_init(&eth->phys_ports[i].stats);
  	zx279133_netdev_stats_init(&eth->pon_stats);
-@@ -1820,6 +1827,11 @@
+@@ -1931,6 +1938,11 @@
  	eth->phylink_config.mac_capabilities =
  		MAC_2500FD | MAC_1000FD |
  		MAC_100 | MAC_10;
@@ -78,7 +104,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	__set_bit(PHY_INTERFACE_MODE_2500BASEX,
  		  eth->phylink_config.supported_interfaces);
  	__set_bit(PHY_INTERFACE_MODE_SGMII,
-@@ -1911,9 +1923,13 @@
+@@ -2022,9 +2034,13 @@
  	ndev->vlan_features |= NETIF_F_RXCSUM;
  	ndev->hw_features |= NETIF_F_RXHASH;
  	ndev->features |= NETIF_F_RXHASH;
@@ -95,7 +121,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	ndev->min_mtu = ETH_MIN_MTU;
  	ndev->max_mtu = ZX279133_MAX_MTU;
  	ret = of_get_ethdev_address(dev->of_node, ndev);
-@@ -2078,6 +2094,11 @@
+@@ -2189,6 +2205,11 @@
  		return dev_err_probe(dev, ret,
  				     "failed to populate LAN child devices\n");
  
@@ -317,7 +343,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  static_assert(ARRAY_SIZE(zx279133_ssch_offsets) ==
  	      ARRAY_SIZE(((struct zx279133_eth *)0)->ssch_saved));
  
-+static u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth)
++u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth)
 +{
 +	u64 clock = 0;
 +	unsigned int i;
@@ -629,7 +655,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	.ndo_stop		= zx279133_stop,
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -340,7 +340,8 @@
+@@ -406,7 +406,8 @@
  	u16 port = (word1 >> 16) & 0x3f;
  
  	if (eth->multi_port_mode)
@@ -639,7 +665,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  
  	if (lan_source)
  		return port == ZX279133_LAN_TX_PORT ||
-@@ -734,6 +735,10 @@
+@@ -834,6 +835,10 @@
  		u8 source_port = (word1 >> 16) & 0x3f;
  		u16 eth_proto;
  
@@ -650,7 +676,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  		if ((source_port == 0) || source_port >= 32 ||
  		    !(ctx->lan_port_mask & BIT(source_port)) ||
  		    zx279133_is_pon_hw_port(eth, source_port) ||
-@@ -1183,7 +1188,8 @@
+@@ -1306,7 +1311,8 @@
  				is_short_wifi_trap = true;
  		}
  		if ((!is_short_wifi_trap && len < ETH_HLEN) ||
@@ -660,7 +686,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			zx279133_stats_rx_error(eth, ndev);
  			zx279133_stats_rx_length_error(eth, ndev);
  			goto reuse_buffer;
-@@ -1547,6 +1553,8 @@
+@@ -1670,6 +1676,8 @@
  				}
  			}
  
@@ -669,7 +695,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			if (source_port >= ZX279133_WIFI_VPORT_BASE &&
  			    source_port <= ZX279133_WIFI_VPORT_MAX) {
  				rx_ndev = zx279133_wifi_vport_ndev_rcu(
-@@ -1558,8 +1566,43 @@
+@@ -1681,8 +1689,43 @@
  				skb->zte_wifi_punted = 1;
  				zx279133_wifi_note_punt(eth, source_port);
  			} else if (eth->multi_port_mode) {
@@ -714,7 +740,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  				} else if (source_port == 4) {
  					rx_ndev = eth->phys_ports[0].ndev;
  				} else if (source_port == 3) {
-@@ -1605,7 +1648,8 @@
+@@ -1728,7 +1771,8 @@
  					zx279133_idm_rx_prepare_dsa(skb, word1);
  				}
  			}
@@ -724,7 +750,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			    zx279133_idm_rx_parsed(eth, word1, lan_source) &&
  			    zx279133_idm_rx_l4_valid(skb)) {
  				skb->ip_summed = CHECKSUM_UNNECESSARY;
-@@ -1614,7 +1658,7 @@
+@@ -1737,7 +1781,7 @@
  			/* The terminal PPU program marks only parsed transport tuples.
  			 * XDP may have changed that tuple before XDP_PASS delivery.
  			 */
@@ -733,7 +759,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  				u32 meta3 = le32_to_cpu(READ_ONCE(desc->metadata[3]));
  				bool l4_valid = zx279133_idm_rx_l4_valid(skb);
  				bool esp_valid = !l4_valid &&
-@@ -2361,6 +2405,7 @@
+@@ -2491,6 +2535,7 @@
  	if (!READ_ONCE(eth->tx_stopping) &&
  	    tx->pending < ZX279133_IDM_TX_DEPTH - 1) {
  		struct net_device *pon = READ_ONCE(eth->pon_ndev);
@@ -741,7 +767,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  		int p;
  
  		if (__netif_subqueue_stopped(eth->ndev, queue))
-@@ -2374,6 +2419,13 @@
+@@ -2504,6 +2549,13 @@
  		if (pon && queue < pon->num_tx_queues && netif_running(pon) &&
  		    __netif_subqueue_stopped(pon, queue))
  			netif_wake_subqueue(pon, queue);
@@ -757,7 +783,61 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -2111,9 +2111,14 @@
+@@ -702,9 +702,7 @@
+ #define ZX279133_GLOBAL_ERAM_BASE_BLOCK	16384
+ #define ZX279133_WANID_BASE_BLOCK	16386
+ 
+-static const u32 zx279133_vlan0_entry[ZX279133_SMMU0_WORDS] = {
+-	0xffc00000, 0x0000ffff, 0xffffffff, 0x00003fff,
+-};
++/* Per-board SDT0 VLAN action row is computed by zx279133_vlan_board_words(). */
+ 
+ /*
+  * np_ppu_init() tail recovered from np.ko: the i-key response FIFO almost
+@@ -2065,23 +2063,28 @@
+ 	/* SDT0 is a 4096-entry, 128-bit VLAN action table. Apply the board-proven
+ 	 * port policy to VID 0 and, on DSA-switched boards, to VIDs 59..62.
+ 	 */
+-	ret = zx279133_smmu0_write(eth,
+-				  vlan_base << 7,
+-				  zx279133_vlan0_entry,
+-				  ARRAY_SIZE(zx279133_vlan0_entry),
+-				  ZX279133_SMMU0_CMD_WRITE);
+-	if (ret || eth->multi_port_mode)
+-		return ret;
+-
+-	for (vid = ZX279133_LAN_TRANSPORT_VID_MIN;
+-	     vid <= ZX279133_LAN_TRANSPORT_VID_MAX; vid++) {
++	{
++		u32 vlan0_entry[ZX279133_SMMU0_WORDS];
++
++		zx279133_vlan_board_words(eth, vlan0_entry);
+ 		ret = zx279133_smmu0_write(eth,
+-					  (vlan_base << 7) + vid * 128,
+-					  zx279133_vlan0_entry,
+-					  ARRAY_SIZE(zx279133_vlan0_entry),
++					  vlan_base << 7,
++					  vlan0_entry,
++					  ARRAY_SIZE(vlan0_entry),
+ 					  ZX279133_SMMU0_CMD_WRITE);
+-		if (ret)
++		if (ret || eth->multi_port_mode)
+ 			return ret;
++
++		for (vid = ZX279133_LAN_TRANSPORT_VID_MIN;
++		     vid <= ZX279133_LAN_TRANSPORT_VID_MAX; vid++) {
++			ret = zx279133_smmu0_write(eth,
++						  (vlan_base << 7) + vid * 128,
++						  vlan0_entry,
++						  ARRAY_SIZE(vlan0_entry),
++						  ZX279133_SMMU0_CMD_WRITE);
++			if (ret)
++				return ret;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -2111,9 +2114,14 @@
  			u8 sdt_wan = (active == ZX279133_WAN_PORT_NONE) ? 0x3fU :
  				     (zx279133_is_pon_hw_port(eth, active) ?
  				      (READ_ONCE(pon_sdt_wan_port) & 0x3fU) :
@@ -773,7 +853,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			if (!zx279133_qos_enabled())
  				data[3] &= ~BIT(26);
  		}
-@@ -2687,8 +2692,13 @@
+@@ -2687,8 +2695,13 @@
  				  data, 4, ZX279133_SMMU0_CMD_READ);
  	if (ret)
  		return ret;
@@ -787,7 +867,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	data[1] &= ~GENMASK(5, 0);
  	{
  		u8 *bytes = (u8 *)data;
-@@ -2818,9 +2828,11 @@
+@@ -2818,9 +2831,11 @@
  					   u32 hw_port, bool wan)
  {
  	u32 table[ZX279133_PRO_BLOCKS_PER_PORT][ZX279133_SMMU0_WORDS];
@@ -800,7 +880,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	};
  	u32 sdt6_entry[ZX279133_SMMU0_WORDS] = {
  		0x00000040, 0, 0, wan ? 0U : ZX279133_PORT_TYPE_LAN,
-@@ -2839,7 +2851,7 @@
+@@ -2839,7 +2854,7 @@
  	if (ret)
  		return ret;
  
@@ -809,7 +889,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	if (ret)
  		return ret;
  	if (hw_port == 5 || (hw_port == 6 && eth->primary_hw_port == 6)) {
-@@ -2870,13 +2882,16 @@
+@@ -2870,13 +2885,16 @@
  		if (ret)
  			return ret;
  		for (k = 0; k < ARRAY_SIZE(comp_cfg); k++) {
@@ -829,7 +909,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  		if (ret)
  			return ret;
  		ret = zx279133_mf_eram_entry_write(eth, comp_mem, mf_entry);
-@@ -2937,6 +2952,26 @@
+@@ -2937,6 +2955,26 @@
  				    hw_port) << 7,
  				   sdt6_entry, ARRAY_SIZE(sdt6_entry),
  				   ZX279133_SMMU0_CMD_WRITE);
@@ -856,7 +936,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	if (!ret && is_eth) {
  		if (wan)
  			eth->programmed_port_wan_mask |= BIT(hw_port);
-@@ -3163,7 +3198,8 @@
+@@ -3163,7 +3201,8 @@
  	ret = zx279133_spa_indirect_write(eth, 10, 10, 0x01f4000c);
  	if (ret)
  		return ret;
@@ -866,7 +946,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	if (ret)
  		return ret;
  	ret = zx279133_spa_indirect_write(eth, 10, 19, 0x00042000);
-@@ -3178,7 +3214,9 @@
+@@ -3178,7 +3217,9 @@
  	ret = zx279133_spa_indirect_write(eth, 5, 10, 0x01f4000c);
  	if (ret)
  		return ret;
@@ -877,7 +957,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	if (ret)
  		return ret;
  	ret = zx279133_spa_indirect_write(eth, 5, 14, 0x00650650);
-@@ -3227,7 +3265,9 @@
+@@ -3227,7 +3268,9 @@
  	ret = zx279133_spa_indirect_write(eth, hw_port, 10, 0x01f4000c);
  	if (ret)
  		return ret;
@@ -888,7 +968,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	if (ret)
  		return ret;
  	ret = zx279133_spa_indirect_write(eth, hw_port, 17, 0x0e014400);
-@@ -3420,6 +3460,7 @@
+@@ -3420,6 +3463,7 @@
  	{ 0x6e, 3, 0x6, 0x88 },    { 0x6b, 3, 0x4, 0x45 },
  	{ 0x6f, 3, 0x4, 0x44 },
  	{ 0x69, 4, 0xa0, 0x40000000 },
@@ -896,7 +976,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  };
  
  static const u32 zx279133_se_sdt_bit_len[8] = {
-@@ -3664,6 +3705,9 @@
+@@ -3664,6 +3708,9 @@
  		u32 type = zx279133_core_sdt_info[i][1];
  		u32 a = zx279133_core_sdt_info[i][2];
  		u32 b = zx279133_core_sdt_info[i][3];
@@ -906,7 +986,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  
  		switch (type) {
  		case 1:
-@@ -3677,6 +3721,20 @@
+@@ -3677,6 +3724,20 @@
  				return dev_err_probe(eth->dev, ret,
  					"SE ERAM SDT %#x write failed\n",
  					sdt_no);
@@ -927,7 +1007,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			if (type == 5) {
  				node[0] = depth << 2;
  				node[1] = (16 * (base & 0xffff)) |
-@@ -6038,7 +6096,7 @@
+@@ -6058,7 +6119,7 @@
  		mutex_lock(&eth->np_ind_lock);
  		ssch = readl(eth->base + ZX279133_SSCH_CFG);
  		ssch_orig = ssch;
@@ -936,7 +1016,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			ssch |= BIT(0) | BIT(1);
  		else
  			ssch = (ssch & ~BIT(0)) | BIT(1);
-@@ -6425,6 +6483,144 @@
+@@ -6447,6 +6508,144 @@
  	       ((u64)((width - 1U) & 0x1fU));
  }
  
@@ -1081,7 +1161,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
  					 u64 *prog,
  					 u64 d21_prog[ZX279133_PPU_L2BR_D21_WORDS])
-@@ -6476,8 +6672,12 @@
+@@ -6498,8 +6697,12 @@
  			    !(s->lan_untag_mask & BIT(p)))
  				continue;
  			if (ut_idx < 6U) {
@@ -1095,7 +1175,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  				ut_idx++;
  			}
  			break;
-@@ -6526,8 +6726,10 @@
+@@ -6548,8 +6751,10 @@
  				7022U, ZX279133_PPU_L2BR_D21_PC + 6U);
  			d21_prog[8] = zx279133_ppu_cbr_raw(924U, 15U, 4U, 2U,
  							   0U, false);
@@ -1108,7 +1188,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			d21_prog[10] = zx279133_ppu_cbr_raw(1591U, 2U, 4U, 1U,
  							    0U, true);
  			d21_prog[11] = zx279133_ppu_jmp_raw(
-@@ -6544,6 +6746,19 @@
+@@ -6566,6 +6771,19 @@
  			ext_prog[2U + ut_idx] = zx279133_ppu_jmp_raw(
  				7022U,
  				(u16)(ZX279133_PPU_L2BR_D13_EXT_PC + 2U + ut_idx));
@@ -1128,7 +1208,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  		}
  	}
  
-@@ -6589,10 +6804,14 @@
+@@ -6611,10 +6829,14 @@
  			ext_prog[tcoff + 0U] = zx279133_ppu_cbr_raw(
  				tg_nxt_pcs[k], 19U, 16U, 12U, lan_vid, true);
  			for (p = 1U; p <= 6U; p++) {
@@ -1144,7 +1224,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  				idx++;
  			}
  			if (idx <= 6U)
-@@ -6606,10 +6825,14 @@
+@@ -6628,10 +6850,14 @@
  				3U, 0U, 16U, lan_tci);
  			idx = 1U;
  			for (p = 1U; p <= 6U; p++) {
@@ -1160,7 +1240,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  				idx++;
  			}
  			if (idx <= 6U)
-@@ -7297,6 +7520,11 @@
+@@ -7321,6 +7547,11 @@
  		ret = zx279133_ppu_wifi_d15_prepare(eth, fw);
  		if (ret)
  			goto out_gate;
@@ -1172,7 +1252,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	}
  	p = fw->data + 8 * inst_num + 16;
  	end = fw->data + fw->size;
-@@ -7469,6 +7697,10 @@
+@@ -7495,6 +7726,10 @@
  
  		if (!zx279133_spa_indirect_read(eth, mem_id, 13, &value)) {
  			value = (value & ~GENMASK(23, 0)) | 0x8008;
@@ -1183,7 +1263,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			zx279133_spa_indirect_write(eth, mem_id, 13, value);
  		}
  	}
-@@ -7899,6 +8131,8 @@
+@@ -7925,6 +8160,8 @@
  		const u32 *entry = zx279133_core_sdt_info[i];
  		u32 bits, depth, sdt_base;
  
@@ -1194,7 +1274,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  		bits = zx279133_se_sdt_bit_len[entry[2] & 7];
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -503,7 +503,8 @@
+@@ -504,7 +504,8 @@
  		return np && np->eth != NULL;
  	if (np && np->eth && np->eth->multi_port_mode)
  		return (port >= 1 && port <= 5) ||
@@ -1204,7 +1284,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	return port >= 59 && port <= 62;
  }
  
-@@ -676,6 +677,8 @@
+@@ -677,6 +678,8 @@
  			*gemport = 0;
  			return ZX279133_FLOW_PORT_NONE;
  		}
@@ -1213,7 +1293,115 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  		/* All direct Ethernet WAN ports egress via SSCH (8 queues) */
  		if (role == ZX279133_FLOW_PORT_WAN && pon_tcont)
  			*pon_tcont = ZX279133_PON_TCONT_SSCH_WAN;
-@@ -2846,7 +2849,8 @@
+@@ -1287,9 +1290,11 @@
+ EXPORT_SYMBOL_GPL(zte_nppt_vlan_status);
+ 
+ /* A configured VLAN must admit the first packet before any flow exists. */
+-static const struct zte_nppt_vlan_row zx279133_vlan_board = {
+-	.words = { 4290772992U, 65535, 4294967295U, 16383 },
+-};
++static void zx279133_vlan_board_row(const struct zx279133_eth *eth,
++				    struct zte_nppt_vlan_row *row)
++{
++	zx279133_vlan_board_words(eth, row->words);
++}
+ 
+ static int zx279133_vlan_write_checked(struct zx279133_eth *eth, u16 vid,
+ 				       const struct zte_nppt_vlan_row *row)
+@@ -1308,19 +1313,20 @@
+ 
+ static int zx279133_vlan_board_check(struct zx279133_eth *eth)
+ {
+-	struct zte_nppt_vlan_row row;
++	struct zte_nppt_vlan_row board, row;
+ 	int ret;
+ 
++	zx279133_vlan_board_row(eth, &board);
+ 	ret = zx279133_native_vlan_get(eth, 0, &row);
+ 	if (ret)
+ 		return ret;
+-	return memcmp(&row, &zx279133_vlan_board, sizeof(row)) ? -ESTALE : 0;
++	return memcmp(&row, &board, sizeof(row)) ? -ESTALE : 0;
+ }
+ 
+ int zx279133_vlan_config_replay(struct zx279133_eth *eth)
+ {
+ 	struct zte_nppt *np = eth->flow_offload;
+-	struct zte_nppt_vlan_row row;
++	struct zte_nppt_vlan_row board, row;
+ 	unsigned long vid;
+ 	int ret;
+ 
+@@ -1331,6 +1337,7 @@
+ 		return -EUCLEAN;
+ 	if (bitmap_empty(np->configured_vlans, VLAN_N_VID))
+ 		return 0;
++	zx279133_vlan_board_row(eth, &board);
+ 	ret = zx279133_vlan_board_check(eth);
+ 	if (ret)
+ 		return ret;
+@@ -1340,13 +1347,13 @@
+ 			return ret;
+ 		/* NP prepare cleared SDT0. Do not adopt another owner's row. */
+ 		if (memchr_inv(&row, 0, sizeof(row)) &&
+-		    memcmp(&row, &zx279133_vlan_board, sizeof(row)))
++		    memcmp(&row, &board, sizeof(row)))
+ 			return -EBUSY;
+-		ret = zx279133_vlan_write_checked(eth, vid, &zx279133_vlan_board);
++		ret = zx279133_vlan_write_checked(eth, vid, &board);
+ 		if (ret)
+ 			return ret;
+ 		/* An identical owned row can remain after a failed prepare. */
+-		if (!memcmp(&row, &zx279133_vlan_board, sizeof(row)))
++		if (!memcmp(&row, &board, sizeof(row)))
+ 			continue;
+ 		np->vlan_originals[vid] = row;
+ 	}
+@@ -1392,6 +1399,9 @@
+ 		bitmap_copy(np->configured_vlans, vids, VLAN_N_VID);
+ 		return 0;
+ 	}
++	struct zte_nppt_vlan_row board;
++
++	zx279133_vlan_board_row(eth, &board);
+ 	ret = zx279133_vlan_board_check(eth);
+ 	if (ret)
+ 		return ret;
+@@ -1416,13 +1426,12 @@
+ 				if (ret)
+ 					goto out;
+ 				if (memchr_inv(&c->before, 0, sizeof(c->before)) &&
+-				    memcmp(&c->before, &zx279133_vlan_board,
+-					   sizeof(c->before))) {
++				    memcmp(&c->before, &board, sizeof(c->before))) {
+ 					ret = -EBUSY;
+ 					goto out;
+ 				}
+ 			}
+-			c->after = zx279133_vlan_board;
++			c->after = board;
+ 		}
+ 		for (attempted = 0; attempted < count;) {
+ 			struct vlan_change *c = &changes[attempted++];
+@@ -1465,7 +1474,7 @@
+ 		if (ret)
+ 			goto resync;
+ 		if (test_bit(vid, np->configured_vlans)) {
+-			if (memcmp(&c->before, &zx279133_vlan_board, sizeof(c->before))) {
++			if (memcmp(&c->before, &board, sizeof(c->before))) {
+ 				ret = -ESTALE;
+ 				goto resync;
+ 			}
+@@ -1475,7 +1484,7 @@
+ 				ret = -EBUSY;
+ 				goto resync;
+ 			}
+-			c->after = zx279133_vlan_board;
++			c->after = board;
+ 		}
+ 	}
+ 	for (attempted = 0; attempted < count;) {
+@@ -2844,7 +2853,8 @@
  		   hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
  		   !snap.lan_subif_idx[hw_port] &&
  		   (snap.lan_port_mask & BIT(hw_port))) {
@@ -1223,7 +1411,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  		*br_bit = (u8)BIT(match_k);
  		ok = true;
  	} else if (is_vlan_dev(dev)) {
-@@ -2860,7 +2864,9 @@
+@@ -2858,7 +2868,9 @@
  		    hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
  		    (snap.lan_tag_mask & BIT(hw_port)) &&
  		    snap.lan_subif_idx[hw_port] == port_ifindex) {
@@ -1234,3 +1422,59 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			*br_bit = (u8)BIT(match_k);
  			ok = true;
  		}
+@@ -3233,11 +3245,8 @@
+ 
+ struct zte_nppt_vlan *zte_nppt_vlan_get(struct zte_nppt *np, u16 vid)
+ {
+-	/* Board VID0 words observed and packet-tested in R12/R16. */
+-	static const struct zte_nppt_vlan_row board = {
+-		.words = { 4290772992U, 65535, 4294967295U, 16383 },
+-	};
+-	struct zte_nppt_vlan_row base, check;
++	/* Board VID0 words computed per-board by zx279133_vlan_board_row(). */
++	struct zte_nppt_vlan_row board, base, check;
+ 	struct zte_nppt_vlan *v;
+ 	int ret = zte_nppt_native_ready(np);
+ 
+@@ -3259,6 +3268,7 @@
+ 	if (!v)
+ 		return ERR_PTR(-ENOMEM);
+ 	v->vid = vid;
++	zx279133_vlan_board_row(np->eth, &board);
+ 	ret = zx279133_native_vlan_get(np->eth, 0, &base);
+ 	if (ret)
+ 		goto fail;
+--- a/drivers/net/ethernet/zte/zx279133-native.c
++++ b/drivers/net/ethernet/zte/zx279133-native.c
+@@ -565,10 +565,11 @@
+ 	return zx279133_native_sdt128_io(eth, 0, vid, data.words, true);
+ }
+ 
+-static bool zx279133_vlan_port_valid(u8 port)
++static bool zx279133_vlan_port_valid(const struct zx279133_eth *eth, u8 port)
+ {
+ 	return port <= 7 || (port >= 16 && port <= 39) ||
+-		(port >= 58 && port <= 63);
++		(port >= 58 && port <= 63) ||
++		(eth && eth->zx201_tagging && port == ZX279133_ZX201_UNI_PORT);
+ }
+ 
+ int zx279133_native_vlan_mode_get(struct zx279133_eth *eth, u16 vid, u8 port,
+@@ -577,7 +578,7 @@
+ 	struct zte_nppt_vlan_row row;
+ 	int ret;
+ 
+-	if (!mode || !zx279133_vlan_port_valid(port))
++	if (!mode || !zx279133_vlan_port_valid(eth, port))
+ 		return -EINVAL;
+ 	ret = zx279133_native_vlan_get(eth, vid, &row);
+ 	if (!ret)
+@@ -592,7 +593,7 @@
+ 	u32 shift;
+ 	int ret;
+ 
+-	if (mode > 3 || !zx279133_vlan_port_valid(port))
++	if (mode > 3 || !zx279133_vlan_port_valid(eth, port))
+ 		return -EINVAL;
+ 	ret = zx279133_native_vlan_get(eth, vid, &row);
+ 	if (ret)

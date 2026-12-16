@@ -60,7 +60,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +
 +config MFD_ZX279201
 +	tristate "ZTE ZX279201 companion switch management"
-+	depends on SPI && OF_MDIO
++	depends on SPI && OF_MDIO && GPIOLIB
 +	select REGMAP
 +	help
 +	  SPI register management, 10GBASE-R/2500BASE-X SerDes/PCS setup,
@@ -76,7 +76,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +obj-$(CONFIG_MFD_ZX279201)		+= zx279201.o
 --- /dev/null
 +++ b/drivers/mfd/zx279201.c
-@@ -0,0 +1,929 @@
+@@ -0,0 +1,1208 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Copyright (C) 2026 Enceka <enceka@yeah.net> */
 +#include <linux/bitfield.h>
@@ -84,6 +84,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +#include <linux/compat.h>
 +#include <linux/delay.h>
 +#include <linux/device.h>
++#include <linux/gpio/driver.h>
 +#include <linux/limits.h>
 +#include <linux/mdio.h>
 +#include <linux/miscdevice.h>
@@ -96,8 +97,13 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +#include <linux/uaccess.h>
 +#include <linux/unaligned.h>
 +
++#define ZX201_GPIO_OUT_REG		0x000038
++#define ZX201_GPIO_IN_REG		0x00003c
 +#define ZX201_ID_REG 0x4c
 +#define ZX201_ID 0x201d
++#define ZX201_MINIOLT_TX_DIS_REG	0x004400
++#define ZX201_MINIOLT_TX_DIS_BIT	BIT(0)
++#define ZX201_UX3326_RST_N_BIT		BIT(6)
 +
 +#define ZX201_INNERPORT_MAC		0x090000
 +#define ZX201_RJ45_MAC		0x0a0000
@@ -159,7 +165,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +static int miniolt_serdes = -1;
 +module_param(miniolt_serdes, int, 0444);
 +MODULE_PARM_DESC(miniolt_serdes,
-+		 "Initialize companion mini-OLT GPON SerDes (-1=DT, 0=off, 1=on)");
++		 "Initialize companion mini-OLT GPON SerDes at boot (-1=off/on-demand, 0=off, 1=on)");
 +
 +static int miniolt_compat = -1;
 +module_param(miniolt_compat, int, 0444);
@@ -183,6 +189,9 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +/* The factory ABI has one fixed device node. Serialize ioctls with unbind. */
 +static DEFINE_MUTEX(zx201_miniolt_lock);
 +static struct regmap *zx201_miniolt_map;
++static struct file *zx201_laser_owner;
++static bool zx201_pon_serdes_enabled;
++static bool zx201_miniolt_dt_present;
 +static struct {
 +	u64 reads;
 +	u64 writes;
@@ -217,14 +226,37 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +
 +static bool zx201_miniolt_reg_allowed(unsigned int reg, bool write)
 +{
-+	/* GPON control, GEM/DBA tables and management registers. */
++	/* Top status/IRQ/LED/optical, masked UX3326 GPIO6 & TX_DIS (0x004400). */
++	if (reg <= 0x00000a || reg == ZX201_GPIO_OUT_REG ||
++	    reg == ZX201_MINIOLT_TX_DIS_REG)
++		return true;
++
++	/* GPON OLT MAC, URSM rsm_des_0/1 (0x040000/0x440000), 4-TPID bridge. */
 +	if ((reg >= 0x030000 && reg <= 0x030fff) ||
 +	    (reg >= 0x040000 && reg <= 0x041fff) ||
++	    (reg >= 0x440000 && reg <= 0x441fff) ||
 +	    (reg >= 0x050000 && reg <= 0x050fff) || reg == 0x0b0035)
 +		return true;
 +
-+	return !write && (reg == ZX201_ID_REG || reg == ZX201_INNERPORT_MAC ||
-+			  reg == ZX201_INNERPORT_MAC + 1 || reg == ZX201_INNERPORT_MAC + 9);
++	return !write && (reg == ZX201_GPIO_IN_REG || reg == ZX201_ID_REG ||
++			  (reg >= 0x060000 && reg <= 0x060134) ||
++			  reg == 0x0b0021 ||
++			  reg == ZX201_INNERPORT_MAC ||
++			  reg == ZX201_INNERPORT_MAC + 1 ||
++			  reg == ZX201_INNERPORT_MAC + 9);
++}
++
++/*
++ * OLT GPON MAC / URSM / 4-TPID bridge blocks are clocked by the 2.5G GPON
++ * SerDes PLL (0x060054). Accessing them while the SerDes is powered off can
++ * wedge the ZX279201 internal SPI-APB bridge and disrupt the shared 2.5G lan1.
++ */
++static bool zx201_reg_needs_pon_serdes(unsigned int reg)
++{
++	return (reg >= 0x030000 && reg <= 0x030fff) ||
++	       (reg >= 0x040000 && reg <= 0x041fff) ||
++	       (reg >= 0x440000 && reg <= 0x441fff) ||
++	       (reg >= 0x050000 && reg <= 0x050fff);
 +}
 +
 +static long zx201_miniolt_ioctl(struct file *file, unsigned int cmd,
@@ -258,8 +290,25 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +		ret = -EACCES;
 +	else if (!zx201_miniolt_map)
 +		ret = -ENODEV;
-+	else if (write)
-+		ret = regmap_write(zx201_miniolt_map, reg, get_unaligned_be32(request.data));
++	else if (zx201_reg_needs_pon_serdes(reg) && !zx201_pon_serdes_enabled)
++		ret = -ENETDOWN;
++	else if (write) {
++		u32 wval = get_unaligned_be32(request.data);
++
++		if (reg == ZX201_GPIO_OUT_REG)
++			ret = regmap_update_bits(zx201_miniolt_map, reg,
++						 ZX201_UX3326_RST_N_BIT,
++						 wval & ZX201_UX3326_RST_N_BIT);
++		else if (reg == ZX201_MINIOLT_TX_DIS_REG)
++			ret = regmap_update_bits(zx201_miniolt_map, reg,
++						 ZX201_MINIOLT_TX_DIS_BIT,
++						 wval & ZX201_MINIOLT_TX_DIS_BIT);
++		else
++			ret = regmap_write(zx201_miniolt_map, reg, wval);
++		if (!ret && reg == ZX201_MINIOLT_TX_DIS_REG)
++			zx201_laser_owner = (wval & ZX201_MINIOLT_TX_DIS_BIT) ?
++					    NULL : file;
++	}
 +	else {
 +		ret = regmap_read(zx201_miniolt_map, reg, &value);
 +		if (!ret) {
@@ -276,8 +325,23 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +	return ret;
 +}
 +
++static int zx201_miniolt_release(struct inode *inode, struct file *file)
++{
++	mutex_lock(&zx201_miniolt_lock);
++	if (zx201_laser_owner == file) {
++		zx201_laser_owner = NULL;
++		if (zx201_miniolt_map)
++			regmap_set_bits(zx201_miniolt_map,
++					ZX201_MINIOLT_TX_DIS_REG,
++					ZX201_MINIOLT_TX_DIS_BIT);
++	}
++	mutex_unlock(&zx201_miniolt_lock);
++	return 0;
++}
++
 +static const struct file_operations zx201_miniolt_fops = {
 +	.owner = THIS_MODULE,
++	.release = zx201_miniolt_release,
 +	.unlocked_ioctl = zx201_miniolt_ioctl,
 +	.compat_ioctl = compat_ptr_ioctl,
 +};
@@ -292,6 +356,10 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +static void zx201_miniolt_unregister(void *unused)
 +{
 +	mutex_lock(&zx201_miniolt_lock);
++	zx201_laser_owner = NULL;
++	if (zx201_miniolt_map)
++		regmap_set_bits(zx201_miniolt_map, ZX201_MINIOLT_TX_DIS_REG,
++				ZX201_MINIOLT_TX_DIS_BIT);
 +	misc_deregister(&zx201_miniolt_dev);
 +	zx201_miniolt_map = NULL;
 +	mutex_unlock(&zx201_miniolt_lock);
@@ -572,21 +640,49 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +
 +static void zx201_disable_pon(void *context)
 +{
-+	struct regmap *map = context;
++	struct device *dev = context;
++	struct regmap *map = dev_get_drvdata(dev);
 +
++	mutex_lock(&zx201_miniolt_lock);
++	zx201_laser_owner = NULL;
++	if (map) {
++		if (of_property_read_bool(dev->of_node, "zte,miniolt-enable")) {
++			regmap_set_bits(map, ZX201_MINIOLT_TX_DIS_REG,
++					ZX201_MINIOLT_TX_DIS_BIT);
++			if (of_property_present(dev->of_node, "ux3326-reset-gpios"))
++				regmap_clear_bits(map, ZX201_GPIO_OUT_REG,
++						  ZX201_UX3326_RST_N_BIT);
++		}
++		regmap_clear_bits(map, ZX201_PON_CTRL, ZX201_PON_ENABLE);
++	}
++	zx201_pon_serdes_enabled = false;
++	zx201_miniolt_dt_present = false;
++	mutex_unlock(&zx201_miniolt_lock);
++}
++
++static void zx201_pon_power_off_locked(struct device *dev, struct regmap *map)
++{
++	zx201_laser_owner = NULL;
++	if (dev && of_property_read_bool(dev->of_node, "zte,miniolt-enable")) {
++		regmap_set_bits(map, ZX201_MINIOLT_TX_DIS_REG,
++				ZX201_MINIOLT_TX_DIS_BIT);
++		if (of_property_present(dev->of_node, "ux3326-reset-gpios"))
++			regmap_clear_bits(map, ZX201_GPIO_OUT_REG,
++					  ZX201_UX3326_RST_N_BIT);
++	}
++	zx201_pon_serdes_enabled = false;
 +	regmap_clear_bits(map, ZX201_PON_CTRL, ZX201_PON_ENABLE);
 +}
 +
-+static int zx201_configure_pon(struct device *dev, struct regmap *map)
++static int zx201_pon_power_on_locked(struct device *dev, struct regmap *map)
 +{
 +	unsigned int status;
 +	int ret;
 +
++	if (zx201_pon_serdes_enabled)
++		return 0;
 +	ret = regmap_multi_reg_write(map, zx201_pon_gpon_profile,
 +				     ARRAY_SIZE(zx201_pon_gpon_profile));
-+	if (ret)
-+		return ret;
-+	ret = devm_add_action_or_reset(dev, zx201_disable_pon, map);
 +	if (ret)
 +		return ret;
 +	ret = regmap_set_bits(map, ZX201_PON_CTRL, ZX201_PON_ENABLE);
@@ -594,11 +690,59 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +		ret = regmap_read_poll_timeout(map, ZX201_PON_PLL_STATUS, status,
 +					       status & ZX201_PON_PLL_LOCK,
 +					       2000, 2000000);
-+	if (ret)
-+		devm_release_action(dev, zx201_disable_pon, map);
-+
-+	return ret;
++	if (ret) {
++		regmap_clear_bits(map, ZX201_PON_CTRL, ZX201_PON_ENABLE);
++		return ret;
++	}
++	zx201_pon_serdes_enabled = true;
++	return 0;
 +}
++
++static ssize_t miniolt_power_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	bool en;
++
++	mutex_lock(&zx201_miniolt_lock);
++	en = zx201_pon_serdes_enabled;
++	mutex_unlock(&zx201_miniolt_lock);
++	return sysfs_emit(buf, "%u\n", en ? 1U : 0U);
++}
++
++static ssize_t miniolt_power_store(struct device *dev,
++				   struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct regmap *map = dev_get_drvdata(dev);
++	bool enable;
++	int ret;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (!map)
++		return -ENODEV;
++	if (kstrtobool(buf, &enable))
++		return -EINVAL;
++
++	mutex_lock(&zx201_miniolt_lock);
++	if (!zx201_miniolt_dt_present && miniolt_serdes <= 0) {
++		mutex_unlock(&zx201_miniolt_lock);
++		return -ENODEV;
++	}
++	if (enable) {
++		ret = zx201_pon_power_on_locked(dev, map);
++		if (!ret)
++			dev_info(dev, "mini-OLT GPON SerDes PLL locked (on-demand)\n");
++		else
++			dev_warn(dev, "mini-OLT GPON SerDes power-on failed: %d\n", ret);
++	} else {
++		zx201_pon_power_off_locked(dev, map);
++		ret = 0;
++	}
++	mutex_unlock(&zx201_miniolt_lock);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(miniolt_power);
 +
 +static ssize_t miniolt_serdes_show(struct device *dev,
 +				  struct device_attribute *attr, char *buf)
@@ -631,7 +775,13 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +	unsigned int init;
 +	int ret;
 +
++	mutex_lock(&zx201_miniolt_lock);
++	if (!zx201_pon_serdes_enabled) {
++		mutex_unlock(&zx201_miniolt_lock);
++		return sysfs_emit(buf, "powered_off\n");
++	}
 +	ret = regmap_read(map, ZX201_GPON_URX_INIT, &init);
++	mutex_unlock(&zx201_miniolt_lock);
 +	if (ret)
 +		return ret;
 +
@@ -647,6 +797,11 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +	unsigned int err, ok, bursts, ploam;
 +	int ret;
 +
++	mutex_lock(&zx201_miniolt_lock);
++	if (!zx201_pon_serdes_enabled) {
++		mutex_unlock(&zx201_miniolt_lock);
++		return sysfs_emit(buf, "powered_off\n");
++	}
 +	ret = regmap_read(map, ZX201_GPON_URX_PLOAM_ERR, &err);
 +	if (!ret)
 +		ret = regmap_read(map, ZX201_GPON_URX_PLOAM_OK, &ok);
@@ -654,6 +809,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +		ret = regmap_read(map, ZX201_GPON_URX_BURSTS, &bursts);
 +	if (!ret)
 +		ret = regmap_read(map, ZX201_GPON_URX_PLOAM, &ploam);
++	mutex_unlock(&zx201_miniolt_lock);
 +	if (ret)
 +		return ret;
 +
@@ -780,6 +936,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +static struct attribute *zx201_status_attrs[] = {
 +	&dev_attr_ethernet_links.attr,
 +	&dev_attr_ethernet_counters.attr,
++	&dev_attr_miniolt_power.attr,
 +	&dev_attr_miniolt_serdes.attr,
 +	&dev_attr_miniolt_gpon.attr,
 +	&dev_attr_miniolt_gpon_counters.attr,
@@ -909,6 +1066,89 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +	.cache_type = REGCACHE_NONE,
 +};
 +
++struct zx201_gpio {
++	struct gpio_chip gc;
++	struct regmap *map;
++	struct mutex lock;
++	u8 out_shadow;
++};
++
++static int zx201_gpio_get_direction(struct gpio_chip *gc, unsigned int offset)
++{
++	return GPIO_LINE_DIRECTION_OUT;
++}
++
++static int zx201_gpio_direction_input(struct gpio_chip *gc, unsigned int offset)
++{
++	return 0;
++}
++
++static int zx201_gpio_direction_output(struct gpio_chip *gc,
++				       unsigned int offset, int value)
++{
++	struct zx201_gpio *zg = gpiochip_get_data(gc);
++	int ret;
++
++	mutex_lock(&zg->lock);
++	if (value)
++		zg->out_shadow |= BIT(offset);
++	else
++		zg->out_shadow &= ~BIT(offset);
++	ret = regmap_update_bits(zg->map, ZX201_GPIO_OUT_REG,
++				 BIT(offset), value ? BIT(offset) : 0);
++	mutex_unlock(&zg->lock);
++	return ret;
++}
++
++static int zx201_gpio_get(struct gpio_chip *gc, unsigned int offset)
++{
++	struct zx201_gpio *zg = gpiochip_get_data(gc);
++	unsigned int val = 0;
++	int ret;
++
++	ret = regmap_read(zg->map, ZX201_GPIO_IN_REG, &val);
++	if (ret < 0)
++		return ret;
++	return !!(val & BIT(offset));
++}
++
++static int zx201_gpio_set(struct gpio_chip *gc, unsigned int offset, int value)
++{
++	return zx201_gpio_direction_output(gc, offset, value);
++}
++
++static int zx201_gpio_register(struct device *dev, struct regmap *map)
++{
++	struct zx201_gpio *zg;
++	unsigned int init_val = 0;
++
++	if (!of_property_read_bool(dev->of_node, "gpio-controller"))
++		return 0;
++
++	zg = devm_kzalloc(dev, sizeof(*zg), GFP_KERNEL);
++	if (!zg)
++		return -ENOMEM;
++
++	mutex_init(&zg->lock);
++	zg->map = map;
++	if (!regmap_read(map, ZX201_GPIO_OUT_REG, &init_val))
++		zg->out_shadow = (u8)(init_val & 0xffU);
++
++	zg->gc.label = dev_name(dev);
++	zg->gc.parent = dev;
++	zg->gc.owner = THIS_MODULE;
++	zg->gc.base = -1;
++	zg->gc.ngpio = 8;
++	zg->gc.can_sleep = true;
++	zg->gc.get_direction = zx201_gpio_get_direction;
++	zg->gc.direction_input = zx201_gpio_direction_input;
++	zg->gc.direction_output = zx201_gpio_direction_output;
++	zg->gc.get = zx201_gpio_get;
++	zg->gc.set = zx201_gpio_set;
++
++	return devm_gpiochip_add_data(dev, &zg->gc, zg);
++}
++
 +static int zx201_probe(struct spi_device *spi)
 +{
 +	struct zx201_bus *bus;
@@ -961,17 +1201,42 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +			 id & ZX201_UNI_CDR_LOCK ? "locked" : "unlocked");
 +
 +	dt_miniolt = of_property_read_bool(spi->dev.of_node, "zte,miniolt-enable");
-+	en_serdes = miniolt_serdes >= 0 ? !!miniolt_serdes : dt_miniolt;
++	en_serdes = miniolt_serdes > 0;
 +	en_compat = miniolt_compat >= 0 ? !!miniolt_compat : dt_miniolt;
 +
++	spi_set_drvdata(spi, regmap);
++
++	mutex_lock(&zx201_miniolt_lock);
++	zx201_miniolt_dt_present = dt_miniolt;
++	zx201_pon_serdes_enabled = false;
++	if (dt_miniolt) {
++		/* Cold-boot safety: keep 1490nm TX disabled, UX3326 in reset,
++		 * and GPON OLT SerDes powered off until zte-fttrd starts.
++		 */
++		zx201_pon_power_off_locked(&spi->dev, regmap);
++	}
++	mutex_unlock(&zx201_miniolt_lock);
++
++	ret = zx201_gpio_register(&spi->dev, regmap);
++	if (ret)
++		return dev_err_probe(&spi->dev, ret, "GPIO controller setup failed\n");
++
++	if (dt_miniolt || en_serdes) {
++		ret = devm_add_action_or_reset(&spi->dev, zx201_disable_pon,
++					       &spi->dev);
++		if (ret)
++			return ret;
++	}
++
 +	if (en_serdes) {
-+		ret = zx201_configure_pon(&spi->dev, regmap);
++		mutex_lock(&zx201_miniolt_lock);
++		ret = zx201_pon_power_on_locked(&spi->dev, regmap);
++		mutex_unlock(&zx201_miniolt_lock);
 +		if (ret)
 +			dev_warn(&spi->dev, "mini-OLT GPON SerDes setup failed: %d\n", ret);
 +		else
 +			dev_info(&spi->dev, "mini-OLT GPON SerDes PLL locked\n");
 +	}
-+	spi_set_drvdata(spi, regmap);
 +	ret = devm_device_add_group(&spi->dev, &zx201_status_group);
 +	if (ret)
 +		dev_warn(&spi->dev, "failed to expose companion status: %d\n", ret);
@@ -994,12 +1259,26 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +	{ }
 +};
 +MODULE_DEVICE_TABLE(spi, zx201_spi_ids);
++static void zx201_shutdown(struct spi_device *spi)
++{
++	struct regmap *map = spi_get_drvdata(spi);
++
++	if (!map)
++		return;
++	if (of_property_read_bool(spi->dev.of_node, "zte,miniolt-enable")) {
++		mutex_lock(&zx201_miniolt_lock);
++		zx201_pon_power_off_locked(&spi->dev, map);
++		mutex_unlock(&zx201_miniolt_lock);
++	}
++}
++
 +static struct spi_driver zx201_driver = {
 +	.driver = {
 +		.name = "zx279201",
 +		.of_match_table = zx201_of_match,
 +	},
 +	.probe = zx201_probe,
++	.shutdown = zx201_shutdown,
 +	.id_table = zx201_spi_ids,
 +};
 +module_spi_driver(zx201_driver);

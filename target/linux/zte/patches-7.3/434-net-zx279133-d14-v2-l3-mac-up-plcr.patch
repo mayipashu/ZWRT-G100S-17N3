@@ -1,6 +1,6 @@
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -4586,23 +4586,32 @@
+@@ -4589,23 +4589,32 @@
  		0x0000000000000000ULL, /* 6855: pad */
  	};
  	/*
@@ -49,7 +49,7 @@
  	};
  	u64 block[4];
  	unsigned int i;
-@@ -4618,6 +4627,8 @@
+@@ -4621,6 +4630,8 @@
  		    0x0108012f88114bc0ULL ||
  	    get_unaligned_be64(fw->data + 16 + 607 * 8) !=
  		    0x0290128c00144127ULL ||
@@ -58,7 +58,7 @@
  	    get_unaligned_be64(fw->data + 16 + 668 * 8) !=
  		    0x0503c13000000525ULL ||
  	    get_unaligned_be64(fw->data + 16 + 807 * 8) !=
-@@ -4685,18 +4696,31 @@
+@@ -4688,18 +4699,31 @@
  	ret = zx279133_ppu_hash_write(eth, 6860, &sg351_pppoe_tramp[4]);
  	if (ret)
  		return ret;

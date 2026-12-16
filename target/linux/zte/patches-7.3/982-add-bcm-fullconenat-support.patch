@@ -1,5 +1,7 @@
---- a/net/netfilter/nf_nat_masquerade.c	2026-11-30 21:34:25.311143643 +0800
-+++ b/net/netfilter/nf_nat_masquerade.c	2026-11-30 21:34:25.318143221 +0800
+diff --git a/net/netfilter/nf_nat_masquerade.c b/net/netfilter/nf_nat_masquerade.c
+index c2a85bd84..47a9c2964 100644
+--- a/net/netfilter/nf_nat_masquerade.c
++++ b/net/netfilter/nf_nat_masquerade.c
 @@ -8,6 +8,9 @@
  #include <linux/netfilter_ipv6.h>
  
@@ -10,7 +12,7 @@
  
  struct masq_dev_work {
  	struct work_struct work;
-@@ -24,6 +27,124 @@
+@@ -24,6 +27,124 @@ static DEFINE_MUTEX(masq_mutex);
  static unsigned int masq_refcnt __read_mostly;
  static atomic_t masq_worker_count __read_mostly;
  
@@ -135,7 +137,7 @@
  unsigned int
  nf_nat_masquerade_ipv4(struct sk_buff *skb, unsigned int hooknum,
  		       const struct nf_nat_range2 *range,
-@@ -61,6 +182,80 @@
+@@ -61,6 +182,80 @@ nf_nat_masquerade_ipv4(struct sk_buff *skb, unsigned int hooknum,
  	if (nat)
  		nat->masq_index = out->ifindex;
  
@@ -214,9 +216,9 @@
 +	}
 +
  	/* Transfer from original range. */
- 	memset(&newrange.min_addr, 0, sizeof(newrange.min_addr));
- 	memset(&newrange.max_addr, 0, sizeof(newrange.max_addr));
-@@ -319,6 +514,23 @@
+ 	memset(&newrange, 0, sizeof(newrange));
+ 	newrange.flags       = range->flags | NF_NAT_RANGE_MAP_IPS;
+@@ -319,6 +514,23 @@ int nf_nat_masquerade_inet_register_notifiers(void)
  	if (ret)
  		goto err_unreg_inet;
  
@@ -240,7 +242,7 @@
  	mutex_unlock(&masq_mutex);
  	return ret;
  err_unreg_inet:
-@@ -335,11 +547,16 @@
+@@ -335,11 +547,16 @@ EXPORT_SYMBOL_GPL(nf_nat_masquerade_inet_register_notifiers);
  
  void nf_nat_masquerade_inet_unregister_notifiers(void)
  {
@@ -257,7 +259,7 @@
  	unregister_netdevice_notifier(&masq_dev_notifier);
  	unregister_inetaddr_notifier(&masq_inet_notifier);
  #if IS_ENABLED(CONFIG_IPV6)
-@@ -347,5 +564,10 @@
+@@ -347,5 +564,10 @@ void nf_nat_masquerade_inet_unregister_notifiers(void)
  #endif
  out_unlock:
  	mutex_unlock(&masq_mutex);
@@ -268,9 +270,11 @@
 +	}
  }
  EXPORT_SYMBOL_GPL(nf_nat_masquerade_inet_unregister_notifiers);
---- a/net/netfilter/xt_MASQUERADE.c	2026-11-30 21:34:25.312143582 +0800
-+++ b/net/netfilter/xt_MASQUERADE.c	2026-11-30 21:34:25.318143221 +0800
-@@ -41,6 +41,8 @@
+diff --git a/net/netfilter/xt_MASQUERADE.c b/net/netfilter/xt_MASQUERADE.c
+index cea488cec..e8c109748 100644
+--- a/net/netfilter/xt_MASQUERADE.c
++++ b/net/netfilter/xt_MASQUERADE.c
+@@ -41,6 +41,8 @@ masquerade_tg(struct sk_buff *skb, const struct xt_action_param *par)
  	range.flags = mr->range[0].flags;
  	range.min_proto = mr->range[0].min;
  	range.max_proto = mr->range[0].max;

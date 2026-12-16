@@ -207,7 +207,7 @@ class KernelSlots(Fixture):
         driver = self.driver_sources()
         qos = (driver / 'zx279133-qos.c').read_text()
         np = (driver / 'zx279133-np.c').read_text()
-        self.assertEqual(qos.count('zx279133_qos_slot_name(eth, p, ifname);'), 2)
+        self.assertEqual(qos.count('zx279133_qos_slot_ndev(eth, p)'), 2)
         self.build('''
 #include <assert.h>
 #include <errno.h>
@@ -234,7 +234,7 @@ static int readers;
 struct net_device { char name[16]; bool running, carrier, bridged; };
 struct zx279133_eth {
     struct net_device *ndev, *companion_lan_ndev, *lan_ndev, *pon_ndev;
-    bool has_pon_port, primary_link_up;
+    bool has_pon_port, primary_link_up, zx201_tagging;
     u8 primary_hw_port, primary_xmac_index;
     struct { struct net_device *usb_ndev; } usb;
     struct { struct net_device *ndev; u8 mac_index, hw_port; bool link_up; } phys_ports[4];
@@ -248,13 +248,12 @@ int main(void)
     struct net_device lan = { "lan1", true, false, true };
     struct net_device pon = { .name="pon" };
     struct zx279133_eth e = { .ndev=&mac, .companion_lan_ndev=&lan,
-        .primary_hw_port=5, .primary_link_up=true, .has_pon_port=true, .pon_ndev=&pon };
-    char name[IFNAMSIZ];
+        .primary_hw_port=5, .primary_link_up=true, .has_pon_port=true, .pon_ndev=&pon,
+        .zx201_tagging=true };
     assert(zx279133_qos_slot(&e, &mac) == 4);
     assert(zx279133_qos_slot(&e, &lan) == 4);
     assert(zx279133_qos_slot(&e, &pon) == 6);
-    zx279133_qos_slot_name(&e, 4, name);
-    assert(!strcmp(name, "lan1"));
+    assert(zx279133_qos_slot_ndev(&e, 4) == &lan);
     assert(!zx279133_multi_eth_port_link_up(&e, 5));
     assert(zx279133_multi_eth_port_bridged(&e, 5));
     lan.carrier = true;
@@ -263,16 +262,14 @@ int main(void)
     assert(!zx279133_multi_eth_port_link_up(&e, 5));
     e.companion_lan_ndev = NULL;
     assert(zx279133_qos_slot(&e, &lan) == -EOPNOTSUPP);
-    zx279133_qos_slot_name(&e, 4, name);
-    assert(!strcmp(name, "eth0"));
+    assert(zx279133_qos_slot_ndev(&e, 4) == &mac);
     assert(zx279133_multi_eth_port_link_up(&e, 5));
     assert(!zx279133_multi_eth_port_bridged(&e, 5));
     e.primary_xmac_index = 1;
     e.lan_ndev = &lan;
     assert(zx279133_qos_slot(&e, &mac) == 5);
     assert(zx279133_qos_slot(&e, &lan) == 4);
-    zx279133_qos_slot_name(&e, 5, name);
-    assert(!strcmp(name, "eth0"));
+    assert(zx279133_qos_slot_ndev(&e, 5) == &mac);
     assert(!readers);
 }
 ''')

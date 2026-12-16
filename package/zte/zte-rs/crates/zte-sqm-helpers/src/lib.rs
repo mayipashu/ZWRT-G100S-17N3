@@ -6,6 +6,7 @@
 //! and `args[1..]` are the CLI subcommand arguments.
 
 pub mod common;
+pub mod diag;
 pub mod mru;
 pub mod npu_status;
 pub mod uci_compat;
@@ -32,4 +33,9 @@ pub fn main_zte_mru(args: &[String]) -> i32 {
 /// Entrypoint for `/usr/sbin/zte-wifi7`.
 pub fn main_zte_wifi7(args: &[String]) -> i32 {
     wifi7::run(cli_args(args))
+}
+
+/// Entrypoint for `/usr/sbin/zte-diag`.
+pub fn main_zte_diag(args: &[String]) -> i32 {
+    diag::run(cli_args(args))
 }

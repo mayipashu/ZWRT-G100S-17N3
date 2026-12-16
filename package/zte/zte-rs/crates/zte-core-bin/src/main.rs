@@ -54,7 +54,7 @@ mod tests {
     #[cfg(not(feature = "native-os"))]
     #[test]
     fn production_has_no_alternate_init_or_flash_path() {
-        assert_eq!(APPLETS.len(), 23);
+        assert_eq!(APPLETS.len(), 25);
         for name in ["init", "sysupgrade", "zwrt-netd", "zte-agentd", "zwrt-cockpit"] {
             assert!(dispatch::find_applet(APPLETS, name).is_none());
         }
@@ -63,8 +63,8 @@ mod tests {
 
     #[cfg(feature = "cockpit")]
     #[test]
-    fn registers_all_39_unique_applets_and_preserves_all_legacy_symlinks() {
-        assert_eq!(APPLETS.len(), 39);
+    fn registers_all_41_unique_applets_and_preserves_all_legacy_symlinks() {
+        assert_eq!(APPLETS.len(), 41);
         let expected_2_0 = [
             "init",
             "zwrt-init",
@@ -90,6 +90,7 @@ mod tests {
             "client-limits",
             "zx279133-wan-ports",
             "cpupin",
+            "zte-lowlat",
             "sqm-npu-ctl",
             "sqm-npu-autorate",
             "zte-pon-calibrate",
@@ -101,6 +102,7 @@ mod tests {
             "zte-npu-status",
             "zte-mru",
             "zte-wifi7",
+            "zte-diag",
             "zte-fwslot",
             "zte-wlan-caldata",
             "zx-sec-ctl",
@@ -109,7 +111,7 @@ mod tests {
             "zte-iptv-ctl",
         ];
         let names: HashSet<&str> = APPLETS.iter().map(|a| a.name).collect();
-        assert_eq!(names.len(), 39);
+        assert_eq!(names.len(), 41);
         for name in expected_2_0.iter().chain(expected_legacy.iter()) {
             assert!(names.contains(name), "missing applet: {name}");
         }

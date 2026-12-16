@@ -29,6 +29,12 @@
 				],
 				"/usr/sbin/zte-mru status": [
 					"exec"
+				],
+				"/usr/sbin/zte-lowlat status": [
+					"exec"
+				],
+				"/usr/sbin/zte-diag status": [
+					"exec"
 				]
 			},
 			"uci": [
@@ -79,10 +85,25 @@
 				"/usr/sbin/zte-wifi7 set-mlo 1": [
 					"exec"
 				],
+				"/usr/sbin/zte-wifi7 heal": [
+					"exec"
+				],
 				"/usr/sbin/zte-mru set 0": [
 					"exec"
 				],
 				"/usr/sbin/zte-mru set 1": [
+					"exec"
+				],
+				"/usr/sbin/zte-lowlat set-aql auto": [
+					"exec"
+				],
+				"/usr/sbin/zte-lowlat set-aql gaming": [
+					"exec"
+				],
+				"/usr/sbin/zte-lowlat set-aql throughput": [
+					"exec"
+				],
+				"/usr/sbin/zte-diag run": [
 					"exec"
 				]
 			},

@@ -665,6 +665,7 @@ pub struct ArpEntry {
 
 #[derive(Clone, Debug)]
 pub struct LeaseEntry {
+    pub expiry: u64,
     pub mac: [u8; 6],
     pub ip: String,
     pub hostname: String,
@@ -708,9 +709,9 @@ pub fn parse_dhcp_leases_text(text: &str, cap: usize) -> Vec<LeaseEntry> {
         else {
             continue;
         };
-        if exp_s.parse::<u64>().is_err() {
+        let Ok(expiry) = exp_s.parse::<u64>() else {
             continue;
-        }
+        };
         let Some(mac) = parse_mac_str(mac_s) else {
             continue;
         };
@@ -720,6 +721,7 @@ pub fn parse_dhcp_leases_text(text: &str, cap: usize) -> Vec<LeaseEntry> {
             host_s.chars().take(63).collect()
         };
         out.push(LeaseEntry {
+            expiry,
             mac,
             ip: ip_s.to_string(),
             hostname,

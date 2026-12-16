@@ -485,7 +485,7 @@ Subject: [PATCH] mtd: rawnand: denali: add ZTE ZX279133 single-bank PIO and part
  
  	dchip = devm_kzalloc(denali->dev, struct_size(dchip, sels, nsels),
  			     GFP_KERNEL);
-@@ -97,16 +162,55 @@
+@@ -97,16 +162,72 @@
  	dchip->nsels = nsels;
  
  	for (i = 0; i < nsels; i++) {
@@ -543,10 +543,27 @@ Subject: [PATCH] mtd: rawnand: denali: add ZTE ZX279133 single-bank PIO and part
 +		return -ENODEV;
 +#endif
 +	return 0;
++}
++
++static bool denali_dt_needs_read_only(const struct device_node *np)
++{
++	struct device_node *child;
++
++	if (of_property_read_bool(np, "read-only"))
++		return true;
++
++	for_each_available_child_of_node(np, child) {
++		if (of_device_is_compatible(child, "dynamic-partitions")) {
++			of_node_put(child);
++			return true;
++		}
++	}
++
++	return false;
  }
  
  static int denali_dt_probe(struct platform_device *pdev)
-@@ -117,6 +221,10 @@
+@@ -117,6 +238,10 @@
  	struct denali_controller *denali;
  	int ret;
  
@@ -557,13 +574,13 @@ Subject: [PATCH] mtd: rawnand: denali: add ZTE ZX279133 single-bank PIO and part
  	dt = devm_kzalloc(dev, sizeof(*dt), GFP_KERNEL);
  	if (!dt)
  		return -ENOMEM;
-@@ -131,7 +239,15 @@
+@@ -131,7 +256,15 @@
  	denali->oob_skip_bytes = data->oob_skip_bytes;
  	denali->ecc_caps = data->ecc_caps;
  
-+	if (of_machine_is_compatible("zte,133") &&
-+	    of_device_is_compatible(dev->of_node, "zxic,zx-denali-nand") &&
-+	    of_property_read_bool(dev->of_node, "bbt-use-ram"))
++	if (of_device_is_compatible(dev->of_node, "zxic,zx-denali-nand") &&
++	    of_property_read_bool(dev->of_node, "bbt-use-ram") &&
++	    denali_dt_needs_read_only(dev->of_node))
 +		denali->caps |= DENALI_CAP_READ_ONLY;
 +
  	denali->dev = dev;

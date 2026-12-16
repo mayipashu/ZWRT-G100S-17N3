@@ -228,34 +228,22 @@ int main(void)
             subprocess.run([exe], check=True)
 
     def test_kernel_stat_group_1hz_patch(self):
-        patch = (ROOT / 'target/linux/zte/patches-7.3/774-net-zx279133-stat-group-1hz.patch').read_text()
-        self.assertIn('drivers/net/ethernet/zte/zx279133-shared-stats.h', patch)
-        self.assertIn('-\tu64 epoch = div_u64(get_jiffies_64(), 3 * HZ);', patch)
-        self.assertIn('+\tu64 epoch = div_u64(get_jiffies_64(), max_t(u32, 1U, HZ / 2));', patch)
-        self.assertIn('drivers/net/ethernet/zte/zx279133-offload-debug.h', patch)
-        self.assertIn('group_sample_ms=1000', patch)
+        p320 = (ROOT / 'target/linux/zte/patches-7.3/320-net-zx279133-npu-interfaces.patch').read_text()
+        # ZFP V4.0 folds 1Hz stat-group sampling (HZ / 2 epoch + group_sample_ms=1000) into 320.
+        self.assertIn('u64 epoch = div_u64(get_jiffies_64(), max_t(u32, 1U, HZ / 2));', p320)
+        self.assertIn('group_sample_ms=1000', p320)
 
     def test_kernel_sw_direct_encap_acct_patch(self):
-        p776 = (ROOT / 'target/linux/zte/patches-7.3/776-netfilter-flowtable-sw-direct-encap-acct.patch').read_text()
         p300 = (ROOT / 'target/linux/zte/patches-7.3/300-netfilter-flowtable-lifecycle.patch').read_text()
-        # Structural & ABI safety checks
-        self.assertIn('--- a/net/netfilter/nf_flow_table_core.c', p776)
-        self.assertIn('--- a/net/netfilter/nf_flow_table_ip.c', p776)
-        self.assertNotIn('--- a/include/', p776)
-        self.assertNotIn('struct net_device {', p776)
-        self.assertNotIn('struct flow_offload_tuple {', p776)
-        self.assertEqual(p776.count('+\tnf_flow_encap_sw_acct(flow, dir, skb);'), 2)
-        # Ensure zero line-count drift in nf_flow_table_core.c so 984 stays 0-offset
-        core_section = p776[p776.index('--- a/net/netfilter/nf_flow_table_core.c'):
-                            p776.index('--- a/net/netfilter/nf_flow_table_ip.c')]
-        core_added = sum(1 for l in core_section.splitlines() if l.startswith('+') and not l.startswith('+++'))
-        core_removed = sum(1 for l in core_section.splitlines() if l.startswith('-') and not l.startswith('---'))
-        self.assertEqual(core_added, core_removed)
+        # ZFP V4.0 folds sw direct-xmit encap accounting directly into 300.
+        self.assertIn('--- a/net/netfilter/nf_flow_table_core.c', p300)
+        self.assertIn('--- a/net/netfilter/nf_flow_table_ip.c', p300)
+        self.assertEqual(p300.count('+\tnf_flow_encap_sw_acct(flow, dir, skb);'), 2)
 
-        # Extract the exact patched nf_flow_encap_sw_acct() from 776 and
-        # nf_flow_encap_dev/tx_acct/rx_acct from 300+776, compile with -Werror,
+        # Extract the exact patched nf_flow_encap_sw_acct() and
+        # nf_flow_encap_dev/tx_acct/rx_acct from 300, compile with -Werror,
         # and verify symmetric PPPoE/bridge/tunnel accounting with zero double-count.
-        ip_section = p776[p776.index('--- a/net/netfilter/nf_flow_table_ip.c'):]
+        ip_section = p300[p300.index('--- a/net/netfilter/nf_flow_table_ip.c'):]
         sw_fn_lines = []
         in_fn = False
         for line in ip_section.splitlines():
@@ -266,7 +254,7 @@ int main(void)
                     sw_fn_lines.append(line[1:])
                 if line == '+}':
                     break
-        self.assertTrue(sw_fn_lines, 'nf_flow_encap_sw_acct not found in 776 patch')
+        self.assertTrue(sw_fn_lines, 'nf_flow_encap_sw_acct not found in 300 patch')
         sw_fn = '\n'.join(sw_fn_lines) + '\n'
 
         core_fn_lines = []
@@ -280,13 +268,6 @@ int main(void)
                 if line == ' static void flow_offload_del(struct nf_flowtable *flow_table,':
                     break
         core_fn = '\n'.join(core_fn_lines) + '\n'
-        core_fn = core_fn.replace(
-            '\tif (tuple->xmit_type != FLOW_OFFLOAD_XMIT_DIRECT ||\n'
-            '\t    tuple->out.encap_ifidx == tuple->out.ifidx)',
-            '\tif (tuple->xmit_type != FLOW_OFFLOAD_XMIT_DIRECT ||\n'
-            '\t    !tuple->out.encap_ifidx || tuple->out.encap_ifidx == tuple->out.ifidx)',
-            1,
-        )
         self.assertIn('!tuple->out.encap_ifidx', core_fn)
 
         common = (C / 'rpcd/home_common.inc').read_text()

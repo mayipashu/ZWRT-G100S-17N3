@@ -1124,9 +1124,32 @@ async function runLiveRenderSuite() {
 	assert.equal(dlCurveSegments(), 2);
 	assert.equal(speeds3[0].querySelector('strong').textContent, '371.0');
 	assert.equal(speeds3[2].querySelector('strong').textContent, '6.2');
+
+	// Verify FerroOS brand wordmark & optional ZFP V4.0 O(1) ZCAM capacity + native multicast display in accel modal
+	assert.match(root3.textContent, /FerroOS/, 'Homepage must render FerroOS branding');
+	curHome3 = makeHomePayload({
+		ts_ms: 16000,
+		npu: {
+			offload_enabled: true, hw_offload_enabled: true, fullcone: 2,
+			conntrack_hw: 300, conntrack_sw: 10, conntrack_total: 310,
+			zcam_used: 142, zcam_capacity: 5120, hw_flow_pct: 96.8,
+			mcast_offload: true, mcast_active_groups: 4,
+			zx279201_ready: true, zx279201_speed_mbps: 2500
+		}
+	});
+	await poll3[0].fn();
+	await flushMicrotasks();
+	const accelBtn = root3.querySelector('[data-detail="accel"]');
+	assert.ok(accelBtn, 'accel topology node must exist');
+	accelBtn.click();
+	await flushMicrotasks();
+	const detailText = root3.querySelector('#detail').textContent;
+	assert.match(detailText, /142 \/ 5120/, 'accel detail modal must show ZFP V4.0 zcam_used / zcam_capacity when present');
+	assert.match(detailText, /原生组播卸载/, 'accel detail modal must show native multicast offload row when present');
+	assert.match(detailText, /已开启 · 4 个活跃组/);
 	viewDef3._zwrtCleanup();
 
-	console.log('ALL ZWRT 2.0 HOMEPAGE CHECKS PASSED (static + packaging + contracts + live DOM + rate/RTT + OTA lifecycle + Cmd+K + theme + XSS)');
+	console.log('ALL FerroOS 3.0 HOMEPAGE CHECKS PASSED (static + packaging + contracts + live DOM + ZFP4 + rate/RTT + OTA lifecycle + Cmd+K + theme + XSS)');
 }
 
 runLiveRenderSuite().catch(err => {

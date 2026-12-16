@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 MT76_PATCH_222 = ROOT / "package/kernel/mt76/woe/patches/222-mt7996-share-ps-accounting-across-link-completions.patch"
 MT76_PATCH_234 = ROOT / "package/kernel/mt76/woe/patches/234-mt76-mt7996-unlink-poll-list-pre-rcu.patch"
 ZTE_PATCHES = ROOT / "target/linux/zte/patches-7.3"
-ZTE_PATCH_775 = ZTE_PATCHES / "775-net-zx279133-wifi-reorder-lock-and-ba-hardening.patch"
+ZTE_PATCH_746 = ZTE_PATCHES / "746-net-zx279133-g100s-tcf-ps-barrier-and-rearm.patch"
 
 
 def _apply_hunk_lines(patch_text, file_rel):
@@ -41,16 +41,16 @@ def _build_np_and_wifi(work):
             m = re.search(rb"^\+\+\+ b/(\S+)", block, re.M)
             if m and m.group(1).decode() in files:
                 selected.append(block)
-        if path == ZTE_PATCH_775:
-            assert len(selected) == 3, "775 must touch wifi.h, wifi.c, np.c only"
+        if path == ZTE_PATCH_746:
+            assert len(selected) == 3, "746 must touch wifi.h, wifi.c, np.c"
             dry = subprocess.run(
                 ["patch", "--dry-run", "-p1", "-f", "-F", "0"],
                 cwd=work,
-                input=path.read_bytes(),
+                input=b"".join(selected),
                 capture_output=True,
             )
             if dry.returncode or b"offset" in dry.stdout.lower() or b"fuzz" in dry.stdout.lower():
-                raise AssertionError(f"775 dry-run failed: {dry.stdout.decode()} {dry.stderr.decode()}")
+                raise AssertionError(f"746 dry-run failed: {dry.stdout.decode()} {dry.stderr.decode()}")
         for block in selected:
             res = subprocess.run(
                 ["patch", "-p1", "-f", "-F", "0"],
@@ -272,12 +272,21 @@ int main(void)
             ba_del = body(wifi, "void zte_woe_ba_delete(")
             ba_bar = body(wifi, "void zte_woe_ba_bar_ssn_update(")
             worker_full = body(wifi, "static void zx279133_wifi_sta_work_fn(")
-            ba_section = worker_full.split("zte_nppt_end(np);", 1)[1]
+            # ZFP V4.0 OEM-ordered 4-phase worker: Phase 1 deletes invalidated
+            # BAs before STA passes; Phase 4 installs valid BAs & deferred BARs.
+            phase1 = worker_full[
+                worker_full.index("\tfor (unsigned int b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {"):
+                worker_full.index("\tfor (unsigned int pass = 0; pass < 2U; pass++) {")
+            ]
+            phase4 = worker_full[
+                worker_full.index("\t/* Phase 4: BA Setup"):
+                worker_full.index("\tzte_nppt_end(np);")
+            ]
             ba_worker = (
                 "static void run_ba_worker(struct zx279133_eth *eth, bool *retry_out)\n{\n"
                 "\tstruct zte_nppt *np = eth->flow_offload;\n"
                 "\tbool retry = false, sta_changed = false, peer_changed = false;\n"
-                + ba_section.split("/* A resync alone", 1)[0]
+                + phase1 + phase4
                 + "\t(void)np; (void)sta_changed; (void)peer_changed;\n"
                 + "\t*retry_out = retry;\n}\n"
             )
@@ -505,8 +514,8 @@ int main(void)
             subprocess.run([exe], check=True, timeout=6)
 
     def test_777_wifi_wmm_qos_gated_on_prio_explicit(self):
-        patch_777 = ZTE_PATCHES / "777-net-zx279133-wifi-wmm-qos-explicit-only.patch"
-        self.assertTrue(patch_777.is_file(), "Missing 777 Wi-Fi WMM explicit-only patch")
+        patch_747 = ZTE_PATCHES / "747-net-zx279133-wifi-wmm-qos-explicit-only.patch"
+        self.assertTrue(patch_747.is_file(), "Missing 747 Wi-Fi WMM explicit-only patch")
         offload_rel = "drivers/net/ethernet/zte/zx279133-offload.c"
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -518,8 +527,8 @@ int main(void)
                     m = re.search(rb"^\+\+\+ b/(\S+)", block, re.M)
                     if m and m.group(1).decode() == offload_rel:
                         selected.append(block)
-                if path == patch_777:
-                    self.assertEqual(len(selected), 1, "777 must touch zx279133-offload.c only")
+                if path == patch_747:
+                    self.assertEqual(len(selected), 1, "747 must touch zx279133-offload.c only")
                     dry = subprocess.run(
                         ["patch", "--dry-run", "-p1", "-f", "-F", "0"],
                         cwd=work,
@@ -527,7 +536,7 @@ int main(void)
                         capture_output=True,
                     )
                     if dry.returncode or b"offset" in dry.stdout.lower() or b"fuzz" in dry.stdout.lower():
-                        self.fail(f"777 dry-run failed: {dry.stdout.decode()} {dry.stderr.decode()}")
+                        self.fail(f"747 dry-run failed: {dry.stdout.decode()} {dry.stderr.decode()}")
                 for block in selected:
                     res = subprocess.run(
                         ["patch", "-p1", "-f", "-F", "0"],

@@ -39,7 +39,7 @@ use crate::parse::{
     parse_dhcp_leases_text, parse_ipv6_neigh_text, parse_nft_rule_hits, parse_weights_str,
     valid_ifname, ArpEntry, LeaseEntry, RuleHit, AF_INET6_U8, COUNTER_KEYS, DEFAULT_WEIGHTS,
 };
-use crate::policy::{collect_uci_app_limits, collect_uci_mac_policies};
+use crate::policy::{collect_uci_app_limits, collect_uci_mac_policies_all_with_leases};
 use crate::topology::collect_wan_phys_ports;
 use crate::uci::UciDoc;
 
@@ -608,6 +608,38 @@ pub fn cmd_status_json(io: &dyn CtlIo) -> i32 {
     }
     jw.end_arr();
 
+    // Emit live UCI mac_policy resolution state (hostname Auto-VIP / static MAC / unmatched)
+    // directly in `sqm-npu-ctl status` for LuCI `zte-sqm.js` VIP table rendering.
+    let status_uci_doc = UciDoc::load(io, "/etc/config/sqm-npu").unwrap_or_default();
+    let status_leases = load_dhcp_leases(io, 256);
+    let status_uci_pols =
+        collect_uci_mac_policies_all_with_leases(&status_uci_doc, &status_leases, 0, 0);
+    jw.key_obj("mac_policy");
+    jw.key_arr("rules");
+    for u in &status_uci_pols {
+        let rmac = if u.resolved {
+            format!(
+                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                u.mac[0], u.mac[1], u.mac[2], u.mac[3], u.mac[4], u.mac[5]
+            )
+        } else {
+            String::new()
+        };
+        jw.begin_obj();
+        jw.kv_str("uci_id", &u.sec_id);
+        jw.kv_str("name", &u.name);
+        jw.kv_str("mode", mac_pol_state_str(u.action));
+        jw.kv_u64("target_queue", (u.target_q & 0x07) as u64);
+        jw.kv_bool("active", u.resolved);
+        jw.kv_str("mac", &u.configured_mac);
+        jw.kv_str("hostname", &u.hostname);
+        jw.kv_str("resolved_mac", &rmac);
+        jw.kv_str("mac_source", u.mac_source);
+        jw.end_obj();
+    }
+    jw.end_arr();
+    jw.end_obj();
+
     jw.end_obj();
     let mut out = jw.into_string();
     out.push('\n');
@@ -771,27 +803,37 @@ pub fn cmd_mac_snap_json(io: &dyn CtlIo, args: &[String]) -> i32 {
     jw.key_arr("rules");
     let uci_pols = doc
         .as_ref()
-        .map(|d| collect_uci_mac_policies(d, mreq.cur_wday as i32, mreq.cur_min_of_day as i32))
+        .map(|d| {
+            collect_uci_mac_policies_all_with_leases(
+                d,
+                &leases,
+                mreq.cur_wday as i32,
+                mreq.cur_min_of_day as i32,
+            )
+        })
         .unwrap_or_default();
     let rcnt = (mreq.out_rules as usize).min(ZTE_NPU_SQM_MAX_MPOL_BATCH);
     for rr in &rules[..rcnt] {
         let mac_s = format_mac_str(&rr.mac);
         let st_s = format!("{:02}:{:02}", rr.start_min / 60, rr.start_min % 60);
         let en_s = format!("{:02}:{:02}", rr.end_min / 60, rr.end_min % 60);
-        let (rname, rsec) = uci_pols
-            .iter()
-            .find(|u| {
-                u.mac == rr.mac
-                    && u.start_min == rr.start_min
-                    && u.end_min == rr.end_min
-                    && u.cat_mask == rr.cat_mask
-                    && u.app_ids[0] == rr.app_ids[0]
-            })
-            .map(|u| (u.name.as_str(), u.sec_id.as_str()))
-            .unwrap_or(("", ""));
+        let matched = uci_pols.iter().find(|u| {
+            u.resolved
+                && u.mac == rr.mac
+                && u.start_min == rr.start_min
+                && u.end_min == rr.end_min
+                && u.cat_mask == rr.cat_mask
+                && u.app_ids[0] == rr.app_ids[0]
+        });
+        let (rname, rsec, rhost, rsrc) = matched
+            .map(|u| (u.name.as_str(), u.sec_id.as_str(), u.hostname.as_str(), u.mac_source))
+            .unwrap_or(("", "", "", "static"));
 
         jw.begin_obj();
         jw.kv_str("mac", &mac_s);
+        jw.kv_str("resolved_mac", &mac_s);
+        jw.kv_str("hostname", rhost);
+        jw.kv_str("mac_source", rsrc);
         jw.kv_str("uci_id", rsec);
         jw.kv_str("name", rname);
         jw.kv_str("mode", mac_pol_state_str(rr.action));
@@ -833,6 +875,38 @@ pub fn cmd_mac_snap_json(io: &dyn CtlIo, args: &[String]) -> i32 {
         jw.kv_bool("quota_hit", (rr.flags & 0x20) != 0);
         jw.kv_bool("quic_fallback", (rr.flags & 0x08) != 0);
         jw.kv_bool("block_doh", (rr.flags & 0x10) != 0);
+        jw.end_obj();
+    }
+    for u in uci_pols.iter().filter(|u| !u.resolved) {
+        let st_s = format!("{:02}:{:02}", u.start_min / 60, u.start_min % 60);
+        let en_s = format!("{:02}:{:02}", u.end_min / 60, u.end_min % 60);
+        jw.begin_obj();
+        jw.kv_str("mac", &u.configured_mac);
+        jw.kv_str("resolved_mac", "");
+        jw.kv_str("hostname", &u.hostname);
+        jw.kv_str("mac_source", u.mac_source);
+        jw.kv_str("uci_id", &u.sec_id);
+        jw.kv_str("name", &u.name);
+        jw.kv_str("mode", mac_pol_state_str(u.action));
+        jw.kv_u64("target_queue", (u.target_q & 0x07) as u64);
+        jw.kv_u64("days_mask", u.days_mask as u64);
+        jw.kv_str("start", &st_s);
+        jw.kv_str("end", &en_s);
+        jw.kv_bool("active", false);
+        jw.kv_u64("up_kbps", u.up_kbps as u64);
+        jw.kv_u64("down_kbps", u.down_kbps as u64);
+        jw.kv_u64("cat_mask", u.cat_mask as u64);
+        jw.key_arr("cats");
+        jw.end_arr();
+        jw.key_arr("apps");
+        jw.end_arr();
+        jw.kv_u64("quota_min", u.quota_min as u64);
+        jw.kv_u64("quota_mb", u.quota_mb as u64);
+        jw.kv_u64("used_sec", 0);
+        jw.kv_u64("used_mb", 0);
+        jw.kv_bool("quota_hit", false);
+        jw.kv_bool("quic_fallback", (u.flags & 0x08) != 0);
+        jw.kv_bool("block_doh", (u.flags & 0x10) != 0);
         jw.end_obj();
     }
     jw.end_arr();

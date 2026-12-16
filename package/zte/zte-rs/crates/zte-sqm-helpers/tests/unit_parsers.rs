@@ -370,3 +370,37 @@ Interface zte-mld0
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a\n"
     );
 }
+
+#[test]
+fn test_zfp4_capacity_and_mcast_offload_parsers() {
+    use zte_sqm_helpers::npu_status::parsers::{parse_flow_debug, parse_mcast_debug};
+
+    let flow_v4 = "\
+DIAG_SUMMARY: zcam=142/5120 pending=0 err=0\n\
+host_sync pending 0 error 0 zcam_used 142\n\
+0 up full 192.168.1.10 -> 1.1.1.1\n\
+1 down full 1.1.1.1 -> 192.168.1.10\n";
+    let parsed = parse_flow_debug(flow_v4);
+    assert_eq!(parsed.zcam_used, 142);
+    assert_eq!(parsed.zcam_capacity, Some(5120));
+    assert_eq!(parsed.hw_flows, 2);
+
+    let flow_kv = "\
+offload_summary: zcam_used=88 zcam_capacity=5120 pending=1 err=0\n";
+    let parsed_kv = parse_flow_debug(flow_kv);
+    assert_eq!(parsed_kv.zcam_used, 88);
+    assert_eq!(parsed_kv.zcam_capacity, Some(5120));
+
+    let mc = parse_mcast_debug(
+        Some("enabled=1 active_groups=3 active_acls=4\n"),
+        Some("Y\n"),
+    );
+    assert_eq!(mc.enabled, Some(true));
+    assert_eq!(mc.active_groups, Some(3));
+    assert_eq!(mc.active_acls, Some(4));
+
+    let mc_param_only = parse_mcast_debug(None, Some("0\n"));
+    assert_eq!(mc_param_only.enabled, Some(false));
+    assert_eq!(mc_param_only.active_groups, None);
+    assert_eq!(mc_param_only.active_acls, None);
+}

@@ -68,7 +68,7 @@
  
 +#ifdef CONFIG_MT7996_ZTE_WOE
 +	if (mt76_queue_is_zte_woe_tx(q) && dev->woe_ops) {
-+		ret = dev->woe_ops->tx_add_buf(dev, q, txwi, t, &tx_info);
++		ret = dev->woe_ops->tx_add_buf(dev, q, wcid, txwi, t, &tx_info);
 +		if (ret < 0)
 +			goto free;
 +		return ret;
@@ -155,7 +155,7 @@
  	const struct mt76_queue_ops *queue_ops;
  	int tx_dma_idx[4];
  	enum mt76_hwrro_mode hwrro_mode;
-@@ -2043,6 +2052,35 @@
+@@ -2043,6 +2052,36 @@
  	       FIELD_GET(MT_QFLAG_WED_TYPE, q->flags) == MT76_WED_Q_RX;
  }
  
@@ -164,7 +164,8 @@
 +	bool (*tx_sync_idx)(struct mt76_dev *dev, struct mt76_queue *q);
 +	bool (*tx_has_space)(struct mt76_dev *dev, struct mt76_queue *q);
 +	int (*tx_add_buf)(struct mt76_dev *dev, struct mt76_queue *q,
-+			  void *txwi, struct mt76_txwi_cache *t,
++			  struct mt76_wcid *wcid, void *txwi,
++			  struct mt76_txwi_cache *t,
 +			  struct mt76_tx_info *tx_info);
 +	void (*tx_kick)(struct mt76_dev *dev, struct mt76_queue *q);
 +	void (*tx_cleanup)(struct mt76_dev *dev, struct mt76_queue *q,

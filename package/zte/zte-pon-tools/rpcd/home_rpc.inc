@@ -287,6 +287,59 @@ static int rpc_zte_pon_home(struct ubus_context *ctx, struct ubus_object *obj,
 			blobmsg_add_u32(&g_rbuf, "zcam_used", snap.npu_zcam_used);
 		else
 			rpc_add_null(&g_rbuf, "zcam_used");
+		{
+			char buf[256];
+			unsigned long zcam_cap = 0, mc_grp = 0, mc_acl = 0;
+			bool has_zcam_cap = false, has_mc = false, mc_en = false, has_mc_grp = false, has_mc_acl = false;
+			FILE *fp = fopen("/sys/devices/platform/19000000.ethernet/offload_summary", "r");
+			if (fp) {
+				if (fgets(buf, sizeof(buf), fp)) {
+					char *p = strstr(buf, "zcam_capacity=");
+					if (p && sscanf(p + 14, "%lu", &zcam_cap) == 1 && zcam_cap > 0)
+						has_zcam_cap = true;
+				}
+				fclose(fp);
+			}
+			fp = fopen("/sys/kernel/debug/zx279133-mcast", "r");
+			if (fp) {
+				while (fgets(buf, sizeof(buf), fp)) {
+					char *p;
+					unsigned long v = 0;
+					if ((p = strstr(buf, "enabled=")) && sscanf(p + 8, "%lu", &v) == 1) {
+						has_mc = true;
+						mc_en = (v != 0);
+					}
+					if ((p = strstr(buf, "active_groups=")) && sscanf(p + 14, "%lu", &mc_grp) == 1)
+						has_mc_grp = true;
+					if ((p = strstr(buf, "active_acls=")) && sscanf(p + 12, "%lu", &mc_acl) == 1)
+						has_mc_acl = true;
+				}
+				fclose(fp);
+			}
+			if (!has_mc) {
+				fp = fopen("/sys/module/npu/parameters/mcast_offload", "r");
+				if (fp) {
+					if (fgets(buf, sizeof(buf), fp)) {
+						if (buf[0] == '1' || buf[0] == 'Y' || buf[0] == 'y') {
+							has_mc = true;
+							mc_en = true;
+						} else if (buf[0] == '0' || buf[0] == 'N' || buf[0] == 'n') {
+							has_mc = true;
+							mc_en = false;
+						}
+					}
+					fclose(fp);
+				}
+			}
+			if (has_zcam_cap)
+				blobmsg_add_u32(&g_rbuf, "zcam_capacity", (uint32_t)zcam_cap);
+			if (has_mc)
+				blobmsg_add_u8(&g_rbuf, "mcast_offload", mc_en ? 1 : 0);
+			if (has_mc_grp)
+				blobmsg_add_u32(&g_rbuf, "mcast_active_groups", (uint32_t)mc_grp);
+			if (has_mc_acl)
+				blobmsg_add_u32(&g_rbuf, "mcast_active_acls", (uint32_t)mc_acl);
+		}
 		rpc_link_flag("zx279201_ready", has_shm && (links & ZTE_ZX201_READY_VALID),
 			      snap.npu_zx201_ready != 0U);
 		if (has_shm && (links & ZTE_ZX201_SPI_LINKS) && lan1->speed_mbps > 0)
