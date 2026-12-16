@@ -434,7 +434,7 @@ function flushMicrotasks() {
 // ── 3. Realistic Live Payloads (including real hardware strings & XSS vectors) ──
 
 const XSS_PAYLOAD = '<img src=x onerror=alert(1)>';
-const XSS_NOTES = 'ZWRT 2.3.0：优化长时间转发稳定性。 ' + XSS_PAYLOAD + ' <script>window.__pwned=1</script>';
+const XSS_NOTES = 'ZWRT 2.3.1：优化长时间转发稳定性。 ' + XSS_PAYLOAD + ' <script>window.__pwned=1</script>';
 
 function makeHomePayload(overrides) {
 	return Object.assign({
@@ -579,7 +579,7 @@ function makeOtaStatus(phase, extraState) {
 			compat_version: '1.0',
 			current_version: '2.2.1',
 			update_available: true,
-			latest_version: '2.3.0',
+			latest_version: '2.3.1',
 			published_at: '2026-12-15T04:00:00Z',
 			notes: XSS_NOTES,
 			min_version: '1.0.0',
@@ -587,7 +587,7 @@ function makeOtaStatus(phase, extraState) {
 			size: 34970005,
 			sha256: 'e060cc121fe45e2b61054253742b81b40f2fb9f0e463ab0eb68a31d5d2e2e215',
 			artifact_compat_version: '1.0',
-			download_url: 'https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.3.0/G100SP-17N3-256M-sysupgrade.bin',
+			download_url: 'https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.3.1/G100SP-17N3-256M-sysupgrade.bin',
 			board_supported: true,
 			compat_matched: true,
 			min_version_ok: true,
@@ -604,7 +604,7 @@ function makeOtaStatus(phase, extraState) {
 		state: Object.assign({
 			phase: phase || 'idle',
 			updated_at: 1765771200,
-			version: phase === 'idle' ? null : '2.3.0',
+			version: phase === 'idle' ? null : '2.3.1',
 			filename: phase === 'idle' ? null : 'G100SP-17N3-256M-sysupgrade.bin',
 			expected_sha256: 'e060cc121fe45e2b61054253742b81b40f2fb9f0e463ab0eb68a31d5d2e2e215',
 			actual_sha256: phase === 'ready' ? 'e060cc121fe45e2b61054253742b81b40f2fb9f0e463ab0eb68a31d5d2e2e215' : null,
@@ -625,7 +625,7 @@ function makeOtaStatus(phase, extraState) {
 		}, extraState || {}),
 		phase: phase || 'idle',
 		current_version: '2.2.1',
-		latest_version: '2.3.0',
+		latest_version: '2.3.1',
 		update_available: true,
 		ready_to_flash: phase === 'ready'
 	};
@@ -672,7 +672,7 @@ async function runLiveRenderSuite() {
 					return Promise.resolve(Object.assign({}, curHome, { apps: curApps, update_summary: curOta }));
 				if (spec.object === 'luci.zte-ota') {
 					if (spec.method === 'status') return Promise.resolve(curOta);
-					if (spec.method === 'check') return Promise.resolve({ ok: true, cached: false, update_available: true, current_version: '2.2.1', latest_version: '2.3.0', check: curOta.check });
+					if (spec.method === 'check') return Promise.resolve({ ok: true, cached: false, update_available: true, current_version: '2.2.1', latest_version: '2.3.1', check: curOta.check });
 					if (spec.method === 'config_set') {
 						if (params.mirror_mode) curOta.config.mirror_mode = params.mirror_mode;
 						return Promise.resolve({ ok: true, config: curOta.config });
@@ -688,7 +688,7 @@ async function runLiveRenderSuite() {
 					if (spec.method === 'apply') {
 						curOta = makeOtaStatus('flashing', { keep_config: params.keep_config !== false });
 						return Promise.resolve({ ok: true, phase: 'flashing', keep_config: params.keep_config !== false,
-							transaction_id: 'tx-a', boot_id_before: 'old', target_version: '2.3.0', target_build_id: 'abc' });
+							transaction_id: 'tx-a', boot_id_before: 'old', target_version: '2.3.1', target_build_id: 'abc' });
 					}
 					if (spec.method === 'cancel') {
 						curOta = makeOtaStatus('idle');
@@ -854,14 +854,14 @@ async function runLiveRenderSuite() {
 	// Assert OTA pill visibility & complete OTA modal upgrade lifecycle
 	const otaPill = root.querySelector('#otaPill');
 	assert.equal(otaPill.classList.contains('hide'), false, 'OTA pill must be visible when update_available === true');
-	assert.equal(otaPill.textContent, '新版 v2.3.0');
+	assert.equal(otaPill.textContent, '新版 v2.3.1');
 
 	otaPill.click();
 	await flushMicrotasks();
 	const otaDlg = root.querySelector('#otaDialog');
 	assert.equal(otaDlg.open, true);
 	assert.ok(otaDlg.textContent.includes('v2.2.1'));
-	assert.ok(otaDlg.textContent.includes('v2.3.0'));
+	assert.ok(otaDlg.textContent.includes('v2.3.1'));
 	assert.ok(otaDlg.textContent.includes(XSS_PAYLOAD), 'release notes must render literal text');
 	assert.equal(otaDlg.querySelectorAll('img').length, 0, 'OTA release notes XSS must NOT inject <img>');
 	assert.equal(otaDlg.querySelectorAll('script').length, 0, 'OTA release notes XSS must NOT inject <script>');
@@ -914,7 +914,7 @@ async function runLiveRenderSuite() {
 	assert.ok(otaDlg.textContent.includes('请勿断电'));
 	// An HTTP response, stale boot, wrong transaction, wrong build or version must not finish the upgrade.
 	const confirmed = { available: true, phase: 'confirmed', transaction_id: 'tx-a',
-		boot_id: 'new', current_version: '2.3.0', build_id: 'abc' };
+		boot_id: 'new', current_version: '2.3.1', build_id: 'abc' };
 	for (const overrides of [{ phase: 'flashing' }, { boot_id: 'old' }, { transaction_id: 'tx-b' },
 			{ build_id: 'def' }, { current_version: '2.2.1' }, { available: false }, {}]) {
 		curOta = Object.assign({}, confirmed, overrides);
@@ -1001,8 +1001,8 @@ async function runLiveRenderSuite() {
 	// never repeated by 2s polls; disabled OTA config triggers zero checks.
 	for (const tc of [
 		{ name: 'missing-cache', enabled: true, check: null, expectedCalls: 1 },
-		{ name: 'stale-cache', enabled: true, check: { checked_at: Math.floor(Date.now() / 1000) - 7 * 3600, current_version: '2.3.0', update_available: false, error: null }, expectedCalls: 1 },
-		{ name: 'error-cache', enabled: true, check: { checked_at: Math.floor(Date.now() / 1000) - 30, current_version: '2.3.0', update_available: false, error: 'timeout' }, expectedCalls: 1 },
+		{ name: 'stale-cache', enabled: true, check: { checked_at: Math.floor(Date.now() / 1000) - 7 * 3600, current_version: '2.3.1', update_available: false, error: null }, expectedCalls: 1 },
+		{ name: 'error-cache', enabled: true, check: { checked_at: Math.floor(Date.now() / 1000) - 30, current_version: '2.3.1', update_available: false, error: 'timeout' }, expectedCalls: 1 },
 		{ name: 'disabled-ota', enabled: false, check: null, expectedCalls: 0 }
 	]) {
 		const domOta = createFakeDom();
@@ -1010,7 +1010,7 @@ async function runLiveRenderSuite() {
 		const otaCheckCalls = [];
 		const summary = {
 			available: true,
-			current_version: '2.3.0',
+			current_version: '2.3.1',
 			phase: 'idle',
 			update_available: false,
 			config: { enabled: tc.enabled, check_interval_hours: 6 },
