@@ -115,6 +115,7 @@ jobs:
 
       - name: Save build cache
         if: ${{ always() && !inputs.ignore_cache && steps.cache-restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
         uses: actions/cache/save@v5
         with:
           key: zwrt-v231-${{ github.sha }}
