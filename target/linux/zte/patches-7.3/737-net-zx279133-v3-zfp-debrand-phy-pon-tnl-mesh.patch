@@ -6699,8 +6699,8 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	if (!ifa6 || (event != NETDEV_DOWN && event != NETDEV_UP))
 +		return NOTIFY_DONE;
 +
-+	mutex_lock(&zx279133_offload_instances_lock);
-+	list_for_each_entry(offload, &zx279133_offload_instances, instance_node) {
++	rcu_read_lock();
++	list_for_each_entry_rcu(offload, &zx279133_offload_instances, instance_node) {
 +		if (READ_ONCE(offload->detached))
 +			continue;
 +		if (event == NETDEV_DOWN && !ipv6_addr_any(&ifa6->addr)) {
@@ -6737,7 +6737,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +		}
 +		mod_delayed_work(system_dfl_wq, &offload->addr_work, 0);
 +	}
-+	mutex_unlock(&zx279133_offload_instances_lock);
++	rcu_read_unlock();
 +	schedule_work(&zx279133_ft_resync_work);
 +	return NOTIFY_DONE;
 +}
