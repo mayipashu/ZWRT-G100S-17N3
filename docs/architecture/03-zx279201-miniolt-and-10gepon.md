@@ -80,7 +80,7 @@ flowchart LR
 - **全生命周期强制关光**：在 `zx201_probe`、PON SerDes 配置前（`zx201_configure_pon_locked`）、`zx201_disable_pon_locked`、驱动解绑（`zx201_miniolt_cleanup`）、`fttr_ctrl` 写入 `tx_disable=1` / `disable=1` / `bob_reset=1`（先关光再拉低 GPIO 6 200ms 复位 UX3326S），以及 `tx_disable=0` 任一寄存器写入失败回滚时，全部调用 `zx201_assert_laser_off_locked()`。
 - **无破坏性 `/dev/peripheral` ioctl 掩码**：控制面在初始化阶段需要对 `0x030400` 写入 `txen=1` 等 MAC 控制位，且每次 SPI ioctl 都会单独 `open/close(/dev/peripheral)`（因此**不可**在 `.release` 中关光）。驱动在 `ZX201_IOC_WRITE` 路径中允许写入 `0x030400`，但在 `!zx201_laser_allowed` 时强制执行 `wval |= BIT(0)`，既不阻断 `txen=1` 等 MAC 初始化，又从硬件层面保证在 `run-miniolt.sh` 显式下发 `tx_disable=0` 前激光绝对无法误发。
 - **Fail-Safe 状态回读**：`fttr_status_show` 与 `fttr_ctrl_show` 在 SPI 读取前将 `tx_dis_reg` 和 `dtx_tx_cfg` 预置为 `BIT(0)`，任一 SPI 读失败均安全回退为 `tx_disable=1`，并输出 `dtx_tx_cfg=0x%08x opt_ctrl_cfg=0x%08x laser_allowed=%u`（总输出上限约 419 字节，远小于 `ux3326s_fttr.c` 的 768 字节缓冲区）。
-- **严格寄存器白名单**：`zx201_miniolt_reg_allowed()` 仅放行 GPON MAC/GEM/DBA (`0x030000..0x050fff`)、全局中断与 LED (`0x000003/04/07/08`) 和 `XMAC0` 错误监控 (`0x0b0035`) 写入；`GPIO` (`0x000038/3c`)、PON/CPU/RJ45 SerDes (`0x06xxxx..0x08xxxx`) 与以太网 MAC 控制寄存器全部拒绝 ioctl 写入。
+- **严格寄存器白名单**：`zx201_miniolt_reg_allowed()` 仅允许写入 PON、转发表、桥接寄存器（`0x030000..0x030fff`、`0x040000..0x041fff`、`0x050000..0x050fff`）、XMAC0 错误监控及经内核掩码限定的 GPIO6 复位位。顶层 `0x000003/04/07/08` 和 SerDes 均禁止通过 ioctl 写入。
 
 ### 1.3 UX3326S 光模块校准门控与 I2C-1 适配
 
@@ -161,6 +161,12 @@ sequenceDiagram
     end
 ```
 
+### 原生下联 GPON 发现与测距
+
+标准 `gpon` 依次发送三次上行开销和三次扩展突发长度。开销中的 `AA` 是第三类前导码的**图案**，定界符为 `AB 59 83`；扩展长度为测距前 119、上线后 17 字节。[G.984.3 §9.2.3](https://www.itu.int/rec/T-REC-G.984.3-201401-I/en) 已废弃 `0x02`。序列号请求由带 PLOAMu 标志的 BWmap 授权触发：Alloc-ID 254，起止位置 14201–14213（含首尾）。`gpon-sym` 使用原厂对称模式的专用编码，不将其当作标准 GPON 线格式。
+
+ZX279201 通过独立的 `sn_mem_gpon` 写入并回读四项发现或测距窗口，再由 `0x030aca` 单次触发；业务 A/B 表保持不变。两种模式沿用内核 SerDes 配置，`0x030251` 的 `0x7ff` 是接收器字段，不是标准授权号。以上已对照两份原厂驱动反汇编及 [仿真测试](../../package/zte/zte-rs/crates/zwrt-olt/src/mock_ont.rs)，尚待 G100P-17N3 接 H3C HL202-DU-C 实测确认授权、上行突发和 O5 注册。
+
 <a id="downstream-loid"></a>
 
 ### 原生下联 OMCI 认证
@@ -182,7 +188,7 @@ sequenceDiagram
   - **物理关光安全测试**：执行 `kill -9` 杀掉控制面子进程后 `<2s` 内 `dtx_tx_cfg` 立即翻转为 `0x00000037`、`laser_allowed=0`、`tx_disable=1`，`UX3326S` 实测光功率立即跌回 `-22.76 dBm / 1.75 mA`；12s 后 `procd` 自动拉起恢复 `+3.63 dBm`；执行 `/etc/init.d/zte-miniolt stop` 立即关光回落至 `-22.76 dBm` 并解绑 `fttr0`。
   - **共存压测**：与上行 XG-PON O5、PPPoE、Wi-Fi 7 MLO/WOE 与 FTTR 漫游同时开启，双向打流 `50,000/50,000` 与 `131,072/131,072` 均 `0` 丢包、`0` `no_try`、`0` 内核告警。
 - **诚实测试边界**：
-  - 当前测试环境的下行 FTTR 光口未接入物理 GPON 从光猫（`pon_abs=1`、`rx_power_dbm=-40.00 dBm`、`ploam_crc_ok=0`、`onu_online=0`）。因此 1490nm Class B+ 物理发射、双寄存器联锁、校准门控与多业务共存已实机闭环，而真实从光猫的 PLOAM 测距上线与 OMCI 业务下发仍需接实机从光猫进一步验证。
+  - 上述 G100S 测试时下行 FTTR 光口未接入物理 GPON 从光猫（`rx_power_dbm=-40.00 dBm`、`ploam_crc_ok=0`、`onu_online=0`）。因此 1490nm Class B+ 物理发射、双寄存器联锁、校准门控与多业务共存已实机闭环，而真实从光猫的 PLOAM 测距上线与 OMCI 业务下发仍需接实机从光猫进一步验证。
 
 ---
 

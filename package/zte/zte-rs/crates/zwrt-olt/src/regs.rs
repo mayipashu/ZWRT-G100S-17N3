@@ -465,28 +465,33 @@ pub mod gpon {
     /// `urxr_init_done[0] | udbr_init_done[1]` (`0x3` once GURX RAM self-clear completes after reset).
     pub const GURX_INIT_DONE_MASK: u32 = 0x0000_0003;
     pub const GURX_PON_201: u32 = 0x030251;
-    /// `GURX_PON_201` (`REG[0x553]`) bitfields verified from `set_gpon_urx_pon_201` (`0x2abf08`):
+    /// `GURX_PON_201` (`REG[0x553]`) bitfields verified from `set_gpon_urx_pon_201` (`0x2c8ab0` on G100S):
     /// `tcont_id_sn_sym[29:19]=0xff`, `urx2urc_sym_mode_sel[18]`, `rg_rst_caltime[17:14]=0x4`,
     /// `urxr2urc_sn_dual_allocid[13:0]`.
     pub const GURX_PON_201_SYM_MODE_SEL: u32 = 1 << 18;
     pub const GURX_PON_201_SN_DUAL_ALLOCID_MASK: u32 = 0x0000_3fff;
     pub const GURX_PON_201_SN_DUAL_ALLOCID_DEFAULT: u32 = 0x0000_07ff;
+    pub const GURX_BCDR_PRE_RST: u32 = 0x03028b;
     pub const GURX_OPT_RSTCFG: u32 = 0x030290;
     pub const GURX_BCDR_HARD_RSTCFG: u32 = 0x030291;
     pub const GURX_BCDR_HARD_SETCFG: u32 = 0x030292;
     pub const GURX_UGTC_PLOAM_CNT: u32 = 0x0302a2;
     pub const GURX_AES_SM4: u32 = 0x0302bc;
 
-    /// Live-verified ZX279201 GPON GURX golden register values.
-    pub const GURX_TRDIS_DEFAULT: u32 = 0x1a00_0000;
-    pub const GURX_DELCFG_DEFAULT: u32 = 0x0fab_5983;
-    pub const GURX_WINCFG_DEFAULT: u32 = 0x2f29_ffff;
-    pub const GURX_PONRST_DEFAULT: u32 = 0x9022_8300;
+    // ZX279201 FPP GPON link defaults, not measured H3C burst timing.
+    // Sub_GetLinkLogicDistance: 2 frames, zero residual bytes (equal delay offsets).
+    pub const GURX_TRDIS_DEFAULT: u32 = 2;
+    pub const GURX_DELCFG_DEFAULT: u32 = 0x2fab_5983;
+    pub const GURX_WINCFG_DEFAULT: u32 = 0x301d_211d;
+    pub const GURX_PONRST_DEFAULT: u32 = 0xa62e_9939;
+    pub const GURX_BCDR_PRE_RST_DEFAULT: u32 = 0x0001_0400;
     pub const GURX_OPT_RSTCFG_DEFAULT: u32 = 0x000d_0039;
     pub const GURX_BCDR_HARD_RSTCFG_DEFAULT: u32 = 0x0000_142e;
     pub const GURX_BCDR_HARD_SETCFG_DEFAULT: u32 = 0x0000_1430;
     pub const GURX_ALARMCFG_DEFAULT: u32 = (3 << 8) | (4 << 4) | 4;
-    pub const GURX_RXCFG_DEFAULT: u32 = 0x0000_10ee;
+    // set_gurx_rx_cfg updates only these fields; GREG.bit_order_en is separate.
+    pub const GURX_RXCFG_MASK: u32 = 0x018f;
+    pub const GURX_RXCFG_DEFAULT: u32 = 0x010c;
 
     // GURX indirect sub-table IDs
     pub const SUB_GURX_ONU_INFO: u8 = 0;
@@ -546,8 +551,8 @@ pub mod gpon {
     pub const TDBA_CBAC: u32 = 0x030a44; // cbardy_g[16], cbardy_xg[15], swovr[8], cbae[0]
     pub const TDBA_CBAC_SWOVR_EN: u32 = 0x0001_0101;
     pub const TDBA_TMCTRL: u32 = 0x030a45; // timer_cnt[31:17], tmrsel[1], tmren[0]
-    pub const TDBA_TMCTRL_RST: u32 = 0x0002_0000;
-    pub const TDBA_TMCTRL_EN: u32 = 0x0002_0001;
+    pub const TDBA_TMCTRL_RST: u32 = 0;
+    pub const TDBA_TMCTRL_EN: u32 = 1;
     pub const TDBA_CBAS: u32 = 0x030a80; // actmap[16] (0=MapA, 1=MapB)
     pub const TDBA_SYM_GPON_CFG: u32 = 0x030a8c; // sym_mode_sel[1], mix_mode_en[0]
     pub const TDBA_ACCESS1: u32 = 0x030ac0;
@@ -558,6 +563,8 @@ pub mod gpon {
     pub const TDBA_SU_CFG2: u32 = 0x030ac8;
     pub const TDBA_SU_CFG3: u32 = 0x030ac9; // reg2ba_sn_insert[20]
     pub const TDBA_CPU_CTRL: u32 = 0x030aca; // sn_sendnum[22:11], snaccess_cnt_g[10:5], sn_start[4], tbl_req[2], req_bwm[1], force_bwm[0]
+    pub const TDBA_SN_START: u32 = 1 << 4;
+    pub const TDBA_SN_FIELDS: u32 = 0x1fff_fff0; // XG count, sendnum, G count, start
     pub const TDBA_BR_CFG0: u32 = 0x030acb;
     pub const TDBA_BR_CFG1: u32 = 0x030acc;
     pub const TDBA_PLOAM_CTRL: u32 = 0x030ad2;

@@ -29,12 +29,17 @@ pub const GPON_MAX_ONU_ID: u16 = 127;
 pub const GPON_MAX_TCONT_IDX: u16 = 1151;
 pub const GPON_MAX_GEM_ID: u16 = 4095;
 
-/// Verified ITU-T G.984.3 Extended_Burst_Length pre-ranging (40B) and ranging (32B) preamble lengths.
-pub const GPON_EXT_BURST_T3_SYNC: u8 = 0x28;
-pub const GPON_EXT_BURST_T3_OPER: u8 = 0x20;
+// Sub_Sn_Acquisition_Ready_State_Interval_Timeout_Event_Gpon. Work type 1
+// is the vendor symmetric turn, not the G.984.3 broadcast address or timebase.
+pub const GPON_EXT_BURST_T3_SYNC: u8 = 119;
+pub const GPON_EXT_BURST_T3_OPER: u8 = 17;
+const SYM_EXT_BURST_T3_OPER: u8 = 78;
+const SYM_DISCOVERY_ONU_ID: u8 = 0xfe;
+const SYM_SN_ALLOC_ID: u16 = 0xff;
+const DBA_FRAME_BYTES: u32 = 19_440;
 
-/// Default GPON target burst start offset (bytes) used in zero-distance EqD calibration.
-pub const DEFAULT_TARGET_SSTART_BYTES: u32 = 100;
+/// Sub_Caculate_Sn_Acquisition_Eqd uses TRDIS.BDIS in addition to TRDIS.FDIS.
+pub const DEFAULT_TARGET_SSTART_BYTES: u32 = reg::GURX_TRDIS_DEFAULT >> 16;
 
 /// ITU-T G.984.3 Downstream PLOAMd message IDs.
 pub mod ploamd {
@@ -68,9 +73,14 @@ pub mod ploamu {
 
 /// Computes the ITU-T G.984.3 GPON PLOAM CRC-8 (polynomial `x^8 + x^2 + x + 1` = `0x07`).
 pub const fn gpon_ploam_crc8(bytes: &[u8; 12]) -> u8 {
+    gtc_crc8(bytes)
+}
+
+// G.984.3 §§8.1.3.6.5, 9.2: no I.432.1 final XOR.
+pub(crate) const fn gtc_crc8(bytes: &[u8]) -> u8 {
     let mut crc: u8 = 0;
     let mut i = 0;
-    while i < 12 {
+    while i < bytes.len() {
         crc ^= bytes[i];
         let mut b = 0;
         while b < 8 {
@@ -129,44 +139,50 @@ pub const fn gpon_ploam_from_words(w: [u32; 3]) -> (u8, u8, [u8; 10]) {
     )
 }
 
-/// Computes exact GPON round-trip delay (`rtd_bits`) and Equalization Delay (`eqd_bits`)
-/// from hardware arrival metadata (`upppfdt3` & `upppfdt4`).
-///
-/// Verified against `Sub_Caculate_Sn_Acquisition_Eqd` (`0x0043c4c0`) and `s_rate_constants`:
-/// - `PonFamily::Gpon` (1.244 Gbps US): `19_440` bytes/frame (`0x4bf0`)
-/// - `PonFamily::GponSym` (2.488 Gbps US): `38_880` bytes/frame (`0x97e0`)
+/// Convert raw UPPPFDT4 counters to the rate-index-1 DBA timebase used by
+/// get_gurx_ploamu_info and Sub_Caculate_Eqd. Halve each symmetric timestamp
+/// independently, not their difference. Physical frame sizes remain unchanged.
 pub fn calculate_gpon_eqd(
     family: PonFamily,
     info: &GponPloamuInfo,
     preassigned_eqd_bits: u32,
     target_sstart_bytes: u32,
 ) -> (u32, u32) {
-    let frame_bytes = match family {
-        PonFamily::GponSym => 38_880u32,
-        _ => 19_440u32,
-    };
+    let frame_bytes = DBA_FRAME_BYTES;
+    let shift = u32::from(family == PonFamily::GponSym);
     let delta_frames: u32 = if info.actual_frame >= info.expected_frame {
         (info.actual_frame - info.expected_frame) as u32
     } else {
         (info.actual_frame as u32 + 16) - info.expected_frame as u32
     };
     let delta_bytes: i64 = (delta_frames as i64) * (frame_bytes as i64)
-        + (info.actual_sstart as i64)
-        - (info.expected_start as i64);
+        + i64::from(info.actual_sstart >> shift)
+        - i64::from(info.expected_start >> shift);
     let rtd_signed = (delta_bytes << 3) + (info.bit_shift as i64) + (preassigned_eqd_bits as i64);
     let rtd_bits = if rtd_signed < 0 { 0 } else { rtd_signed as u32 };
-    let teqd_bits = (2 * frame_bytes + target_sstart_bytes) << 3;
+    let teqd_bits = ((reg::GURX_TRDIS_DEFAULT & 0xf) * frame_bytes + target_sstart_bytes) << 3;
     let eqd_bits = teqd_bits.wrapping_sub(rtd_bits);
     (rtd_bits, eqd_bits)
 }
 
 /// Standard ITU-T G.984.3 PLOAMd builders.
 pub fn msg_upstream_overhead(guard_bits: u8, t1_preamble: u8, t2_preamble: u8, t3_pattern: u8) -> ControlMsg {
-    // Standard delimiter 0xAB5983 + pre-assigned EqD=0
+    // Octet 6 is a pattern, not a length. xxemsspp = 0x20: use preassigned EqD 0.
     ControlMsg::GponPloam {
         onu_id: GPON_BROADCAST_ONU_ID,
         msg_id: ploamd::UPSTREAM_OVERHEAD,
-        data: [guard_bits, t1_preamble, t2_preamble, t3_pattern, 0xab, 0x59, 0x83, 0x00, 0x00, 0x00],
+        data: [
+            guard_bits,
+            t1_preamble,
+            t2_preamble,
+            t3_pattern,
+            0xab,
+            0x59,
+            0x83,
+            0x20,
+            0x00,
+            0x00,
+        ],
     }
 }
 
@@ -176,6 +192,28 @@ pub fn msg_extended_burst_length(t3_pre_ranging: u8, t3_ranging: u8) -> ControlM
         msg_id: ploamd::EXTENDED_BURST_LENGTH,
         data: [t3_pre_ranging, t3_ranging, 0, 0, 0, 0, 0, 0, 0, 0],
     }
+}
+
+/// G.984.3 §9.2.3: message 0x02 is deprecated. The SN request is a BWmap grant.
+pub(crate) fn send_discovery_overhead(hal: &dyn PonMacHal, pon: u8) -> Result<()> {
+    let sym = hal.family() == PonFamily::GponSym;
+    let oper = if sym {
+        SYM_EXT_BURST_T3_OPER
+    } else {
+        GPON_EXT_BURST_T3_OPER
+    };
+    for mut msg in [
+        msg_upstream_overhead(32, 0, 0, 0xaa),
+        msg_extended_burst_length(GPON_EXT_BURST_T3_SYNC, oper),
+    ] {
+        if let ControlMsg::GponPloam { onu_id, .. } = &mut msg {
+            if sym {
+                *onu_id = SYM_DISCOVERY_ONU_ID;
+            }
+        }
+        hal.send_control(pon, &msg, 3)?;
+    }
+    Ok(())
 }
 
 pub fn msg_assign_onu_id(onu_id: u8, serial: OnuSerial) -> ControlMsg {
@@ -339,64 +377,120 @@ impl GponMacHal {
         Ok((ok_cnt, err_cnt))
     }
 
-    /// Builds the live-verified 4-entry GPON TDMDBA Quiet Window for SN discovery (`None`)
-    /// or per-ONU O4 ranging (`Some(onu_id)`).
+    // G.984.3 Fig. A.5: leave processing time after the third copy.
+    // The stock activation FSM uses CS_ONUPROCESS_TIMEOUT before the SN
+    // request and after Assign_ONU-ID. Do not delay each directed retry.
+    fn processing_delay(msg_id: u8) -> std::time::Duration {
+        use std::time::Duration;
+        match msg_id {
+            ploamd::UPSTREAM_OVERHEAD | ploamd::RANGING_TIME => Duration::from_micros(750),
+            ploamd::EXTENDED_BURST_LENGTH | ploamd::ASSIGN_ONU_ID => Duration::from_millis(100),
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// Sub_GponRangingWndBuild (normal, non-TDM, two frames) + RangingMapBuild.
+    /// These are SN RAM descriptors, *not* the eight-byte GTC allocation on the fibre.
     pub fn build_verified_quiet_window(
         family: PonFamily,
         target_alloc: Option<u16>,
     ) -> [GponBwmapEntry; 4] {
-        let is_ranging = target_alloc.is_some();
-        let alloc_id = target_alloc.unwrap_or(GPON_SN_BROADCAST_ALLOC_ID) & 0x0fff;
         let sym = family == PonFamily::GponSym;
-        let frame_end = family.upstream_frame_bytes().saturating_sub(1) as u16;
-        let qw_tail_end = frame_end.saturating_sub(39);
+        // write_tdmdba_snmem sets field 16 (ratemode), never field 14 (sym_mode).
+        // Both turns use the same DBA clock. The vendor symmetric grant occupies
+        // seven ticks, not a seven-byte G.984.3 PLOAMu.
+        let stop = if sym { 14_207 } else { 14_213 };
+        let fill = GponBwmapEntry {
+            rang_win: true,
+            alloc_id: GPON_QW_FILL_ALLOC_ID,
+            rate_mode: sym,
+            ..Default::default()
+        };
+        [
+            GponBwmapEntry {
+                first_of_burst: true,
+                end_of_frm: true,
+                start_time: 30,
+                stop_time: (DBA_FRAME_BYTES - 1) as u16,
+                ..fill
+            },
+            GponBwmapEntry {
+                stop_time: 14_200,
+                ..fill
+            },
+            GponBwmapEntry {
+                first_of_burst: true,
+                last_of_burst: true,
+                sn_access: target_alloc.is_none(),
+                rang_access: target_alloc.is_some(),
+                ploam_en: true,
+                alloc_id: target_alloc.unwrap_or(if sym {
+                    SYM_SN_ALLOC_ID
+                } else {
+                    GPON_SN_BROADCAST_ALLOC_ID
+                }),
+                rate_mode: sym,
+                start_time: 14_201,
+                stop_time: stop,
+                ..Default::default()
+            },
+            GponBwmapEntry {
+                last_of_burst: true,
+                end_of_frm: true,
+                end_of_map: true,
+                start_time: stop + 1,
+                stop_time: (DBA_FRAME_BYTES - 40) as u16,
+                ..fill
+            },
+        ]
+    }
 
-        let e0 = GponBwmapEntry {
-            first_of_burst: true,
-            rang_win: true,
-            end_of_frm: true,
-            alloc_id: GPON_QW_FILL_ALLOC_ID,
-            sym_mode: sym,
-            rate_mode: sym,
-            start_time: 30,
-            stop_time: frame_end,
-            ..Default::default()
-        };
-        let e1 = GponBwmapEntry {
-            rang_win: true,
-            alloc_id: GPON_QW_FILL_ALLOC_ID,
-            sym_mode: sym,
-            rate_mode: sym,
-            start_time: 0,
-            stop_time: 14_200,
-            ..Default::default()
-        };
-        let e2 = GponBwmapEntry {
-            first_of_burst: true,
-            last_of_burst: true,
-            sn_access: !is_ranging,
-            rang_access: is_ranging,
-            ploam_en: true,
-            alloc_id,
-            sym_mode: sym,
-            rate_mode: sym,
-            start_time: 14_201,
-            stop_time: 14_213,
-            ..Default::default()
-        };
-        let e3 = GponBwmapEntry {
-            last_of_burst: true,
-            rang_win: true,
-            end_of_frm: true,
-            end_of_map: true,
-            alloc_id: GPON_QW_FILL_ALLOC_ID,
-            sym_mode: sym,
-            rate_mode: sym,
-            start_time: 14_214,
-            stop_time: qw_tail_end,
-            ..Default::default()
-        };
-        [e0, e1, e2, e3]
+    fn wait_sn_idle(&self, pon: u8) -> Result<u32> {
+        let addr = regs::pon_reg(reg::TDBA_CPU_CTRL, pon);
+        for _ in 0..=10 {
+            let ctrl = fabric::reject_all_ones_spi(self.bus.read32(addr)?, addr, "GPON 发现窗口等待")?;
+            if ctrl & reg::TDBA_SN_START == 0 {
+                return Ok(ctrl);
+            }
+            #[cfg(not(test))]
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Err(OltError::Timeout("GPON 发现窗口仍忙".to_string()))
+    }
+
+    /// Sub_RangingWriteMapToHWBySnMem: the one-shot window must not replace
+    /// the active traffic bank. Never arm a partial or mismatched readback.
+    fn commit_sn_window(&self, pon: u8, entries: [GponBwmapEntry; 4]) -> Result<()> {
+        self.wait_sn_idle(pon)?;
+        let words = entries.map(|entry| entry.encode_words());
+        for attempt in 0..2 {
+            for (idx, row) in words.iter().enumerate() {
+                self.bus
+                    .pon_indir_write(IndirBase::GponTdba, pon, reg::SUB_TDBA_SN_MEM, idx as u32, row)?;
+            }
+            let mut matched = true;
+            for (idx, row) in words.iter().enumerate() {
+                let got =
+                    self.bus
+                        .pon_indir_read(IndirBase::GponTdba, pon, reg::SUB_TDBA_SN_MEM, idx as u32, 2)?;
+                if got != *row {
+                    matched = false;
+                    if attempt == 1 {
+                        return Err(OltError::Bus(format!("GPON 发现窗口第 {idx} 项回读不一致")));
+                    }
+                }
+            }
+            if matched {
+                break;
+            }
+        }
+        // Drv_DbaCpuCtrlSet: no XG entries, one send, zero-based last index, start.
+        let ctrl = self.wait_sn_idle(pon)?;
+        let trigger = (1 << 11) | ((words.len() as u32 - 1) << 5) | reg::TDBA_SN_START;
+        self.bus.write32(
+            regs::pon_reg(reg::TDBA_CPU_CTRL, pon),
+            (ctrl & !reg::TDBA_SN_FIELDS) | trigger,
+        )
     }
 
     /// Commits a pre-encoded slice of `GponBwmapEntry` entries to the inactive Ping-Pong map
@@ -420,6 +514,8 @@ impl GponMacHal {
         let cbas = regs::pon_reg(reg::TDBA_CBAS, pon);
         let cbac = regs::pon_reg(reg::TDBA_CBAC, pon);
 
+        // The traffic path shares CPU_CTRL with the one-shot SN trigger.
+        self.wait_sn_idle(pon)?;
         // 1. Request BWmap write bus (`reg2ctrl_req_bwm[1] = 1`, `reg2ctrl_tbl_req[2] = 0`)
         self.bus.modify32(cpu_ctrl, 1 << 2, 1 << 1)?;
 
@@ -473,7 +569,13 @@ impl GponMacHal {
         Ok(())
     }
 
-    /// Stage C — Live-verified GPON optical, DTX, GURX delimiter/BCDR & rogue config.
+    fn update_fields(&self, pon: u8, register: u32, mask: u32, value: u32) -> Result<()> {
+        let addr = regs::pon_reg(register, pon);
+        let prev = fabric::reject_all_ones_spi(self.bus.read32(addr)?, addr, "GPON 配置回读")?;
+        self.bus.write32(addr, (prev & !mask) | (value & mask))
+    }
+
+    /// Stage C — ZX279201 FPP GPON optical, DTX, GURX delimiter/BCDR & rogue config.
     fn init_stage_c(&self, pon: u8) -> Result<()> {
         // Live-verified global GPON optical & rogue-detector safety config:
         // 0x030064 = 1 (giant_frame_en), 0x030065 = 0x08 (opt_ctrl_cfg),
@@ -489,35 +591,37 @@ impl GponMacHal {
             greg::ROGUE_CFG0_SAFE_DEFAULT,
         )?;
 
-        // Live-verified GURX upstream burst receiver constants:
-        // 0x030220 = 0x1a000000, 0x030221 = 0x10ee (rx_bit_order_cfg=1),
-        // 0x030223 = 0x0fab5983, 0x030224 = 0x2f29ffff, 0x030225 = 0x90228300 (no LA_RST blanking).
+        // Drv_G_LinkCfgSet on 0x201d: both delimiter comparators, then
+        // set_gurx_rx_cfg, pre-reset and the dual-rate receive windows.
         self.bus
             .write32(regs::pon_reg(reg::GURX_TRDIS, pon), reg::GURX_TRDIS_DEFAULT)?;
-        self.bus
-            .write32(regs::pon_reg(reg::GURX_RXCFG, pon), reg::GURX_RXCFG_DEFAULT)?;
+        for addr in [reg::GURX_DELCFG, reg::GURX_DELCFG1] {
+            self.bus
+                .write32(regs::pon_reg(addr, pon), reg::GURX_DELCFG_DEFAULT)?;
+        }
         self.bus
             .write32(regs::pon_reg(reg::GURX_ALARMCFG, pon), reg::GURX_ALARMCFG_DEFAULT)?;
         self.bus
-            .write32(regs::pon_reg(reg::GURX_DELCFG, pon), reg::GURX_DELCFG_DEFAULT)?;
-        self.bus
-            .write32(regs::pon_reg(reg::GURX_DELCFG1, pon), reg::GURX_DELCFG_DEFAULT)?;
+            .write32(regs::pon_reg(reg::GURX_PLM_CRC_FIL_EN, pon), 1)?;
+        self.update_fields(
+            pon,
+            reg::GURX_RXCFG,
+            reg::GURX_RXCFG_MASK,
+            reg::GURX_RXCFG_DEFAULT,
+        )?;
+        self.bus.write32(
+            regs::pon_reg(reg::GURX_BCDR_PRE_RST, pon),
+            reg::GURX_BCDR_PRE_RST_DEFAULT,
+        )?;
         self.bus
             .write32(regs::pon_reg(reg::GURX_WINCFG, pon), reg::GURX_WINCFG_DEFAULT)?;
         self.bus
             .write32(regs::pon_reg(reg::GURX_PONRST, pon), reg::GURX_PONRST_DEFAULT)?;
+        self.update_fields(pon, reg::GURX_PON_POWER, 1 << 30, 1 << 30)?;
+
+        // ZX279201-specific hard-reset timing; re-latch PONRST after BCDR setup.
         self.bus
-            .write32(regs::pon_reg(reg::GURX_PON_POWER, pon), 1 << 30)?;
-        self.bus
-            .write32(regs::pon_reg(reg::GURX_PLM_CRC_FIL_EN, pon), 0x0000_0001)?;
-        // Verified from `Drv_G_LinkCfgSet` (0x29ab50) -> `set_gpon_urx_pon_201(link, 1)` (0x2abf08):
-        // RMW sets `urx2urc_sym_mode_sel[18]=1` and `urxr2urc_sn_dual_allocid[13:0]=0x07ff`
-        // for both GPON and GPON-SYM on ZX279201 while preserving `tcont_id_sn_sym[29:19]` and `rg_rst_caltime[17:14]`.
-        self.bus.modify32(
-            regs::pon_reg(reg::GURX_PON_201, pon),
-            reg::GURX_PON_201_SYM_MODE_SEL | reg::GURX_PON_201_SN_DUAL_ALLOCID_MASK,
-            reg::GURX_PON_201_SYM_MODE_SEL | reg::GURX_PON_201_SN_DUAL_ALLOCID_DEFAULT,
-        )?;
+            .write32(regs::pon_reg(reg::GURX_WINCFG, pon), reg::GURX_WINCFG_DEFAULT)?;
         self.bus.write32(
             regs::pon_reg(reg::GURX_OPT_RSTCFG, pon),
             reg::GURX_OPT_RSTCFG_DEFAULT,
@@ -530,7 +634,16 @@ impl GponMacHal {
             regs::pon_reg(reg::GURX_BCDR_HARD_SETCFG, pon),
             reg::GURX_BCDR_HARD_SETCFG_DEFAULT,
         )?;
-        // Standard AES-128 mode (aesen_mode = 0)
+        self.bus
+            .write32(regs::pon_reg(reg::GURX_PONRST, pon), reg::GURX_PONRST_DEFAULT)?;
+        // set_gpon_urx_pon_201(link, 1) on both turns. This is a receiver
+        // setting, not the Alloc-ID of a downstream serial-number grant.
+        self.update_fields(
+            pon,
+            reg::GURX_PON_201,
+            reg::GURX_PON_201_SYM_MODE_SEL | reg::GURX_PON_201_SN_DUAL_ALLOCID_MASK,
+            reg::GURX_PON_201_SYM_MODE_SEL | reg::GURX_PON_201_SN_DUAL_ALLOCID_DEFAULT,
+        )?;
         self.bus.write32(regs::pon_reg(reg::GURX_AES_SM4, pon), 0)?;
 
         // Verify chip liveness before the first indirect RAM write so a hung SPI bus aborts
@@ -562,18 +675,17 @@ impl GponMacHal {
             )));
         }
 
-        // Enable broadcast discovery Alloc-ID 0x00fe -> onu_id=0xfe in GURX T-CONT table
-        let bcast_tcont = GponTcontEntry {
-            enable: true,
-            onu_id: GPON_SN_BROADCAST_ALLOC_ID as u8,
-        };
-        self.bus.pon_indir_write(
-            IndirBase::GponGurx,
-            pon,
-            reg::SUB_GURX_TCONT_ENTRY,
-            GPON_SN_BROADCAST_ALLOC_ID as u32,
-            &[bcast_tcont.encode()],
-        )?;
+        // Sub_InitTcontOnuidRam clears these slots. SN grants are not
+        // subscriber bindings; clear stale entries without scrubbing user T-CONTs.
+        for id in [GPON_SN_BROADCAST_ALLOC_ID, SYM_SN_ALLOC_ID] {
+            self.bus.pon_indir_write(
+                IndirBase::GponGurx,
+                pon,
+                reg::SUB_GURX_TCONT_ENTRY,
+                u32::from(id),
+                &[0],
+            )?;
+        }
 
         // GDTX: program verified PSYNC (0x030410 = 0xb6ab31e0) and keep laser safely OFF
         // (0x030400: BIT0=1 pondis_soft, BIT1=0 txen) until explicit activation.
@@ -606,33 +718,36 @@ impl GponMacHal {
 
     /// Stage D — ZX279201 `tdba` default config (`Drv_Tdmdba_SetDefaultCfg`) + `BwMapInitToHW`.
     fn init_stage_d_and_bwmap(&self, pon: u8) -> Result<()> {
-        let sym = self.family == PonFamily::GponSym;
-        let up_frame_words = self.family.upstream_frame_bytes() / 4;
-
-        self.bus
-            .write32(regs::pon_reg(reg::TDBA_SYM_GPON_CFG, pon), (sym as u32) << 1)?;
-        self.bus
-            .write32(regs::pon_reg(reg::TDBA_ACCESS1, pon), (24 << 11) | (64 << 1))?;
-        self.bus
-            .write32(regs::pon_reg(reg::TDBA_ACCESS2, pon), (16 << 24) | 4)?;
+        // BwManagerConfigInit_Gpon + Drv_Tdmdba_SetDefaultCfg, FPP non-TDM.
+        // The 19,440-tick counter is NOT a count of 32-bit words. Keep XG
+        // access limits and unrelated scheduler fields intact.
+        const GAP: u32 = 128;
+        const FEC_MIN: u32 = 85;
+        const FRAMES: u32 = 4;
+        let remaining = (DBA_FRAME_BYTES - GAP - FEC_MIN) * FRAMES;
+        let during_sn = DBA_FRAME_BYTES * (FRAMES - 2) - (GAP + FEC_MIN) * (FRAMES - 3);
+        self.update_fields(pon, reg::TDBA_ACCESS1, 0x003f_fffe, (GAP << 11) | (384 << 1))?;
+        self.update_fields(pon, reg::TDBA_ACCESS2, 0xff00_00ff, (FEC_MIN << 24) | 44)?;
+        self.update_fields(pon, reg::TDBA_SU_CFG2, 1 << 20, 1 << 20)?;
         self.bus.write32(
             regs::pon_reg(reg::TDBA_ASC_CFG, pon),
-            (up_frame_words << 6) | 4,
+            (DBA_FRAME_BYTES << 6) | FRAMES,
         )?;
-        self.bus.write32(
-            regs::pon_reg(reg::TDBA_SU_CFG1, pon),
-            (2 << 28) | (0x1fff << 8) | (5 << 4) | 5,
-        )?;
-        self.bus.write32(regs::pon_reg(reg::TDBA_SU_CFG2, pon), 0)?;
-        self.bus.write32(regs::pon_reg(reg::TDBA_SU_CFG3, pon), 1 << 20)?; // sn_insert=1
-        self.bus.write32(regs::pon_reg(reg::TDBA_BR_CFG0, pon), 0x04)?;
-        self.bus.write32(regs::pon_reg(reg::TDBA_BR_CFG1, pon), 0)?;
+        self.update_fields(pon, reg::TDBA_SU_CFG1, 0xff, 0x77)?;
+        self.update_fields(pon, reg::TDBA_BR_CFG0, 0xf, 1)?;
+        self.update_fields(pon, reg::TDBA_BR_CFG1, 7 << 6, 3 << 6)?;
         self.bus
-            .write32(regs::pon_reg(reg::TDBA_PLOAM_CTRL, pon), (1 << 4) | 1)?;
+            .write32(regs::pon_reg(reg::TDBA_PLO_BYTE1_G2, pon), 0x5101_4200)?;
         self.bus
-            .write32(regs::pon_reg(reg::TDBA_PLO_BYTE1_G, pon), (12 << 24) | (12 << 8))?;
-        self.bus
-            .write32(regs::pon_reg(reg::TDBA_PLO_BYTE1_G2, pon), (12 << 24) | (12 << 8))?;
+            .write32(regs::pon_reg(reg::TDBA_PLO_BYTE1_G, pon), 0x3101_3100)?;
+        self.bus.write32(regs::pon_reg(reg::TDBA_SYM_GPON_CFG, pon), 0)?;
+        self.bus.write32(regs::pon_reg(reg::TDBA_PLOAM_CTRL, pon), 3)?;
+
+        // Sub_InitDbaManagerByLink: disable short-window insertion, then
+        // program the normal and SN budgets calculated by Dba_UsBwInit_Gpon.
+        self.update_fields(pon, reg::TDBA_SU_CFG3, 1 << 20, 0)?;
+        self.update_fields(pon, reg::TDBA_SU_CFG2, 0x000f_ffff, remaining)?;
+        self.update_fields(pon, reg::TDBA_SU_CFG3, 0x000f_ffff, during_sn)?;
 
         // Initial Ping-Pong BWmap bootstrap (`BwMapInitToHW`)
         let cpu_ctrl = regs::pon_reg(reg::TDBA_CPU_CTRL, pon);
@@ -649,8 +764,9 @@ impl GponMacHal {
         self.bus
             .pon_indir_write(IndirBase::GponTdba, pon, reg::SUB_TDBA_MAPB, 0, &empty)?;
 
-        self.bus.write32(regs::pon_reg(reg::TDBA_CYCMAPA_G, pon), 1)?;
-        self.bus.write32(regs::pon_reg(reg::TDBA_CYCMAPB_G, pon), 1)?;
+        // BwMapInitToHW initializes both cyccon fields to zero.
+        self.bus.write32(regs::pon_reg(reg::TDBA_CYCMAPA_G, pon), 0)?;
+        self.bus.write32(regs::pon_reg(reg::TDBA_CYCMAPB_G, pon), 0)?;
 
         // Wait for cbardy_g[16] == 1, then enable CBA (cbae[0] = 1)
         let mut ready = false;
@@ -667,7 +783,7 @@ impl GponMacHal {
         self.bus.write32(cbac, 1)?;
         self.bus.write32(cpu_ctrl, 0)?; // release force_bwm
 
-        // Start periodical DBA clock timer (`0x030a45`: 0x0002_0000 -> 0x0002_0001)
+        // Drv_G_DbaClockStart: periodical mode, toggle tmren without seeding timer_cnt.
         self.bus.write32(tmctrl, reg::TDBA_TMCTRL_RST)?;
         self.bus.write32(tmctrl, reg::TDBA_TMCTRL_EN)?;
         fabric::check_chip_alive(self.bus.as_ref(), "Stage D GPON TDBA/BWmap 配置后")?;
@@ -705,7 +821,7 @@ impl GponMacHal {
             fec: (f & grant_flags::FEC) != 0,
             dbr,
             fwi: (f & grant_flags::FWI) != 0,
-            sym_mode: self.family == PonFamily::GponSym,
+            sym_mode: false, // write_tdmdba_map_access: only ratemode selects this turn
             pon_mode: false,
             rate_mode: self.family == PonFamily::GponSym,
             burst_profile: bprofile,
@@ -802,6 +918,10 @@ impl PonMacHal for GponMacHal {
 
         for _ in 0..5_000 {
             if (self.bus.read32(ctl_addr)? & 1) == 0 {
+                let delay = Self::processing_delay(msg_id);
+                if !cfg!(test) && !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
                 return Ok(());
             }
         }
@@ -855,8 +975,11 @@ impl PonMacHal for GponMacHal {
     }
 
     fn open_discovery_window(&self, pon: u8, target_alloc: Option<u16>) -> Result<()> {
-        let qwin = Self::build_verified_quiet_window(self.family, target_alloc);
-        self.commit_raw_bwmap(pon, &qwin, 1)
+        fabric::validate_pon_port(pon)?;
+        if target_alloc.is_some_and(|id| id > GPON_MAX_ONU_ID) {
+            return Err(OltError::InvalidArg("GPON 测距目标超出 ONU-ID 范围".to_string()));
+        }
+        self.commit_sn_window(pon, Self::build_verified_quiet_window(self.family, target_alloc))
     }
 
     fn program_bwmap(&self, pon: u8, grants: &[GrantEntry]) -> Result<()> {
@@ -985,12 +1108,7 @@ impl GponActivationFsm {
 
     /// Broadcasts `Upstream_Overhead` + `Extended_Burst_Length` (3x each) and opens a 4-entry SN quiet window.
     pub fn start_discovery_round(&self, hal: &dyn PonMacHal) -> Result<()> {
-        hal.send_control(self.pon, &msg_upstream_overhead(0x20, 0, 0, 0xaa), 3)?;
-        hal.send_control(
-            self.pon,
-            &msg_extended_burst_length(GPON_EXT_BURST_T3_SYNC, GPON_EXT_BURST_T3_OPER),
-            3,
-        )?;
+        send_discovery_overhead(hal, self.pon)?;
         hal.open_discovery_window(self.pon, None)
     }
 
@@ -1179,18 +1297,18 @@ mod tests {
         assert_eq!(rtd, expected_rtd);
         assert_eq!(eqd, expected_teqd - expected_rtd);
 
-        // 2.488G GPON Symmetric uses 38_880 bytes/frame
+        // Work type 1 halves both raw pointers before subtracting, including odd values.
         let info_sym = GponPloamuInfo {
             expected_frame: 3,
             actual_frame: 4,
-            expected_start: 100,
-            actual_sstart: 100,
-            bit_shift: 0,
+            expected_start: 101,
+            actual_sstart: 104,
+            bit_shift: 3,
             ..Default::default()
         };
         let (rtd_sym, eqd_sym) = calculate_gpon_eqd(PonFamily::GponSym, &info_sym, 0, 100);
-        assert_eq!(rtd_sym, 38_880 << 3);
-        assert_eq!(eqd_sym, (38_880 + 100) << 3);
+        assert_eq!(rtd_sym, ((19_440 + 2) << 3) + 3);
+        assert_eq!(eqd_sym, ((19_440 + 98) << 3) - 3);
     }
 
     #[test]
@@ -1354,41 +1472,36 @@ mod tests {
     }
 
     #[test]
-    fn gpon_live_verified_register_constants_ploamd_3x_and_quiet_window() {
+    fn gpon_receiver_defaults_ploamd_3x_and_quiet_window() {
         use crate::bus::BusOp;
 
         let bus = Arc::new(InMemoryBus::new_zx279201());
         let hal = GponMacHal::new(bus.clone(), PonFamily::Gpon).unwrap();
         hal.init_link(0).unwrap();
 
-        // Assert all live-verified GPON hardware register constants:
+        // Offline FPP profile and laser gate checks.
         assert_eq!(bus.peek_reg(greg::GIANT_FRAME_EN), 1);
         assert_eq!(bus.peek_reg(greg::OPT_CTRL_CFG), 0x0000_0008);
         assert_eq!(bus.peek_reg(greg::ROGUE_CFG0), 0x0000_0000);
         assert_eq!(bus.peek_reg(reg::GDTX_PSYNC_CFG), 0xb6ab_31e0);
-        assert_eq!(bus.peek_reg(reg::GURX_TRDIS), 0x1a00_0000);
-        assert_eq!(bus.peek_reg(reg::GURX_RXCFG), 0x0000_10ee);
-        assert_eq!(bus.peek_reg(reg::GURX_DELCFG), 0x0fab_5983);
-        assert_eq!(bus.peek_reg(reg::GURX_WINCFG), 0x2f29_ffff);
-        assert_eq!(bus.peek_reg(reg::GURX_PONRST), 0x9022_8300);
-        assert_eq!(bus.peek_reg(reg::TDBA_TMCTRL), 0x0002_0001);
+        assert_eq!(bus.peek_reg(reg::GURX_TRDIS), 2);
+        assert_eq!(bus.peek_reg(reg::GURX_RXCFG), 0x010c);
+        assert_eq!(bus.peek_reg(reg::GURX_DELCFG), 0x2fab_5983);
+        assert_eq!(bus.peek_reg(reg::GURX_WINCFG), 0x301d_211d);
+        assert_eq!(bus.peek_reg(reg::GURX_PONRST), 0xa62e_9939);
+        assert_eq!(bus.peek_reg(reg::TDBA_TMCTRL), 1);
 
         // Laser-off invariant after init: BIT0=1 (pondis_soft), BIT1=0 (txen)
         let tx_off = bus.peek_reg(reg::GDTX_TX_CFG);
         assert_eq!(tx_off & reg::GDTX_TX_CFG_PONDIS_SOFT, 1);
         assert_eq!(tx_off & reg::GDTX_TX_CFG_TXEN, 0);
 
-        // Broadcast discovery Alloc-ID 0x00fe must be enabled in GURX T-CONT table
-        let bcast_tc = bus
-            .peek_indir(
-                IndirBase::GponGurx,
-                0,
-                reg::SUB_GURX_TCONT_ENTRY as u16,
-                GPON_SN_BROADCAST_ALLOC_ID as u32,
-            )
-            .unwrap();
-        let dec_tc = GponTcontEntry::decode(bcast_tc[0]);
-        assert!(dec_tc.enable && dec_tc.onu_id == 0xfe);
+        for idx in [254, 255] {
+            assert_eq!(
+                bus.peek_indir(IndirBase::GponGurx, 0, reg::SUB_GURX_TCONT_ENTRY as u16, idx),
+                Some(vec![0]),
+            );
+        }
 
         // Unlock laser -> 0x030400 = 0x36 (laser-on), then disable -> BIT0=1, BIT1=0
         bus.set_laser_allowed(true);
@@ -1422,11 +1535,7 @@ mod tests {
 
         // Verify 4-entry TDMDBA Quiet Window programming
         hal.open_discovery_window(0, None).unwrap();
-        let active_sub = if (bus.peek_reg(reg::TDBA_CBAS) & (1 << 16)) != 0 {
-            reg::SUB_TDBA_MAPB as u16
-        } else {
-            reg::SUB_TDBA_MAPA as u16
-        };
+        let active_sub = reg::SUB_TDBA_SN_MEM as u16;
         let qw0 = GponBwmapEntry::decode_words({
             let w = bus.peek_indir(IndirBase::GponTdba, 0, active_sub, 0).unwrap();
             [w[0], w[1]]
@@ -1448,6 +1557,223 @@ mod tests {
         assert_eq!(qw2.start_time, 14_201);
         assert_eq!(qw2.stop_time, 14_213);
         assert!(qw3.last_of_burst && qw3.rang_win && qw3.end_of_frm && qw3.end_of_map);
+    }
+
+    #[test]
+    fn fpp_receiver_scheduler_and_serdes_ownership_on_both_turns() {
+        use crate::bus::BusOp;
+        for family in [PonFamily::Gpon, PonFamily::GponSym] {
+            let bus = Arc::new(InMemoryBus::new_zx279201());
+            bus.seed_reg(top::REG_SERDES_CTRL, 0x0020_0101);
+            bus.seed_reg(reg::GURX_RXCFG, 0x10ee);
+            bus.seed_reg(reg::TDBA_ACCESS2, 0x4428_2020);
+            bus.seed_reg(reg::TDBA_SU_CFG1, 0x201f_ff55);
+            let hal = GponMacHal::new(bus.clone(), family).unwrap();
+            hal.init_link(0).unwrap();
+            let writes: Vec<_> = bus
+                .ops()
+                .into_iter()
+                .filter_map(|op| {
+                    let BusOp::Write { addr, val } = op else {
+                        return None;
+                    };
+                    assert!(!(0x060000..0x090000).contains(&addr));
+                    matches!(addr, 0x030074 | 0x03020c | 0x030220..=0x030225 | 0x030251
+                    | 0x03028b | 0x030290..=0x030292 | 0x030a8c | 0x030ac0..=0x030adc
+                    | 0x030a40..=0x030a45)
+                    .then_some((addr, val))
+                })
+                .collect();
+            assert_eq!(
+                writes,
+                [
+                    (0x030074, 0xed0),
+                    (0x030220, 2),
+                    (0x030223, 0x2fab_5983),
+                    (0x03020c, 0x2fab_5983),
+                    (0x030222, 0x344),
+                    (0x030221, 0x116c),
+                    (0x03028b, 0x10400),
+                    (0x030224, 0x301d_211d),
+                    (0x030225, 0xa62e_9939),
+                    (0x030224, 0x301d_211d),
+                    (0x030290, 0xd0039),
+                    (0x030291, 0x142e),
+                    (0x030292, 0x1430),
+                    (0x030225, 0xa62e_9939),
+                    (0x030251, 0x07fd_07ff),
+                    (0x030ac0, 0x40300),
+                    (0x030ac1, 0x5528_202c),
+                    (0x030ac8, 0x100000),
+                    (0x030ac3, 0x12fc04),
+                    (0x030ac7, 0x201f_ff77),
+                    (0x030acb, 1),
+                    (0x030acc, 0xc0),
+                    (0x030adc, 0x5101_4200),
+                    (0x030ad4, 0x3101_3100),
+                    (0x030a8c, 0),
+                    (0x030ad2, 3),
+                    (0x030ac9, 0),
+                    (0x030ac8, 0x112c6c),
+                    (0x030ac9, 0x970b),
+                    (0x030aca, 1),
+                    (0x030a44, 0),
+                    (0x030a40, 0),
+                    (0x030a42, 0),
+                    (0x030a44, 1),
+                    (0x030aca, 0),
+                    (0x030a45, 0),
+                    (0x030a45, 1),
+                ],
+                "{family:?}"
+            );
+            assert_eq!(bus.peek_reg(top::REG_SERDES_CTRL), 0x0020_0101);
+            assert_eq!(bus.peek_reg(reg::GDTX_TX_CFG), 0x35);
+            assert_eq!(
+                calculate_gpon_eqd(family, &GponPloamuInfo::default(), 0, hal.target_sstart_bytes),
+                (0, 311_040)
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_fifo_then_verified_sn_memory_does_not_replace_traffic() {
+        use crate::bus::BusOp;
+        assert_eq!(GponMacHal::processing_delay(0x01).as_micros(), 750);
+        assert_eq!(GponMacHal::processing_delay(0x14).as_millis(), 100);
+        assert_eq!(GponMacHal::processing_delay(0x03).as_millis(), 100);
+        for (family, oh, ebl, sn, range, tail, rate) in [
+            (
+                PonFamily::Gpon,
+                0xff01_2000,
+                0xff14_7711,
+                0xd00f_e400,
+                0x3779_3785,
+                0x3786_4bc8,
+                0,
+            ),
+            (
+                PonFamily::GponSym,
+                0xfe01_2000,
+                0xfe14_774e,
+                0xd00f_f404,
+                0x3779_377f,
+                0x3780_4bc8,
+                4,
+            ),
+        ] {
+            let bus = Arc::new(InMemoryBus::new_zx279201());
+            let hal = GponMacHal::new(bus.clone(), family).unwrap();
+            hal.init_link(0).unwrap();
+            hal.program_bwmap(0, &[GrantEntry::data_burst(256, 120, 512)])
+                .unwrap();
+            let traffic = bus.peek_indir(IndirBase::GponTdba, 0, 1, 0).unwrap();
+            assert_eq!(traffic[0] & 0x14, rate);
+            for target in [None, Some(7)] {
+                bus.clear_ops();
+                if target.is_none() {
+                    send_discovery_overhead(&hal, 0).unwrap();
+                    let tx = bus.gpon_tx_ploams();
+                    assert_eq!(tx.len(), 2); // no Serial_Number_Mask
+                    assert_eq!((tx[0].repeat, tx[1].repeat), (3, 3));
+                    assert_eq!(tx[0].words, [oh, 0x00aa_ab59, 0x8320_0000]);
+                    assert_eq!(tx[1].words, [ebl, 0, 0]);
+                }
+                hal.open_discovery_window(0, target).unwrap();
+                let grant = if target.is_none() { sn } else { 0xc800_7400 | rate };
+                let mut expected = Vec::new();
+                for (i, (hi, lo)) in [
+                    (0x850f_f000 | rate, 0x001e_4bef),
+                    (0x040f_f000 | rate, 0x0000_3778),
+                    (grant, range),
+                    (0x470f_f000 | rate, tail),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    expected.extend([(0x030a05, 0x0030_0000 | i as u32), (0x030a08, hi), (0x030a07, lo)]);
+                }
+                expected.extend((0..4).map(|i| (0x030a05, 0x1030_0000 | i)));
+                expected.push((0x030aca, 0x870));
+                let writes: Vec<_> = bus
+                    .ops()
+                    .into_iter()
+                    .filter_map(|op| match op {
+                        BusOp::Write { addr, val } if (0x030a00..0x030c00).contains(&addr) => {
+                            Some((addr, val))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(writes, expected);
+                assert_eq!(bus.peek_reg(reg::TDBA_CBAS), 1 << 16);
+                assert_eq!(bus.peek_indir(IndirBase::GponTdba, 0, 1, 0).unwrap(), traffic);
+            }
+        }
+    }
+
+    #[test]
+    fn busy_invalid_or_corrupt_sn_memory_never_triggers() {
+        use crate::bus::BusOp;
+        struct BadReadback(InMemoryBus);
+        impl Zx279201Bus for BadReadback {
+            fn read32(&self, addr: u32) -> Result<u32> {
+                let v = self.0.read32(addr)?;
+                Ok(if addr == 0x030a07 { v ^ 1 } else { v })
+            }
+            fn write32(&self, addr: u32, val: u32) -> Result<()> {
+                self.0.write32(addr, val)
+            }
+            fn is_laser_allowed(&self) -> bool {
+                false
+            }
+        }
+        let bus = Arc::new(BadReadback(InMemoryBus::new_zx279201()));
+        let hal = GponMacHal::new(bus.clone(), PonFamily::Gpon).unwrap();
+        assert!(matches!(
+            hal.open_discovery_window(1, None),
+            Err(OltError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            hal.open_discovery_window(0, Some(254)),
+            Err(OltError::InvalidArg(_))
+        ));
+        assert!(bus.0.ops().is_empty());
+        bus.0.seed_reg(reg::TDBA_CPU_CTRL, u32::MAX);
+        assert!(matches!(
+            hal.open_discovery_window(0, None),
+            Err(OltError::Bus(_))
+        ));
+        bus.0.seed_reg(reg::TDBA_CPU_CTRL, 0x870);
+        assert!(matches!(
+            hal.open_discovery_window(0, None),
+            Err(OltError::Timeout(_))
+        ));
+        assert!(!bus.0.ops().iter().any(|op| matches!(op, BusOp::Write { .. })));
+        bus.0.seed_reg(reg::TDBA_CPU_CTRL, 0);
+        assert!(matches!(
+            hal.open_discovery_window(0, None),
+            Err(OltError::Bus(_))
+        ));
+        assert_eq!(
+            bus.0
+                .ops()
+                .iter()
+                .filter(|op| matches!(
+                    op,
+                    BusOp::Write {
+                        addr: 0x030a05,
+                        val: 0x0030_0000
+                    }
+                ))
+                .count(),
+            2
+        );
+        assert!(!bus
+            .0
+            .ops()
+            .iter()
+            .any(|op| matches!(op, BusOp::Write { addr: 0x030aca, .. })));
     }
 
     #[test]

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::auth::{AuthMode, AuthPolicy};
 use crate::bus::{read_fttr_sysfs_status, LaserSafetyGuard, Zx279201Bus};
 use crate::gpon::{
-    GPON_BROADCAST_GEM_ID, GPON_EXT_BURST_T3_OPER, GPON_EXT_BURST_T3_SYNC, GPON_MULTICAST_GEM_ID,
+    send_discovery_overhead, GPON_BROADCAST_GEM_ID, GPON_MULTICAST_GEM_ID,
 };
 use crate::hal::{
     ControlMsg, GemRoute, GrantEntry, OltError, OnuSerial, OnuState, PonFamily, PonMacHal,
@@ -1717,31 +1717,7 @@ impl OltEngine {
     fn send_broadcast_overhead(&self) -> Result<()> {
         match self.family() {
             PonFamily::Gpon | PonFamily::GponSym => {
-                // ITU-T G.984.3 verified Upstream_Overhead (3x -> 0x0304a0=0x07)
-                // + Extended_Burst_Length (t3_sync=40B=0x28, t3_oper=32B=0x20, 3x).
-                let overhead = ControlMsg::GponPloam {
-                    onu_id: ploam::GPON_ONU_BROADCAST,
-                    msg_id: ploam::DS_UPSTREAM_OVERHEAD,
-                    data: [0x20, 0x00, 0x00, 0xAA, 0xAB, 0x59, 0x83, 0x00, 0x00, 0x00],
-                };
-                self.hal.send_control(self.pon_port, &overhead, 3)?;
-                let ext_burst = ControlMsg::GponPloam {
-                    onu_id: ploam::GPON_ONU_BROADCAST,
-                    msg_id: ploam::DS_EXTENDED_BURST_LENGTH,
-                    data: [
-                        GPON_EXT_BURST_T3_SYNC,
-                        GPON_EXT_BURST_T3_OPER,
-                        0x00,
-                        0x00,
-                        0x00,
-                        0x00,
-                        0x00,
-                        0x00,
-                        0x00,
-                        0x00,
-                    ],
-                };
-                self.hal.send_control(self.pon_port, &ext_burst, 3)?;
+                send_discovery_overhead(self.hal.as_ref(), self.pon_port)?;
             }
             PonFamily::XgPon | PonFamily::XgsPon => {
                 let mut body = [0u8; 36];
@@ -2822,8 +2798,8 @@ fn compute_effective_eqd(meta: &RangingMeta, family: PonFamily) -> u32 {
         return meta.eqd;
     }
     let frame_bits: u32 = match family {
-        PonFamily::Gpon => 19_440 * 8,
-        PonFamily::GponSym | PonFamily::XgPon => 38_880 * 8,
+        PonFamily::Gpon | PonFamily::GponSym => 19_440 * 8,
+        PonFamily::XgPon => 38_880 * 8,
         PonFamily::XgsPon => 155_520 * 8,
         PonFamily::Epon1G | PonFamily::Epon10G => 0,
     };

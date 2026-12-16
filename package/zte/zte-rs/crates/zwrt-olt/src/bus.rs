@@ -1085,6 +1085,7 @@ impl InMemoryBus {
         st.regs.insert(regs::pub_fabric::PUB_INIT_DONE, 1);
         st.regs.insert(regs::pub_fabric::MOPC_INIT_DONE, 1);
         st.regs.insert(gpon::GURX_INIT_DONE, gpon::GURX_INIT_DONE_MASK);
+        st.regs.insert(gpon::GURX_PON_201, 0x07f9_03fd); // FPP REG 0x553 reset fields
         // DBA ready status bits
         st.regs.insert(gpon::TDBA_CBAC, 1 << 16); // cbardy_g = 1
         st.regs.insert(xgpon::ODBA_CBAC, 1 << 16); // cbardy = 1
@@ -1189,6 +1190,11 @@ impl InMemoryBus {
     /// Returns all GPON PLOAMd frames transmitted via `dplm_ctl` / `dplm_data0..2`.
     pub fn gpon_tx_ploams(&self) -> Vec<SimulatedPloamTx> {
         self.state.lock().unwrap().gpon_tx_log.clone()
+    }
+
+    #[cfg(any(test, feature = "sim"))]
+    pub(crate) fn take_gpon_tx(&self) -> Option<SimulatedPloamTx> {
+        self.state.lock().unwrap().gpon_tx_log.pop()
     }
 
     /// Returns all XG-PON PLOAMd frames transmitted via `dplm_sta` / `dplm_dat0..11`.
@@ -1400,7 +1406,9 @@ impl InMemoryBus {
                     if (val & (1 << 2)) != 0 {
                         chs |= 1 << 1; // ctrl2reg_tbl_ack
                     }
-                    if (val & (1 << 4)) != 0 {
+                    if val & gpon::TDBA_SN_START != 0 {
+                        // Complete the one-shot SN RAM transfer immediately in the simulator.
+                        st.regs.insert(addr, val & !gpon::TDBA_SN_START);
                         chs |= 1 << 2; // ctrl2reg_sn_end
                     }
                     st.regs.insert(gpon::TDBA_CHS + pon_off, chs);

@@ -12,7 +12,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use crate::bus::{BusOp, InMemoryBus};
 use crate::daemon::{epon_proto, ploam};
+use crate::gpon::{gtc_crc8, GponMacHal};
 use crate::hal::{
     ControlMsg, GemRoute, GrantEntry, OltError, PonFamily, PonMacHal, RangingMeta, Result,
 };
@@ -21,6 +23,7 @@ use crate::omci::{
     encode_optical_test_tlvs, me_class, LoidMe, LoidPassword, OmciMessage, OmciMsgType, OmciResult,
     OmciTransport, MINIOLT_HEADER_LEN, OMCI_BASELINE_LEN,
 };
+use crate::regs::{gpon as reg, greg, top, IndirBase};
 
 /// 单台仿真从光猫的光学状态（支持测试期间动态注入光衰/升温/高偏置）。
 #[derive(Debug, Clone)]
@@ -93,6 +96,8 @@ pub struct MockOnt {
     pub optical: MockOpticalMetrics,
     pub state: MockOntProvisionState,
     pub registered: bool,
+    gpon_sn_sent: bool,
+    gpon_ranging_sent: bool,
     credentials: BTreeMap<LoidMe, ([u8; 24], LoidPassword)>,
     pub auth_requests: Vec<(LoidMe, u16)>,
     pub auth_status: Option<(LoidMe, u8)>,
@@ -135,6 +140,8 @@ impl MockOnt {
             },
             state: MockOntProvisionState::default(),
             registered: false,
+            gpon_sn_sent: false,
+            gpon_ranging_sent: false,
             credentials: BTreeMap::new(),
             auth_requests: Vec::new(),
             auth_status: None,
@@ -168,6 +175,8 @@ impl MockOnt {
             },
             state: MockOntProvisionState::default(),
             registered: false,
+            gpon_sn_sent: false,
+            gpon_ranging_sent: false,
             credentials: BTreeMap::new(),
             auth_requests: Vec::new(),
             auth_status: None,
@@ -201,6 +210,8 @@ impl MockOnt {
             },
             state: MockOntProvisionState::default(),
             registered: false,
+            gpon_sn_sent: false,
+            gpon_ranging_sent: false,
             credentials: BTreeMap::new(),
             auth_requests: Vec::new(),
             auth_status: None,
@@ -234,6 +245,8 @@ impl MockOnt {
             },
             state: MockOntProvisionState::default(),
             registered: false,
+            gpon_sn_sent: false,
+            gpon_ranging_sent: false,
             credentials: BTreeMap::new(),
             auth_requests: Vec::new(),
             auth_status: None,
@@ -261,6 +274,8 @@ impl MockOnt {
             optical: MockOpticalMetrics::default(),
             state: MockOntProvisionState::default(),
             registered: false,
+            gpon_sn_sent: false,
+            gpon_ranging_sent: false,
             credentials: BTreeMap::new(),
             auth_requests: Vec::new(),
             auth_status: None,
@@ -635,8 +650,171 @@ impl MockOnt {
     }
 }
 
+// Exercise the real MAC against simulated SPI. Check the resulting FIFO words,
+// memory bank and trigger independently of the production descriptor builder.
+struct MockGponLink {
+    spi: Arc<InMemoryBus>,
+    hal: GponMacHal,
+    overhead: bool,
+    extended: bool,
+    #[cfg(test)]
+    corrupt_crc: bool,
+}
+
+impl MockGponLink {
+    fn new(family: PonFamily, pon: u8) -> Result<Self> {
+        let spi = Arc::new(InMemoryBus::new_zx279201());
+        // The kernel, not the userspace HAL, supplies this profile.
+        spi.seed_reg(top::REG_SERDES_CTRL, 0x0020_0101);
+        let hal = GponMacHal::new(spi.clone(), family)?;
+        hal.init_link(pon)?;
+        Ok(Self {
+            spi,
+            hal,
+            overhead: false,
+            extended: false,
+            #[cfg(test)]
+            corrupt_crc: false,
+        })
+    }
+
+    fn observe(&mut self, pon: u8, msg: &ControlMsg, repeat: u8) -> Result<()> {
+        self.hal.send_control(pon, msg, repeat)?;
+        let Some(tx) = self.spi.take_gpon_tx() else {
+            return Err(OltError::Bus("仿真下行控制帧未发送".to_string()));
+        };
+        let (addr, oper) = if self.hal.family() == PonFamily::GponSym {
+            (0xfe00_0000, 0x4e)
+        } else {
+            (0xff00_0000, 0x11)
+        };
+        match (tx.words[0] >> 16) & 0xff {
+            1 => {
+                self.overhead = tx.repeat == 3 && tx.words == [addr | 0x0001_2000, 0x00aa_ab59, 0x8320_0000];
+                self.extended = false;
+            }
+            0x14 => {
+                // EBL is optional in G.984.3. This fixture specifically models
+                // the extended-burst FPP profile, so require the matching pair.
+                self.extended =
+                    self.overhead && tx.repeat == 3 && tx.words == [addr | 0x0014_7700 | oper, 0, 0];
+            }
+            _ => {} // In particular, deprecated Serial_Number_Mask has no effect.
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, pon: u8, target: Option<u16>) -> Result<bool> {
+        let active = self.spi.peek_reg(reg::TDBA_CBAS);
+        self.spi.clear_ops();
+        self.hal.open_discovery_window(pon, target)?;
+        // Reject stale RAM from a prior successful cycle, even if the same
+        // grant is now accidentally written to a traffic bank.
+        let ops = self.spi.ops();
+        let mut pending = 0;
+        let mut armed = false;
+        for op in ops {
+            match op {
+                BusOp::Write { addr: 0x030a05, val } if val & (1 << 28) == 0 => {
+                    if !(0x0030_0000..=0x0030_0003).contains(&val) {
+                        return Ok(false);
+                    }
+                    pending |= 1 << (val & 3);
+                }
+                BusOp::Write {
+                    addr: 0x030aca,
+                    val: 0x870,
+                } => armed = pending == 0xf,
+                _ => {}
+            }
+        }
+        let ready = self.overhead && self.extended;
+        if target.is_none() {
+            self.overhead = false;
+            self.extended = false;
+        }
+        Ok((target.is_some() || ready)
+            && armed
+            && self.spi.peek_reg(reg::TDBA_CBAS) == active
+            && self.valid_window(pon, target))
+    }
+
+    fn valid_window(&self, pon: u8, target: Option<u16>) -> bool {
+        let read = |addr| self.spi.peek_reg(addr);
+        if read(top::REG_SERDES_CTRL) != 0x0020_0101
+            || read(greg::XGPON_SEL) != 0x0f54
+            || read(greg::PONMAC_CLK_GATING_CTRL) != 0x0ed0
+            || read(reg::GDTX_TX_CFG) != 0x36
+            || read(reg::GURX_TRDIS) != 2
+            || read(reg::GURX_PON_201) != 0x07fd_07ff
+            || read(reg::GURX_RXCFG) & 0x18f != 0x10c
+            || read(reg::GURX_DELCFG) != 0x2fab_5983
+            || read(reg::GURX_DELCFG1) != 0x2fab_5983
+            || read(reg::GURX_WINCFG) != 0x301d_211d
+            || read(reg::GURX_BCDR_PRE_RST) != 0x0001_0400
+            || read(reg::GURX_PONRST) != 0xa62e_9939
+            || read(reg::TDBA_ASC_CFG) != 0x0012_fc04
+            || read(reg::TDBA_SYM_GPON_CFG) & 3 != 0
+            || read(reg::TDBA_SU_CFG3) & 0x1f_ffff != 0x970b
+            || read(reg::TDBA_PLOAM_CTRL) != 3
+            || read(reg::TDBA_PLO_BYTE1_G) != 0x3101_3100
+            || read(reg::TDBA_PLO_BYTE1_G2) != 0x5101_4200
+            || read(reg::TDBA_CBAC) & 1 == 0
+            || read(reg::TDBA_TMCTRL) & 3 != 1
+        {
+            return false;
+        }
+        let sym = self.hal.family() == PonFamily::GponSym;
+        let rate = if sym { 4 } else { 0 };
+        let row = |idx| self.spi.peek_indir(IndirBase::GponTdba, pon, 3, idx);
+        let matches_row = |idx, hi, lo| row(idx).as_deref() == Some(&[hi | rate, lo][..]);
+        if !matches_row(0, 0x850f_f000, 0x001e_4bef)
+            || !matches_row(1, 0x040f_f000, 0x0000_3778)
+            || !matches_row(3, 0x470f_f000, if sym { 0x3780_4bc8 } else { 0x3786_4bc8 })
+        {
+            return false;
+        }
+        let Some(grant) = row(2) else { return false };
+        let &[hi, lo] = grant.as_slice() else { return false };
+        let kind = if target.is_some() {
+            0xc800_0000
+        } else {
+            0xd000_0000
+        };
+        if hi & 0xff00_007f != kind | rate {
+            return false;
+        }
+        if sym {
+            // OEM-only descriptor: do not invent a symmetric wire encoding.
+            return hi == kind | (u32::from(target.unwrap_or(255)) << 12) | 0x404 && lo == 0x3779_377f;
+        }
+        // Model the MAC-generated check octet, not an extra byte in SN RAM.
+        let mut wire = ((u64::from(hi & 0x00ff_ffff) << 40) | (u64::from(lo) << 8)).to_be_bytes();
+        wire[7] = gtc_crc8(&wire[..7]);
+        #[cfg(test)]
+        if self.corrupt_crc {
+            wire[7] ^= 3;
+        }
+        Self::accepts_gtc_grant(&wire, target.unwrap_or(254))
+    }
+
+    fn accepts_gtc_grant(wire: &[u8; 8], alloc: u16) -> bool {
+        let id = u16::from_be_bytes([wire[0], wire[1]]) >> 4;
+        let flags = u16::from_be_bytes([wire[1], wire[2]]) & 0x0fff;
+        let start = u16::from_be_bytes([wire[3], wire[4]]);
+        let stop = u16::from_be_bytes([wire[5], wire[6]]);
+        id == alloc
+            && flags == 0x400
+            && start == 14_201
+            && stop == start + 12
+            && stop < 19_440
+            && gtc_crc8(wire) == 0
+    }
+}
+
 /// 共享虚拟光分配网络（ODN）总线：连接 `MockOltHal`、`MockOmciTransport` 与多台 `MockOnt`。
 pub struct MockFiberBus {
+    gpon: Option<MockGponLink>,
     pub family: PonFamily,
     pub link_initialized: bool,
     pub framing_enabled: bool,
@@ -657,6 +835,7 @@ impl MockFiberBus {
     pub fn new(family: PonFamily, onts: Vec<MockOnt>) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             family,
+            gpon: None,
             link_initialized: false,
             framing_enabled: false,
             laser_on: false,
@@ -750,6 +929,8 @@ impl MockFiberBus {
     pub fn reset_ont_for_rejoin(&mut self, serial: &[u8; 8]) {
         if let Some(ont) = self.onts.iter_mut().find(|o| &o.serial == serial) {
             ont.registered = false;
+            ont.gpon_sn_sent = false;
+            ont.gpon_ranging_sent = false;
             ont.assigned_onu_id = None;
             ont.eqd_received = None;
             ont.auth_status = None;
@@ -760,10 +941,10 @@ impl MockFiberBus {
         self.onts.iter().find(|o| &o.serial == serial)
     }
 
-    fn compute_mock_eqd(&self, rtt_bits: u32) -> u32 {
-        let frame_bits: u32 = match self.family {
-            PonFamily::Gpon => 19_440 * 8,
-            PonFamily::GponSym | PonFamily::XgPon => 38_880 * 8,
+    fn compute_mock_eqd(family: PonFamily, rtt_bits: u32) -> u32 {
+        let frame_bits: u32 = match family {
+            PonFamily::Gpon | PonFamily::GponSym => 19_440 * 8,
+            PonFamily::XgPon => 38_880 * 8,
             PonFamily::XgsPon => 155_520 * 8,
             PonFamily::Epon1G | PonFamily::Epon10G => 0,
         };
@@ -795,31 +976,55 @@ impl PonMacHal for MockOltHal {
             .unwrap_or(PonFamily::Gpon)
     }
 
-    fn init_link(&self, _pon: u8) -> Result<()> {
+    fn init_link(&self, pon: u8) -> Result<()> {
         let mut bus = self
             .bus
             .lock()
             .map_err(|_| OltError::Bus("仿真总线锁异常".to_string()))?;
+        if bus.family.is_gpon() {
+            bus.gpon = Some(MockGponLink::new(bus.family, pon)?);
+        }
         bus.link_initialized = true;
         Ok(())
     }
 
-    fn set_tx_enable(&self, _pon: u8, framing_en: bool, laser_on: bool) -> Result<()> {
+    fn set_tx_enable(&self, pon: u8, framing_en: bool, laser_on: bool) -> Result<()> {
         let mut bus = self
             .bus
             .lock()
             .map_err(|_| OltError::Bus("仿真总线锁异常".to_string()))?;
+        if let Some(link) = &mut bus.gpon {
+            link.spi.set_laser_allowed(laser_on);
+            link.hal.set_tx_enable(pon, framing_en, laser_on)?;
+            if !framing_en || !laser_on {
+                link.overhead = false;
+                link.extended = false;
+            }
+        }
+        if bus.family.is_gpon() && (!framing_en || !laser_on) {
+            for ont in &mut bus.onts {
+                ont.gpon_sn_sent = false;
+                ont.gpon_ranging_sent = false;
+            }
+        }
         bus.framing_enabled = framing_en;
         bus.laser_on = laser_on;
         Ok(())
     }
 
-    fn send_control(&self, _pon: u8, msg: &ControlMsg, repeat: u8) -> Result<()> {
+    fn send_control(&self, pon: u8, msg: &ControlMsg, repeat: u8) -> Result<()> {
         let mut bus = self
             .bus
             .lock()
             .map_err(|_| OltError::Bus("仿真总线锁异常".to_string()))?;
         bus.sent_controls.push((msg.clone(), repeat));
+        if bus.family.is_gpon() {
+            if !bus.laser_on || !bus.framing_enabled {
+                return Ok(());
+            }
+            let Some(link) = &mut bus.gpon else { return Ok(()) };
+            link.observe(pon, msg, repeat)?;
+        }
 
         match msg {
             ControlMsg::GponPloam {
@@ -827,11 +1032,11 @@ impl PonMacHal for MockOltHal {
                 msg_id,
                 data,
             } => match *msg_id {
-                ploam::DS_ASSIGN_ONU_ID => {
+                ploam::DS_ASSIGN_ONU_ID if repeat == 3 && *onu_id == 0xff && data[0] <= 127 => {
                     let assigned = u16::from(data[0]);
                     let mut sn = [0u8; 8];
                     sn.copy_from_slice(&data[1..9]);
-                    if let Some(ont) = bus.onts.iter_mut().find(|o| o.serial == sn) {
+                    if let Some(ont) = bus.onts.iter_mut().find(|o| o.serial == sn && o.gpon_sn_sent) {
                         ont.assigned_onu_id = Some(assigned);
                     }
                 }
@@ -841,7 +1046,7 @@ impl PonMacHal for MockOltHal {
                     if let Some(ont) = bus
                         .onts
                         .iter_mut()
-                        .find(|o| o.assigned_onu_id == Some(target))
+                        .find(|o| o.assigned_onu_id == Some(target) && o.gpon_ranging_sent)
                     {
                         ont.eqd_received = Some(eqd);
                         ont.registered = true;
@@ -1049,7 +1254,7 @@ impl PonMacHal for MockOltHal {
         Ok(bus.upstream_queue.pop_front())
     }
 
-    fn open_discovery_window(&self, _pon: u8, target_alloc: Option<u16>) -> Result<()> {
+    fn open_discovery_window(&self, pon: u8, target_alloc: Option<u16>) -> Result<()> {
         let mut bus = self
             .bus
             .lock()
@@ -1060,11 +1265,21 @@ impl PonMacHal for MockOltHal {
         }
 
         let family = bus.family;
+        if family.is_gpon() {
+            if !bus.link_initialized || !bus.framing_enabled {
+                return Ok(());
+            }
+            let Some(link) = &mut bus.gpon else { return Ok(()) };
+            if !link.open(pon, target_alloc)? {
+                return Ok(());
+            }
+        }
         let mut responses = Vec::new();
         match (family, target_alloc) {
             (PonFamily::Gpon | PonFamily::GponSym, None) => {
-                for ont in &bus.onts {
+                for ont in &mut bus.onts {
                     if ont.assigned_onu_id.is_none() {
+                        ont.gpon_sn_sent = true;
                         let mut data = [0u8; 10];
                         data[0..8].copy_from_slice(&ont.serial);
                         responses.push((
@@ -1084,11 +1299,12 @@ impl PonMacHal for MockOltHal {
                 }
             }
             (PonFamily::Gpon | PonFamily::GponSym, Some(target_onu)) => {
-                for ont in &bus.onts {
-                    if ont.assigned_onu_id == Some(target_onu) {
+                for ont in &mut bus.onts {
+                    if ont.gpon_sn_sent && ont.assigned_onu_id == Some(target_onu) && !ont.registered {
+                        ont.gpon_ranging_sent = true;
                         let mut data = [0u8; 10];
                         data[0..8].copy_from_slice(&ont.serial);
-                        let eqd = bus.compute_mock_eqd(ont.rtt_bits);
+                        let eqd = MockFiberBus::compute_mock_eqd(family, ont.rtt_bits);
                         responses.push((
                             ControlMsg::GponPloam {
                                 onu_id: target_onu as u8,
@@ -1133,7 +1349,7 @@ impl PonMacHal for MockOltHal {
                     if ont.assigned_onu_id == Some(target_onu) {
                         let mut body = [0u8; 36];
                         body[0..8].copy_from_slice(&ont.serial);
-                        let eqd = bus.compute_mock_eqd(ont.rtt_bits);
+                        let eqd = MockFiberBus::compute_mock_eqd(family, ont.rtt_bits);
                         responses.push((
                             ControlMsg::XgponPloam {
                                 onu_id: target_onu,
@@ -1163,11 +1379,14 @@ impl PonMacHal for MockOltHal {
         Ok(())
     }
 
-    fn program_bwmap(&self, _pon: u8, grants: &[GrantEntry]) -> Result<()> {
+    fn program_bwmap(&self, pon: u8, grants: &[GrantEntry]) -> Result<()> {
         let mut bus = self
             .bus
             .lock()
             .map_err(|_| OltError::Bus("仿真总线锁异常".to_string()))?;
+        if let Some(link) = &bus.gpon {
+            link.hal.program_bwmap(pon, grants)?;
+        }
         bus.last_bwmap = grants.to_vec();
         Ok(())
     }
@@ -1599,6 +1818,119 @@ pub(crate) mod tests {
         let ext_dec = OmciMessage::decode(&ext_raw, true).unwrap();
         assert_eq!(ext_dec.format, OmciFormat::Extended);
         assert_eq!(ext_dec.contents, ext.contents);
+    }
+
+    #[test]
+    fn sn_and_ranging_crc_vectors_and_valid_crc_wrong_fields() {
+        let grant = [0x0f, 0xe4, 0, 0x37, 0x79, 0x37, 0x85, 0x6a];
+        let ranging = [0x00, 0x14, 0, 0x37, 0x79, 0x37, 0x85, 0xac];
+        assert!(MockGponLink::accepts_gtc_grant(&grant, 254));
+        assert!(MockGponLink::accepts_gtc_grant(&ranging, 1));
+        for bit in 0..56 {
+            let mut bad = grant;
+            bad[bit / 8] ^= 1 << (bit % 8);
+            bad[7] = gtc_crc8(&bad[..7]);
+            assert!(!MockGponLink::accepts_gtc_grant(&bad, 254));
+        }
+    }
+
+    #[test]
+    fn mock_gpon_requires_overhead_then_grant_not_mask_or_stale_fifo() {
+        use crate::gpon::{msg_extended_burst_length, msg_upstream_overhead, send_discovery_overhead};
+        let bus = MockFiberBus::new(PonFamily::Gpon, vec![MockOnt::zte_zteg()]);
+        let hal = MockOltHal::new(bus);
+        hal.init_link(0).unwrap();
+        hal.set_tx_enable(0, true, true).unwrap();
+        let reply = || {
+            hal.open_discovery_window(0, None).unwrap();
+            hal.poll_control(0).unwrap().is_some()
+        };
+        let assign = crate::gpon::msg_assign_onu_id(7, crate::hal::OnuSerial(MockOnt::zte_zteg().serial));
+        hal.send_control(0, &assign, 3).unwrap();
+        hal.open_discovery_window(0, Some(7)).unwrap();
+        assert!(hal.poll_control(0).unwrap().is_none());
+        assert!(hal.bus.lock().unwrap().onts[0].assigned_onu_id.is_none());
+        let mask = ControlMsg::GponPloam {
+            onu_id: 255,
+            msg_id: 2,
+            data: [0; 10],
+        };
+        hal.send_control(0, &mask, 3).unwrap();
+        assert!(!reply());
+        let oh = msg_upstream_overhead(32, 0, 0, 0xaa);
+        let ebl = msg_extended_burst_length(119, 17);
+        for i in 0..10 {
+            let mut bad = oh.clone();
+            if let ControlMsg::GponPloam { data, .. } = &mut bad {
+                data[i] ^= 1;
+            }
+            hal.send_control(0, &bad, 3).unwrap();
+            hal.send_control(0, &ebl, 3).unwrap();
+            assert!(!reply(), "overhead data[{i}]");
+        }
+        hal.send_control(0, &oh, 1).unwrap();
+        hal.send_control(0, &ebl, 3).unwrap();
+        assert!(!reply());
+        hal.send_control(0, &oh, 3).unwrap();
+        hal.send_control(0, &msg_extended_burst_length(40, 32), 3)
+            .unwrap();
+        assert!(!reply());
+        send_discovery_overhead(&hal, 0).unwrap();
+        hal.send_control(0, &mask, 3).unwrap(); // ignored rather than required
+        assert!(reply());
+        assert!(!reply());
+        send_discovery_overhead(&hal, 0).unwrap();
+        assert!(reply());
+    }
+
+    #[test]
+    fn mock_gpon_rejects_inactive_dba_bad_rx_wrong_bank_rate_and_crc() {
+        use crate::gpon::send_discovery_overhead;
+        for family in [PonFamily::Gpon, PonFamily::GponSym] {
+            let bus = MockFiberBus::new(family, vec![MockOnt::zte_zteg()]);
+            let hal = MockOltHal::new(bus.clone());
+            hal.init_link(0).unwrap();
+            hal.set_tx_enable(0, true, true).unwrap();
+            let spi = bus.lock().unwrap().gpon.as_ref().unwrap().spi.clone();
+            let reply = || {
+                send_discovery_overhead(&hal, 0).unwrap();
+                hal.open_discovery_window(0, None).unwrap();
+                hal.poll_control(0).unwrap().is_some()
+            };
+            assert!(reply());
+            for (addr, wrong) in [
+                (0x030251, 0x07f9_07ff),
+                (0x030223, 0x2fab_5982),
+                (0x030221, 0x10ee),
+                (0x030224, 0x2f29_ffff),
+                (0x030a44, 0x10000),
+                (0x030a45, 0),
+                (0x030ac3, 0x4bf04),
+                (0x030ac9, 0x100000),
+                (0x060054, 0x0020_0100),
+            ] {
+                let old = spi.peek_reg(addr);
+                spi.seed_reg(addr, wrong);
+                assert!(!reply(), "{family:?}: {addr:#x}");
+                spi.seed_reg(addr, old);
+            }
+            if family == PonFamily::Gpon {
+                bus.lock().unwrap().gpon.as_mut().unwrap().corrupt_crc = true;
+                assert!(!reply());
+                bus.lock().unwrap().gpon.as_mut().unwrap().corrupt_crc = false;
+            }
+            let grant = spi.peek_indir(IndirBase::GponTdba, 0, 3, 2).unwrap();
+            spi.seed_indir(IndirBase::GponTdba, 0, 1, 2, grant.clone());
+            for bad in [
+                vec![0, 0],
+                vec![grant[0] ^ 4, grant[1]],
+                vec![grant[0], grant[1] + 1],
+            ] {
+                spi.seed_indir(IndirBase::GponTdba, 0, 3, 2, bad);
+                assert!(!bus.lock().unwrap().gpon.as_ref().unwrap().valid_window(0, None));
+            }
+            assert!(reply());
+        }
     }
 
     #[test]
