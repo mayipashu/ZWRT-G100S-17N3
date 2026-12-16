@@ -77,7 +77,7 @@ stage_image() {
     local board=$1 image=$2-sysupgrade.bin
     grep -Fxq "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_${board}=y" .config ||
         die "Missing device profile: $board"
-    install -m 0644 "$target/istoreos-zte-zx279133-$board-squashfs-sysupgrade.bin" "$release/$image"
+    install -m 0644 "$target/ferroos-zte-zx279133-$board-squashfs-sysupgrade.bin" "$release/$image"
     "$top/staging_dir/host/bin/fwtool" -i "$work/$board.json" "$release/$image"
     boards+=("$board")
 }
@@ -103,7 +103,7 @@ boards = verify["BOARDS"]
 if sorted(sys.argv[5:]) != sorted(boards):
     sys.exit("Missing or duplicate release profile")
 expected_module = ["mt7996e", "zte_woe_en=1", "zte_mld5_direct=1", "zte_mld5_all=1", "zte_mld5_mlo=1", "zte_mld2=1", "zte_mru=1"]
-manifests = [sorted(p.read_text().splitlines()) for p in target.glob("istoreos-zte-zx279133*.manifest")]
+manifests = [sorted(p.read_text().splitlines()) for p in target.glob("ferroos-zte-zx279133*.manifest")]
 for board in sys.argv[5:]:
     name = verify["RELEASE_STEMS"][board]
     path = dest / (name + "-sysupgrade.bin")
