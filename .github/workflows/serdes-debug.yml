@@ -79,6 +79,16 @@ jobs:
             find staging_dir -maxdepth 1 -type d -exec touch {} + 2>/dev/null || true
           fi
 
+      - name: Install Rust musl target and sanity-check the Rust applet set
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          rustup target add aarch64-unknown-linux-musl
+          cd package/zte/zte-rs
+          cargo check --offline --locked --target aarch64-unknown-linux-musl \
+            -p zte-core-bin --no-default-features --features production
+
       - name: Configure all three boards
         run: |
           set -euo pipefail
