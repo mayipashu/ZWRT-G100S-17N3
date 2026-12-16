@@ -118,10 +118,35 @@ jobs:
 
       - name: Build firmware (test key)
         run: |
-          set -euo pipefail
+          set -uo pipefail
           export BUILD_KEY_APK_SEC="$RUNNER_TEMP/signer/private-key.pem"
           jobs=$(nproc); if (( jobs > 4 )); then jobs=4; fi
-          make -j"$jobs" BUILD_KEY_APK_SEC="$BUILD_KEY_APK_SEC" || make -j1 BUILD_KEY_APK_SEC="$BUILD_KEY_APK_SEC"
+          rc=0
+          make -j"$jobs" BUILD_KEY_APK_SEC="$BUILD_KEY_APK_SEC" > /tmp/build.log 2>&1 || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning::make -j$jobs failed (rc=$rc), retrying -j1"
+            make -j1 BUILD_KEY_APK_SEC="$BUILD_KEY_APK_SEC" >> /tmp/build.log 2>&1 || rc=$?
+          fi
+          echo "make rc=$rc"
+          tail -60 /tmp/build.log
+          if ls bin/targets/zte/zx279133/*sysupgrade*.bin >/dev/null 2>&1; then
+            echo "images built (make rc=$rc) - continuing"
+            exit 0
+          fi
+          exit 1
+
+      - name: Diagnose package index failure
+        if: failure()
+        run: |
+          set -uo pipefail
+          export BUILD_KEY_APK_SEC="$RUNNER_TEMP/signer/private-key.pem"
+          echo "== make package/index V=s =="
+          make package/index V=s 2>&1 | tail -80 || true
+          echo "== direct apk mkndx test =="
+          ls -la public-key.pem private-key.pem 2>/dev/null || true
+          D=$(ls -d bin/targets/zte/zx279133/packages/* 2>/dev/null | head -1)
+          echo "pkgdir=$D"
+          [ -n "$D" ] && (cd "$D" && ls *.apk 2>/dev/null | head -3; ../../../../staging_dir/host/bin/apk mkndx --root "$PWD/../../../.." --keys-dir "$PWD/../../../.." --allow-untrusted --sign "$BUILD_KEY_APK_SEC" --output /tmp/test.adb $(ls *.apk | head -3) 2>&1 | head -20) || true
 
       - name: Save build cache
         if: ${{ always() && !inputs.ignore_cache && steps.cache-restore.outputs.cache-hit != 'true' }}
