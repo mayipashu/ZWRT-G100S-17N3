@@ -1555,18 +1555,29 @@ fn install_cfg_atomic(new_bytes: &[u8], expected_current: &[u8]) -> bool {
 // Exchange keeps the actual displaced inode available for post-commit checks.
 fn exchange_files(a: &Path, b: &Path) -> bool {
     use std::os::raw::c_char;
-    extern "C" {
-        fn renameat2(afd: i32, a: *const c_char, bfd: i32, b: *const c_char, flags: u32) -> i32;
-    }
-    const AT_FDCWD: i32 = -100;
-    const RENAME_EXCHANGE: u32 = 2;
     let (Ok(a), Ok(b)) = (
         CString::new(a.as_os_str().as_bytes()),
         CString::new(b.as_os_str().as_bytes()),
     ) else {
         return false;
     };
-    unsafe { renameat2(AT_FDCWD, a.as_ptr(), AT_FDCWD, b.as_ptr(), RENAME_EXCHANGE) == 0 }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
+        }
+        const RENAME_SWAP: u32 = 0x0000_0002;
+        unsafe { renamex_np(a.as_ptr(), b.as_ptr(), RENAME_SWAP) == 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        extern "C" {
+            fn renameat2(afd: i32, a: *const c_char, bfd: i32, b: *const c_char, flags: u32) -> i32;
+        }
+        const AT_FDCWD: i32 = -100;
+        const RENAME_EXCHANGE: u32 = 2;
+        unsafe { renameat2(AT_FDCWD, a.as_ptr(), AT_FDCWD, b.as_ptr(), RENAME_EXCHANGE) == 0 }
+    }
 }
 
 fn matches_snapshot(path: &Path, id: FileId, expected: &[u8]) -> bool {
