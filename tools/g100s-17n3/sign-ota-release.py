@@ -12,7 +12,10 @@ from ota_signing import MAX_MANIFEST, sign_bytes, sign_image, verify_bytes
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "After signing images, regenerate the affected board SHA256SUMS files and "
+        "then SHA256SUMS.txt from the final artifacts before manifest generation."
+    ))
     parser.add_argument("action", choices=("image", "sign"))
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)

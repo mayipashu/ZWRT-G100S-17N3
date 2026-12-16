@@ -13,7 +13,12 @@ import tarfile
 import tempfile
 import unittest
 
-from nacl.signing import SigningKey
+try:
+    from nacl.signing import SigningKey
+except ImportError:
+    # Synthetic fixtures only. The real release signer still requires PyNaCl.
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    SigningKey = None
 
 ROOT = Path(__file__).resolve().parents[2]
 ZTE = ROOT / "target/linux/zte"
@@ -27,7 +32,6 @@ TX = "bbf9d57c-fc81-4a00-9c11-059d80b4af3a"
 HELPERS = r'''
 import json, sys
 from pathlib import Path
-from nacl.signing import VerifyKey
 def arg(flag):
     return Path(sys.argv[sys.argv.index(flag) + 1])
 if sys.argv[0].endswith("usign"):
@@ -38,7 +42,14 @@ if sys.argv[0].endswith("usign"):
         if key[:2] != b"Ed" or key[:10] != sig[:10]:
             raise ValueError("invalid signature identity")
         key, sig = key[10:], sig[10:]
-    VerifyKey(key).verify(arg("-m").read_bytes(), sig)
+    msg = arg("-m").read_bytes()
+    try:
+        from nacl.signing import VerifyKey
+    except ImportError:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        Ed25519PublicKey.from_public_bytes(key).verify(sig, msg)
+    else:
+        VerifyKey(key).verify(msg, sig)
 else:
     key = str(arg("-e"))[2:].split("[")[0]
     val = json.loads(arg("-i").read_text())[key]
@@ -104,9 +115,9 @@ class Upgrade(unittest.TestCase):
         self.put("etc/dropbear/dropbear_ed25519_host_key", "fixture-only\n")
         self.put("etc/shadow", "root::0:0:99999:7:::\n")
         self.put("events", "")
-        self.key = SigningKey.generate()
+        self.key = SigningKey.generate() if SigningKey else Ed25519PrivateKey.generate()
         self.pub = self.d / "rom/usr/share/zte-ota/keys/release-current.pub"
-        self.pub.write_bytes(bytes(self.key.verify_key))
+        self.pub.write_bytes(bytes(self.key.verify_key) if SigningKey else self.key.public_key().public_bytes_raw())
         self.board = "zte,g100p-17n3-256m"
         self.image = self.d / "tmp/zte-ota/firmware.bin"
         self.marker = self.d / "tmp/zwrt-upgrade-recovery"
@@ -128,11 +139,13 @@ class Upgrade(unittest.TestCase):
         p.write_text(str(value))
 
     def layout(self):
-        small = "g100p-" in self.board
+        small = self.board == "zte,g100p-17n3-256m"
         self.compat = "1.0" if small else "2.0"
         for num, size, offset in ((7, 16777216, 0x1700000 if small else 0x1C00000),
                                   (8, 0xD500000 if small else 0x1D000000, 0x2700000 if small else 0x2C00000)):
-            for field, val in {"flags": "0x400", "size": size, "offset": offset}.items():
+            for field, val in {"flags": "0x400", "size": size, "offset": offset,
+                               "erasesize": 131072 if small else 262144,
+                               "writesize": 2048 if small else 4096, "bad_blocks": 0}.items():
                 self.put(f"sys/class/mtd/mtd{num}/{field}", val)
         for k, val in {"ubi0/ro_mode": 0, "ubi0/eraseblock_size": 126976, "ubi0/avail_eraseblocks": 0,
                        "ubi0_0/reserved_ebs": 220, "ubi0_1/reserved_ebs": 1300}.items():
@@ -151,10 +164,11 @@ class Upgrade(unittest.TestCase):
         if fault == "board":
             desc["board"] = "zte,g100s-17n3"
         raw = json.dumps(desc).encode()
-        entries = {"kernel": kernel, "root": root}
+        control = self.board.replace(",", "_") if fault != "control" else "zte_g100s-17n3"
+        entries = {"kernel": kernel, "root": root, "CONTROL": f"BOARD={control}\n".encode()}
         if signed:
             entries["ZWRT.release"] = raw
-            entries["ZWRT.release.sig"] = self.key.sign(raw).signature
+            entries["ZWRT.release.sig"] = self.key.sign(raw).signature if SigningKey else self.key.sign(raw)
         if fault == "sig":
             entries["ZWRT.release.sig"] = b""
         elif fault == "bad-signature":
@@ -223,12 +237,12 @@ class Upgrade(unittest.TestCase):
                 self.make(fail not in {"magic", "broken", "duplicate", "missing", "oversize"}, fail)
                 self.invoke(force=True, expected=74)
 
-    def test_real_release_signer_to_both_platforms(self):
+    def test_real_release_signer_to_all_platforms(self):
         fixtures = runpy.run_path(str(ROOT / "tests/ota/test_ota_signing.py"))
         secret = self.d / "ephemeral-seed"
         secret.write_bytes(bytes(self.key))
         self.pub.write_bytes(fixtures["wire"](b"Ed" + os.urandom(8) + bytes(self.key.verify_key)))
-        for board in ("zte,g100p-17n3-256m", "zte,g100s-17n3"):
+        for board in ("zte,g100p-17n3-256m", "zte,g100s-17n3", "zte,g100p-17n6"):
             self.board = board
             self.layout()
             unsigned = self.d / "unsigned.bin"
@@ -250,6 +264,55 @@ class Upgrade(unittest.TestCase):
         self.invoke()
         self.pub.unlink()
         self.invoke(expected=74)
+
+    def test_cross_board_never_forceable_even_with_same_layout(self):
+        boards = ("zte,g100p-17n3-256m", "zte,g100s-17n3", "zte,g100p-17n6")
+        for source in boards:
+            self.board = source
+            self.layout()
+            self.make(signed=False)
+            meta = (self.d / "meta").read_bytes()
+            for target in boards:
+                if target == source:
+                    continue
+                with self.subTest(source=source, target=target):
+                    self.board = target
+                    self.layout()
+                    # Neither a relabelled fwtool header nor the original tar is acceptable.
+                    for raw in ((self.d / "meta").read_bytes(), meta):
+                        (self.d / "meta").write_bytes(raw)
+                        self.assertEqual(self.invoke('platform_do_upgrade "$IMG"', force=True, expected=74), [])
+                    self.assertFalse(self.marker.exists())
+
+    def test_n6_signed_metadata_bad_blocks_and_failure_hold(self):
+        self.board = "zte,g100p-17n6"
+        self.layout()
+        self.make()
+        self.invoke(online=True)
+        self.put("meta", json.dumps({"compat_version": "2.0",
+                 "new_supported_devices": [self.board, "zte,g100s-17n3"]}))
+        self.invoke(expected=74)
+        self.layout()
+        for mismatch in ("board", "control"):
+            self.make(fault=mismatch)
+            self.invoke(force=True, expected=74)
+        self.make()
+        self.put("proc/device-tree/compatible", "zte,g100s-17n3\0zte,zx279133\0")
+        self.invoke(force=True, expected=74)
+        self.put("proc/device-tree/compatible", self.board + "\0zte,zx279133\0")
+        cmd = 'platform_do_upgrade "$IMG"'
+        for path, value in (("mtd7/bad_blocks", "5"), ("mtd7/bad_blocks", ""),
+                            ("mtd8/erasesize", "131072"), ("mtd7/writesize", "2048")):
+            self.layout()
+            self.put("sys/class/mtd/" + path, value)
+            self.assertEqual(self.invoke(cmd, online=True, expected=1), [])
+            self.assertFalse(self.marker.exists())
+        self.layout()
+        self.put("sys/class/mtd/mtd7/bad_blocks", 4)
+        self.assertEqual(self.invoke(cmd, online=True)[-1], "dump")
+        events = self.invoke(cmd, online=True, fault="kernel-corrupt", expected=1)
+        self.assertEqual(events[-2:], ["firewall", "ssh"])
+        self.assertEqual(self.marker.read_text(), "g100-writing-v1\n")
 
     def test_plan_mismatch_and_attach_fail_before_writes(self):
         self.make()

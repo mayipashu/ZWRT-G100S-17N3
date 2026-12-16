@@ -41,6 +41,7 @@ BOARD_ALIASES = {
     "zte_zxen-g100s-17n3": "zte,g100s-17n3",
     "zte_g100s-17n3": "zte,g100s-17n3",
     "zte_g100p-17n3-256m": "zte,g100p-17n3-256m",
+    "zte_g100p-17n6": "zte,g100p-17n6",
     "zte_f7715tv3": "zte,f7715tv3",
 }
 
@@ -78,7 +79,7 @@ def normalize_version(raw: str, label: str = "version") -> str:
 
 def normalize_board(raw: str) -> str:
     require(isinstance(raw, str) and bool(raw.strip()), "Empty board name in fwtool metadata")
-    token = raw.strip().split()[0]
+    token = raw.strip()
     board = BOARD_ALIASES.get(token, token)
     require(bool(BOARD_RE.fullmatch(board)), f"Invalid board identifier: {board!r}")
     return board
@@ -224,7 +225,12 @@ def inspect_sysupgrade_image(path: Path) -> dict:
         isinstance(devices, list) and len(devices) > 0 and isinstance(devices[0], str),
         f"Missing supported_devices in fwtool metadata for {path.name}",
     )
-    board = normalize_board(devices[0])
+    identities = {normalize_board(device) for device in devices}
+    require(len(identities) == 1, f"Ambiguous supported devices in {path.name}")
+    board = identities.pop()
+    if isinstance(meta.get("version"), dict) and "board" in meta["version"]:
+        require(normalize_board(meta["version"]["board"]) == board,
+                f"Conflicting board profile in {path.name}")
 
     raw_compat = meta.get("compat_version", "1.0")
     require(isinstance(raw_compat, str), f"Invalid compat_version in {path.name}: {raw_compat!r}")
@@ -233,6 +239,8 @@ def inspect_sysupgrade_image(path: Path) -> dict:
         bool(COMPAT_RE.fullmatch(compat_version)),
         f"Invalid compat_version format in {path.name}: {compat_version!r}",
     )
+    layout = signing()["LAYOUTS"].get(board)
+    require(layout is None or compat_version == layout, f"Layout mismatch for {board}")
 
     return {
         "board": board,
@@ -322,6 +330,14 @@ def has_signed_metadata(entry: dict) -> bool:
 
 
 def validate_signed_channel_fields(channel_name: str, entry: dict) -> None:
+    layouts = signing()["LAYOUTS"]
+    require(set(entry["boards"]) == set(layouts), "All three production boards are required")
+    for board, compat in layouts.items():
+        image = entry["boards"][board]
+        require(image["compat_version"] == compat, f"Layout mismatch for {board}")
+        suffix = board.replace(",", "_") + "-squashfs-sysupgrade.bin"
+        require(image["filename"].endswith(suffix) and image["url"].endswith("/" + image["filename"]),
+                f"Wrong signed artifact for {board}")
     require(
         isinstance(entry.get("build_id"), str)
         and bool(re.fullmatch(r"[0-9a-f]{40}", entry["build_id"]))
@@ -477,7 +493,6 @@ def build_manifest(
     }
 
     if signed:
-        require(set(inspected) == set(signing()["LAYOUTS"]), "Both production boards are required")
         channel_payload.update(build_id=build_id, release_sequence=sequence, expires_at=expires_at)
 
     channels_map: dict[str, dict | None] = {"stable": None, "beta": None}

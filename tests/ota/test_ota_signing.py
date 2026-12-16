@@ -84,7 +84,7 @@ class SignedRelease(unittest.TestCase):
             self.assertEqual(desc["root_size"], 8196)
         return signed
 
-    def test_final_release_binds_both_files_and_source_id(self):
+    def test_final_release_binds_all_files_and_source_id(self):
         verifier = runpy.run_path(str(SIGN.with_name("verify-dual-images.py")))
         self.stage()
         for image_file in list(self.release.glob("*.bin")):
@@ -103,7 +103,7 @@ class SignedRelease(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(latest, self.release, self.pub.read_bytes(), BUILD)
 
-    def test_dual_images_signed_manifest_and_sig(self):
+    def test_three_images_signed_manifest_and_sig(self):
         self.stage()
         latest = self.tmp / "latest.json"
         expires = int(time.time()) + 3600
@@ -115,6 +115,9 @@ class SignedRelease(unittest.TestCase):
         parsed = json.loads(latest.read_bytes())
         self.assertEqual(parsed["schema"], "zwrt-ota-manifest/v1")
         stable = parsed["channels"]["stable"]
+        self.assertEqual({k: v["compat_version"] for k, v in stable["boards"].items()}, {
+            "zte,g100s-17n3": "2.0", "zte,g100p-17n3-256m": "1.0", "zte,g100p-17n6": "2.0",
+        })
         self.assertEqual(stable["release_sequence"], 221)
         self.assertEqual(stable["build_id"], BUILD)
         self.assertEqual(stable["expires_at"], expires)
@@ -145,6 +148,31 @@ class SignedRelease(unittest.TestCase):
 
         latest.write_bytes(latest.read_bytes() + b" ")
         self.cli(GEN, "--verify", latest, "--signed", "--public", self.pub, success=False)
+
+    def test_signed_channel_rejects_missing_or_swapped_n6(self):
+        self.stage()
+        n6 = self.release / "zte_g100p-17n6-squashfs-sysupgrade.bin"
+        missing = self.tmp / n6.name
+        n6.rename(missing)
+        args = [GEN, "--signed", "--release-dir", self.release, "--tag", "v2.2.0",
+                "--public", self.pub, "--output", self.tmp / "latest.json",
+                "--expires-at", int(time.time()) + 3600, *self.build]
+        self.assertIn("three production boards", self.cli(*args, success=False).stderr)
+        s = self.release / "zte_g100s-17n3-squashfs-sysupgrade.bin"
+        s.rename(n6)
+        missing.rename(s)
+        self.assertIn("Wrong signed artifact", self.cli(*args, success=False).stderr)
+
+    def test_reject_relabelled_same_layout_tar(self):
+        raw = image("zte,g100s-17n3")
+        length = struct.unpack(">I", raw[-4:])[0]
+        source = self.tmp / "bad"
+        for devices in (["zte,g100p-17n6"], ["zte,g100s-17n3", "zte,g100p-17n6"]):
+            source.write_bytes(fwtool(raw[:-length], {"new_supported_devices": devices,
+                                                      "compat_version": "2.0"}))
+            self.cli(SIGN, "image", source, self.tmp / "out", "--version", "2.2.0",
+                     *self.build, *self.args, success=False)
+            self.assertFalse((self.tmp / "out").exists())
 
     def test_recomputed_crc_cannot_hide_tampered_payload(self):
         signed = self.stage()

@@ -15,6 +15,33 @@ VERIFY = runpy.run_path(str(TOOLS / 'verify-dual-images.py'))
 
 
 class Contract(unittest.TestCase):
+    def test_three_board_release_contract(self):
+        expected = {'zte,g100s-17n3': '2.0', 'zte,g100p-17n3-256m': '1.0', 'zte,g100p-17n6': '2.0'}
+        self.assertEqual(VERIFY['ota_signing']()['LAYOUTS'], expected)
+        self.assertEqual({k.replace('_', ','): v[0] for k, v in VERIFY['BOARDS'].items()}, expected)
+        profiles = (ROOT / 'target/linux/zte/image/pon-onus.mk').read_text()
+        stage = (TOOLS / 'stage-dual-release.sh').read_text()
+        rescue = (TOOLS / 'build-rescue-itb.sh').read_text()
+        workflow = (ROOT / '.github/workflows/build-istoreos-g100s.yml').read_text()
+        self.assertIn('=y$\' .config)" -eq 3', workflow)
+        for board, compat in expected.items():
+            device = board.replace(',', '_')
+            with self.subTest(board=board):
+                self.assertIn('TARGET_DEVICE_zte_zx279133_DEVICE_' + device, workflow)
+                self.assertIn(device, stage)
+                self.assertIn('zx279133-' + board.replace(',', '-') + '-migrate.dtb', rescue)
+                self.assertTrue((ROOT / 'configs' / (device[4:] + '-istoreos-25.12.defconfig')).is_file())
+                for suffix in ('', '-migrate'):
+                    profile = profiles.split('define Device/' + device + suffix + '\n')[1].split('endef')[0]
+                    self.assertIn('DEVICE_COMPAT_VERSION := ' + compat, profile)
+                    self.assertIn('KERNEL_SIZE := 15360k', profile)
+                    self.assertIn('SUPPORTED_DEVICES += ' + board, profile)
+                    for foreign in expected.keys() - {board}:
+                        self.assertNotIn(foreign, profile)
+        for marker in ('G100_VARIANT=17n6', 'SHA256SUMS-17n6.txt', 'g100p_17n6_migrate.py',
+                       'g100p-17n6-migrate.sh" --check --dir'):
+            self.assertIn(marker, stage)
+
     def test_public_key_is_mandatory_in_release_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             pub = Path(tmp) / 'release-current.pub'

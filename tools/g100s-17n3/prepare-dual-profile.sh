@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 root, output, existing = map(Path, sys.argv[1:])
-devices = ("zte_g100s-17n3", "zte_g100p-17n3-256m")
+devices = ("zte_g100s-17n3", "zte_g100p-17n3-256m", "zte_g100p-17n6")
 prefix = "zte_zx279133_DEVICE_"
 seeds = []
 for device in devices:
@@ -26,7 +26,7 @@ for device in devices:
              and not s.startswith(companion + "=")]
     lines.append(companion + "=y")
     seeds.append(lines)
-if seeds[0] != seeds[1]:
+if any(seed != seeds[0] for seed in seeds[1:]):
     sys.exit("Board defconfigs differ beyond the device selector. Review package choices.")
 lines = seeds[0]
 for required in ("CONFIG_SIGNED_PACKAGES=y", "# CONFIG_BUILDBOT is not set",

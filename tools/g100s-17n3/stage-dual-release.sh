@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Run after a single signed dual-profile build. This script never publishes.
+# Run after a single signed multi-profile build. This script never publishes.
 # A different public fingerprint can be supplied only for a local test build.
 set -euo pipefail
 export LC_ALL=C
@@ -70,7 +70,13 @@ trap 'rm -rf -- "$work"' EXIT
 prefix=istoreos-zte-zx279133-
 s=${prefix}zte_g100s-17n3
 p=${prefix}zte_g100p-17n3-256m
-for name in "$s" "$p"; do
+n=${prefix}zte_g100p-17n6
+images=("$s" "$p" "$n")
+[[ $(grep -c '^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_.*=y$' .config) == ${#images[@]} ]] ||
+    die "Unexpected device profile count"
+for name in "${images[@]}"; do
+    grep -Fxq "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_${name#"$prefix"}=y" .config ||
+        die "Missing device profile: $name"
     image=$name-squashfs-sysupgrade.bin
     install -m 0644 "$target/$image" "$release/"
     "$top/staging_dir/host/bin/fwtool" -i "$work/$name.json" "$release/$image"
@@ -78,22 +84,26 @@ done
 
 # OpenWrt emits one shared manifest for this profile. Derive each board's
 # manifest from its actual squashfs, then require a matching build manifest.
-python3 -B - "$target" "$release" "$work" "$s" "$p" <<'PY'
+python3 -B - "$target" "$release" "$work" "$tools" "${images[@]}" <<'PY'
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tarfile
 
-target, dest, work = map(Path, sys.argv[1:4])
+target, dest, work, tools = map(Path, sys.argv[1:5])
+verify = runpy.run_path(str(tools / "verify-dual-images.py"))
+boards = verify["BOARDS"]
+if sorted(sys.argv[5:]) != sorted(verify["PREFIX"] + board for board in boards):
+    sys.exit("Missing or duplicate release profile")
 expected_module = ["mt7996e", "zte_woe_en=1", "zte_mld5_direct=1", "zte_mld5_all=1", "zte_mld5_mlo=1", "zte_mld2=1", "zte_mru=1"]
 manifests = [sorted(p.read_text().splitlines()) for p in target.glob("istoreos-zte-zx279133*.manifest")]
-for name, compat in zip(sys.argv[4:], ("2.0", "1.0")):
-    board = name.split("zx279133-")[1]
+for name in sys.argv[5:]:
+    board = name.removeprefix(verify["PREFIX"])
     path = dest / (name + "-squashfs-sysupgrade.bin")
     meta = json.loads((work / (name + ".json")).read_text())
-    if meta["compat_version"] != compat or meta["version"]["board"] != board:
-        sys.exit(f"Bad metadata: {board}")
+    verify["check_metadata"](meta, board)
     with tarfile.open(path, "r:") as archive:
         offset = archive.getmember("sysupgrade-" + board + "/root").offset_data
     def read_bytes(filename):
@@ -138,6 +148,7 @@ for name, compat in zip(sys.argv[4:], ("2.0", "1.0")):
 PY
 G100_VARIANT=464m "$tools/build-rescue-itb.sh" "$release/$s-transit-464m-initramfs.itb"
 G100_VARIANT=256m "$tools/build-rescue-itb.sh" "$release/$p-transit-initramfs.itb"
+G100_VARIANT=17n6 "$tools/build-rescue-itb.sh" "$release/$n-transit-initramfs.itb"
 
 export STAGING_DIR="$top/staging_dir"
 ccs=("$STAGING_DIR"/toolchain-aarch64_*/bin/aarch64-openwrt-linux-musl-gcc)
@@ -148,7 +159,9 @@ for helper in mtd_erase_strict mtd_write_strict; do
     "$cc" -O2 -static -s "$tools/$helper.c" -o "$release/$helper"
     file "$release/$helper" | grep -Eq 'aarch64.*statically linked'
 done
-install -m 0755 "$tools"/{g100s-migrate-464m.sh,g100p-migrate-256m.sh,g100s_mk_env.py,tftp_recv.py} "$release/"
+install -m 0755 "$tools"/{g100s-migrate-464m.sh,g100p-migrate-256m.sh,g100p-17n6-migrate.sh,g100s_mk_env.py,tftp_recv.py} "$release/"
+install -m 0755 "$tools"/{verify-dual-images.py,gen-ota-manifest.py} "$release/"
+install -m 0644 "$tools"/{g100p_17n6_migrate.py,ota_signing.py} "$release/"
 
 # Pin base-files exactly. Old builds can leave multiple base-files APKs.
 base_version=$(cat "$STAGING_DIR/$arch/base-files.version")
@@ -265,7 +278,9 @@ grep -Eq "ldr[[:space:]]+x[0-9]+,[[:space:]]*\\[x0,[[:space:]]*#(${offset}|0x${o
     cd "$release"
     sha256sum "$s"* g100s-migrate-464m.sh > SHA256SUMS-464m.txt
     sha256sum "$p"* g100p-migrate-256m.sh > SHA256SUMS-256m.txt
-    sha256sum mtd_{erase,write}_strict g100s_mk_env.py tftp_recv.py > SHA256SUMS.tools.txt
+    sha256sum "$n"* g100p-17n6-migrate.sh g100p_17n6_migrate.py > SHA256SUMS-17n6.txt
+    sha256sum mtd_{erase,write}_strict g100s_mk_env.py tftp_recv.py \
+        verify-dual-images.py ota_signing.py gen-ota-manifest.py > SHA256SUMS.tools.txt
 )
 for dir in "$release" "$feed"; do
     (
@@ -285,4 +300,5 @@ fi
 python3 -B "$tools/verify-dual-images.py" "$release" --kmods "$feed" --apk "$apk" --key-sha256 "$expected" "${extra_checks[@]}"
 "$release/g100s-migrate-464m.sh" --check --dir "$release"
 "$release/g100p-migrate-256m.sh" --check --dir "$release"
-echo "Verified dual release: $out"
+"$release/g100p-17n6-migrate.sh" --check --dir "$release"
+echo "Verified three-board release: $out"

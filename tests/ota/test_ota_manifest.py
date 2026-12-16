@@ -122,7 +122,22 @@ class TestGenOtaManifest(unittest.TestCase):
         g100p_bytes = make_fwtool_image(b"G100P-SYSUPGRADE-" + payload_suffix, g100p_meta)
         (release_dir / g100p_name).write_bytes(g100p_bytes)
 
+        n6_name = "istoreos-zte-zx279133-zte_g100p-17n6-squashfs-sysupgrade.bin"
+        n6_bytes = make_fwtool_image(b"N6-SYSUPGRADE-" + payload_suffix, {
+            "metadata_version": "1.1",
+            "compat_version": "2.0",
+            "new_supported_devices": ["zte_g100p-17n6", "zte,g100p-17n6"],
+            "version": {"target": "zte/zx279133", "board": "zte_g100p-17n6"},
+        })
+        (release_dir / n6_name).write_bytes(n6_bytes)
+
         expected = {
+            "zte,g100p-17n6": {
+                "filename": n6_name,
+                "size": len(n6_bytes),
+                "sha256": hashlib.sha256(n6_bytes).hexdigest(),
+                "compat_version": "2.0",
+            },
             "zte,g100s-17n3": {
                 "filename": g100s_name,
                 "size": len(g100s_bytes),
@@ -150,7 +165,7 @@ class TestGenOtaManifest(unittest.TestCase):
         self.assertTrue(GEN_SCRIPT.is_file(), f"Missing {GEN_SCRIPT}")
         self.assertTrue(os.access(GEN_SCRIPT, os.X_OK), f"{GEN_SCRIPT} must be executable (0755)")
 
-    def test_synthetic_dual_board_generation_and_verify(self):
+    def test_synthetic_three_board_generation_and_verify(self):
         release_dir, expected = self._stage_synthetic_release(g100s_alias=True)
         out_path = self.tmp / "ota/latest.json"
 
@@ -172,7 +187,7 @@ class TestGenOtaManifest(unittest.TestCase):
         self.assertEqual(stable["version"], "2.0.0")
         self.assertEqual(stable["min_version"], "1.0.0")
         self.assertEqual(stable["notes"], "ZWRT 2.0.0 iStoreOS Edition: 性能优化与稳定性提升")
-        self.assertEqual(sorted(stable["boards"].keys()), ["zte,g100p-17n3-256m", "zte,g100s-17n3"])
+        self.assertEqual(sorted(stable["boards"]), ["zte,g100p-17n3-256m", "zte,g100p-17n6", "zte,g100s-17n3"])
 
         for board, exp in expected.items():
             got = stable["boards"][board]
@@ -188,6 +203,18 @@ class TestGenOtaManifest(unittest.TestCase):
         verify_res = run_gen("--verify", str(out_path))
         self.assertEqual(verify_res.returncode, 0, verify_res.stderr)
         self.assertIn("OK:", verify_res.stdout)
+
+    def test_n6_rejects_same_layout_g100s_identity(self):
+        release = self.tmp / "mixed"
+        release.mkdir()
+        path = release / "zte_g100p-17n6-squashfs-sysupgrade.bin"
+        for changes in ({"new_supported_devices": ["zte,g100p-17n6", "zte,g100s-17n3"]},
+                        {"compat_version": "1.0"},
+                        {"version": {"board": "zte_g100s-17n3"}}):
+            meta = {"new_supported_devices": ["zte,g100p-17n6"], "compat_version": "2.0", **changes}
+            path.write_bytes(make_fwtool_image(b"test", meta))
+            result = run_gen("--release-dir", str(release), "--tag", "v2.2.0", "--output", "-")
+            self.assertNotEqual(result.returncode, 0, result.stdout)
 
     def test_chained_fwtool_signature_trailer(self):
         release_dir = self.tmp / "signed-rel"

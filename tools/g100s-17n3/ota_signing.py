@@ -17,7 +17,11 @@ import zlib
 MAX_IMAGE = 64 * 1024 * 1024
 MAX_MANIFEST = 256 * 1024
 MAX_SIGNATURE = 4096
-LAYOUTS = {"zte,g100s-17n3": "2.0", "zte,g100p-17n3-256m": "1.0"}
+LAYOUTS = {
+    "zte,g100s-17n3": "2.0",
+    "zte,g100p-17n3-256m": "1.0",
+    "zte,g100p-17n6": "2.0",
+}
 ID = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?")
 
@@ -118,6 +122,40 @@ def sign_bytes(data: bytes, secret: Path, public: bytes, backend: str) -> bytes:
     return result
 
 
+def image_board(meta):
+    """Accept aliases of a single board, never two boards sharing a layout."""
+    def canonical(name):
+        if name.startswith("zte_"):
+            name = "zte," + name[4:]
+        return "zte,g100s-17n3" if name == "zte,zxen-g100s-17n3" else name
+
+    require(isinstance(meta, dict), "Invalid fwtool metadata")
+    compat = meta.get("compat_version")
+    field = "new_supported_devices" if compat == "2.0" else "supported_devices"
+    boards = meta.get(field)
+    require(isinstance(boards, list) and boards and all(isinstance(x, str) for x in boards),
+            "Invalid supported devices")
+    ids = {canonical(n) for n in boards}
+    require(len(ids) == 1 and ids <= LAYOUTS.keys(), "Ambiguous or unsupported board")
+    board = ids.pop()
+    require(compat == LAYOUTS[board], "Layout mismatch")
+    require(board in boards, "Missing canonical board in platform metadata")
+    if compat == "1.0":
+        require("new_supported_devices" not in meta, "Conflicting platform metadata")
+    elif "supported_devices" in meta:
+        # OpenWrt emits one legacy warning containing the list of aliases.
+        legacy = meta["supported_devices"]
+        require(isinstance(legacy, list) and len(legacy) == 1 and isinstance(legacy[0], str),
+                "Invalid legacy device list")
+        labels, _, _ = legacy[0].partition(" - Image version mismatch:")
+        require({canonical(n) for n in labels.split()} == {board}, "Conflicting legacy device list")
+    if "version" in meta:
+        version = meta["version"]
+        require(isinstance(version, dict) and version.get("board") == board.replace(",", "_")
+                and version.get("target") == "zte/zx279133", "Wrong fwtool profile")
+    return board
+
+
 def _parts(image, *, signed, replace_fwtool=False):
     path = Path(image)
     require(24 < path.stat().st_size <= MAX_IMAGE, "Invalid image size")
@@ -135,17 +173,7 @@ def _parts(image, *, signed, replace_fwtool=False):
         end -= length
     metadata = data[end - length:end - 16]
     meta = json.loads(metadata[8:].decode(), object_pairs_hook=unique)
-    require(isinstance(meta, dict), "Invalid fwtool metadata")
-    boards = meta.get("new_supported_devices") or meta.get("supported_devices")
-    require(isinstance(boards, list) and boards and all(isinstance(x, str) for x in boards),
-            "Invalid supported devices")
-    ids = {n.replace("zte,zxen-g100s-17n3", "zte,g100s-17n3").replace("zte_", "zte,", 1) for n in boards}
-    require(len(ids) == 1 and ids <= LAYOUTS.keys(), "Ambiguous or unsupported board")
-    board = ids.pop()
-    require(meta.get("compat_version") == LAYOUTS[board], "Layout mismatch")
-    field = "new_supported_devices" if LAYOUTS[board] == "2.0" else "supported_devices"
-    require(isinstance(meta.get(field), list) and board in meta[field],
-            "Missing canonical board in platform metadata")
+    board = image_board(meta)
     stem = "sysupgrade-" + board.replace(",", "_")
     wanted = {"CONTROL", "kernel", "root"}
     if signed:

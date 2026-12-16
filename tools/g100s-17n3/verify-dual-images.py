@@ -96,6 +96,7 @@ WORLD_DIR_PREFIXES = ("usr/share/", "www/", "etc/hotplug.d/", "lib/preinit/")
 BOARDS = {
     "zte_g100s-17n3": ("2.0", 0x300000, 0x1c00000, 0x1d000000, "transit-464m"),
     "zte_g100p-17n3-256m": ("1.0", 0x280000, 0x1700000, 0xd500000, "transit"),
+    "zte_g100p-17n6": ("2.0", 0x300000, 0x1c00000, 0x1d000000, "transit"),
 }
 
 
@@ -209,7 +210,7 @@ def tree(data):
 def check_layout(nodes, board, transit):
     _, env, kernel, size, _ = BOARDS[board]
     compat = board.replace("_", ",").encode()
-    require(nodes[""]["compatible"].split(b"\0")[0] == compat, "DTB board mismatch")
+    require(nodes[""]["compatible"] == compat + b"\0zte,zx279133\0", "DTB board mismatch")
     for label, reg in {"u-boot-env": (env, 0x80000), "kernel": (kernel, 0x1000000),
                        "ubi": (kernel + 0x1000000, size)}.items():
         matches = [v for v in nodes.values() if v.get("label") == label.encode()+b"\0"]
@@ -218,6 +219,14 @@ def check_layout(nodes, board, transit):
     attached = [v.get("label") for v in nodes.values()
                 if b"linux,ubi" in v.get("compatible", b"").split(b"\0")]
     require(attached == ([] if transit else [b"ubi\0"]), "Unexpected UBI auto-attach")
+    if board == "zte_g100p-17n6":
+        tail = [v for v in nodes.values() if v.get("label") == b"reserved\0"]
+        if transit:
+            require(len(tail) == 1 and tail[0].get("read-only") == b"" and
+                    tail[0].get("reg") == struct.pack(">II", 0x1fc00000, 0x400000),
+                    "N6 transit must expose the read-only NAND tail")
+        else:
+            require(not tail, "Unexpected N6 reserved NAND tail")
 
 
 def check_datapath(nodes):
@@ -246,7 +255,8 @@ def check_datapath(nodes):
         expected.append((0x95000000, 0x1200000))
         require(woe.get("zte,g100s-tcf") == b"", "G100S TCF not selected")
     else:
-        require(board==b"zte,g100p-17n3-256m" and "zte,g100s-tcf" not in woe and
+        require(board in (b"zte,g100p-17n3-256m", b"zte,g100p-17n6") and
+                all("zte,g100s-tcf" not in v and "zte,tcf-queues" not in v for v in nodes.values()) and
                 "/reserved-memory/buffer@95000000" not in nodes, "TCF outside G100S")
     region = woe.get("memory-region", b"")
     require(len(region) == 4*len(expected), "Wrong WOE pool count")
@@ -320,6 +330,31 @@ def check_thermal(nodes):
                     f"Incorrect CPU cooling map: {name}")
 
 
+def check_dtb(nodes, board, transit):
+    check_layout(nodes, board, transit)
+    check_datapath(nodes)
+    check_cpufreq_dt(nodes)
+    check_thermal(nodes)
+    if board != "zte_g100p-17n6":
+        return
+    pon = nodes.get("/soc/ethernet@19000000/pon", {})
+    require(pon.get("zte,symmetric-10g-bosa") == b"" and
+            pon.get("zte,supported-pon-modes") == b"xgpon\0xgspon\0" + b"10gepon_sym\0",
+            "Incorrect N6 optical mode selection")
+    require(nodes.get("/aliases", {}).get("i2c0") == b"/soc/i2c@14f03000\0" and
+            nodes.get("/soc/i2c@14f03000", {}).get("status") == b"okay\0",
+            "N6 optical I2C0 is not enabled")
+    eeprom = [v["mediatek,eeprom-file"] for v in nodes.values() if "mediatek,eeprom-file" in v]
+    require(eeprom == [b"mediatek/mt7996/g100s-17n3-eeprom.bin\0"], "Wrong MT7993 EEPROM request")
+    if transit:
+        require(pon.get("status") == b"disabled\0" and "txp-gpios" not in pon and
+                not any(p.endswith("/pon-power-hog") for p in nodes) and
+                nodes.get("/gpio-leds", {}).get("status") == b"disabled\0",
+                "N6 transit must leave optical power, TX and LED lines unclaimed")
+    else:
+        require(pon.get("status", b"okay\0") == b"okay\0", "Disabled N6 PON port")
+
+
 def fit(data, board, transit):
     require(0 < len(data) <= LIMIT, "FIT exceeds 15 MiB or empty")
     nodes = tree(data)
@@ -342,11 +377,7 @@ def fit(data, board, transit):
                       else hashlib.new(algo, payload).digest())
             require(item["value"] == digest, f"Bad FIT hash: {role}/{algo}")
         parts[role] = payload
-    board_nodes = tree(parts["fdt"])
-    check_layout(board_nodes, board, transit)
-    check_datapath(board_nodes)
-    check_cpufreq_dt(board_nodes)
-    check_thermal(board_nodes)
+    check_dtb(tree(parts["fdt"]), board, transit)
     require(parts["kernel"].startswith(b"\x1f\x8b"), "Expected gzip kernel")
     decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
     kernel = decoder.decompress(parts.pop("kernel"), 128 << 20)
@@ -509,7 +540,7 @@ def check_ui_helpers(listing, read):
             "Missing TTYD ucitrack, ksmbd, smartd, or DNS upgrade guard in 95-g100s-17n3-defaults")
     defaults_09 = read("etc/uci-defaults/09_istoreos")
     require(b"is_zte_g100_router" in defaults_09 and b"g100s-17n3" in defaults_09 and
-            b"g100p-17n3-256m" in defaults_09,
+            b"g100p-17n3-256m" in defaults_09 and b"g100p-17n6" in defaults_09,
             "09_istoreos must exempt G100S/G100P from destructive TTYD interface deletion")
     ttyd_bin = read(TTYD_BIN)
     require(len(ttyd_bin) >= 64 and ttyd_bin[:6] == b"\x7fELF\x02\x01" and
@@ -647,6 +678,12 @@ def check_rootfs_permissions(listing):
                     f"Unsafe LuCI/RPCD metadata mode: {path} ({mode} {owner})")
 
 
+def check_metadata(meta, board):
+    require(ota_signing()["image_board"](meta) == board.replace("_", ",") and
+            meta.get("version", {}).get("board") == board and
+            meta["compat_version"] == BOARDS[board][0], "Wrong fwtool target/compatibility")
+
+
 def sysupgrade(path, board):
     data = path.read_bytes()
     # A newly appended native ucert trailer wraps the metadata. Its CRC is not a signature.
@@ -660,18 +697,19 @@ def sysupgrade(path, board):
     magic, crc, kind, length = struct.unpack(">4I", data[-16:])
     require(magic == 0x46577830 and kind == 0x01000000 and 24 < length <= len(data)
             and zlib.crc32(data[:-16]) ^ 0xffffffff == crc, "Invalid fwtool trailer or CRC")
-    meta = json.loads(data[-length+8:-16])
+    meta = json.loads(data[-length+8:-16], object_pairs_hook=ota_signing()["unique"])
+    check_metadata(meta, board)
     version = meta["version"]
-    require(version["target"] == "zte/zx279133" and version["board"] == board
-            and meta["compat_version"] == BOARDS[board][0], "Wrong fwtool target/compatibility")
-    supported = meta.get("new_supported_devices", meta["supported_devices"])
-    require(board.replace("_", ",") in supported, "Wrong supported devices")
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
         base = "sysupgrade-" + board + "/"
         names = archive.getnames()
+        require(all(name == base[:-1] or name.startswith(base) for name in names),
+                "Foreign board in sysupgrade tar")
         for name in ("CONTROL", "kernel", "root"):
             require(names.count(base+name) == 1 and archive.getmember(base+name).isfile(),
                     f"Bad tar member: {name}")
+        require(archive.extractfile(base+"CONTROL").read().strip() == ("BOARD=" + board).encode(),
+                "Wrong sysupgrade CONTROL board")
         root = archive.getmember(base+"root")
         require(data[root.offset_data:root.offset_data+4] == b"hsqs" and
                 root.offset_data + root.size <= len(data)-length, "Invalid squashfs")
@@ -763,6 +801,22 @@ def check_rescue_lan1(files, read, release):
                 f"Recovery LAN1 module differs from sysupgrade: {name}")
 
 
+def check_board_gates(board, read, files):
+    """The shared rootfs and each rescue image must dispatch this identity."""
+    identity = board.replace("_", ",").encode()
+    for path in ("lib/preinit/05_zte_ubi_overlay_prepare", "lib/upgrade/platform.sh",
+                 "lib/upgrade/zte-g100-image.sh"):
+        require(identity in read(path) and identity in files.get(path, b""),
+                f"Missing {board} normal or rescue board gate: {path}")
+    caldata = read("etc/hotplug.d/firmware/11-mt76-caldata")
+    require(all(s in caldata for s in (identity, b"mount_jffs2_ro", b"/caldata", b"7680", b"9379")),
+            f"Missing {board} factory EEPROM extraction")
+    if board == "zte_g100p-17n6":
+        require(files.get("rom/" + OTA_KEY) == read(OTA_KEY) and
+                files.get("usr/bin/usign", b"").startswith(b"\x7fELF"),
+                "N6 transit signature verification unavailable")
+
+
 def check_board(directory, board, public=None, expected_build=None, signed=False):
     base = PREFIX + board
     sysfile = directory / (base + "-squashfs-sysupgrade.bin")
@@ -778,6 +832,7 @@ def check_board(directory, board, public=None, expected_build=None, signed=False
     transit_key, files, rescue_kernel = transit_info(transit.read_bytes(), board)
     require(system_kernel == rescue_kernel, "Transit kernel does not match sysupgrade")
     require(key == transit_key, "Transit key does not match sysupgrade")
+    check_board_gates(board, read, files)
     # The small wired-only recovery system intentionally omits wireless.
     # Validate the installed Wi-Fi stack in the normal squashfs.
     release = packages["kernel"].split("~")[0]
@@ -795,6 +850,7 @@ def check_board(directory, board, public=None, expected_build=None, signed=False
             for diagnostic in (b"zte_woe_inject", b"zte_woe_dbg", b"zte_woe_rx_off", b"zte_prof"):
                 require(diagnostic not in data, "Experimental RX or profiling control in driver")
             for marker in (b"zte_woe_en:", b"zte_mru:", b"zte,g100s-17n3", b"zte,g100p-17n3-256m",
+                           b"zte,g100p-17n6",
                            b"mld5_ptk_ready=%u woe_vport=%u", b"zte_mld5_mlo:",
                            b"zte_mld5_direct:", b"zte_mld5_all:", b"zte_mld2:",
                            b"ps_sync_sleep=%u ps_sync_wake=%u ps_active=%u",
@@ -874,10 +930,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release", type=Path, nargs="?")
     parser.add_argument("--check-source-key", action="store_true", help="Validate the offline public key before building")
-    parser.add_argument("--require-ota-pubkey", action="store_true", help="Require the pinned release key in BOTH ROMs")
+    parser.add_argument("--require-ota-pubkey", action="store_true", help="Require the pinned release key in all ROMs")
     parser.add_argument("--require-ota-signatures", action="store_true", help="Require signed sysupgrade images and pinned keys")
-    parser.add_argument("--ota-manifest", type=Path, help="Verify final signed stable manifest, .sig and both signed artifacts")
-    parser.add_argument("--expected-build-id", help="Require the exact source commit in both ROMs")
+    parser.add_argument("--ota-manifest", type=Path, help="Verify final signed stable manifest, .sig and all signed artifacts")
+    parser.add_argument("--expected-build-id", help="Require the exact source commit in all ROMs")
     parser.add_argument("--kmods", type=Path, help="Signed kmod feed with SHA256SUMS.txt")
     parser.add_argument("--apk", default="apk", help="Host apk v3 executable")
     parser.add_argument("--key-sha256", help="Trusted SHA256 of the DER-encoded APK public key")

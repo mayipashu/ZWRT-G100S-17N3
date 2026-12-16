@@ -36,6 +36,7 @@ uci() {
         for board, ip, script in (
             ("zte,g100s-17n3", "192.168.100.1", "g100s-migrate-464m.sh"),
             ("zte,g100p-17n3-256m", "192.168.1.1", "g100p-migrate-256m.sh"),
+            ("zte,g100p-17n6", "192.168.1.1", "g100p-17n6-migrate.sh"),
         ):
             with self.subTest(board=board):
                 lines = self.run_defaults(board, False).splitlines()

@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools/g100s-17n3"
 VERIFY = runpy.run_path(str(TOOLS / "verify-dual-images.py"))
-S, P = VERIFY["BOARDS"]
+S, P, N6 = VERIFY["BOARDS"]
 
 
 class ReleaseTests(unittest.TestCase):
@@ -37,7 +37,7 @@ class ReleaseTests(unittest.TestCase):
         seed = self.directory / "seed"
         lines = seed.read_text().splitlines()
         self.assertEqual([s for s in lines if s.startswith("CONFIG_TARGET_DEVICE_")],
-                         [f"CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_{b}=y" for b in (S, P)])
+                         [f"CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_{b}=y" for b in (S, P, N6)])
         self.assertFalse(any(s.startswith("CONFIG_TARGET_zte_zx279133_DEVICE_") for s in lines))
         for item in (config.strip(), "CONFIG_TARGET_MULTI_PROFILE=y", "CONFIG_SIGNED_PACKAGES=y",
                      "CONFIG_USE_APK=y", "# CONFIG_BUILDBOT is not set",
@@ -69,21 +69,85 @@ class ReleaseTests(unittest.TestCase):
 
     def test_layout(self):
         for board, env, kernel, size in ((S, 0x300000, 0x1c00000, 0x1d000000),
-                                        (P, 0x280000, 0x1700000, 0xd500000)):
-            nodes = {"": {"compatible": board.replace("_", ",").encode()+b"\0"}}
+                                        (P, 0x280000, 0x1700000, 0xd500000),
+                                        (N6, 0x300000, 0x1c00000, 0x1d000000)):
+            nodes = {"": {"compatible": board.replace("_", ",").encode()+b"\0zte,zx279133\0"}}
             for label, reg in (("kernel", (kernel, 0x1000000)), ("u-boot-env", (env, 0x80000)),
                                ("ubi", (kernel+0x1000000, size))):
                 nodes[label] = {"label": label.encode()+b"\0", "reg": struct.pack(">II", *reg)}
+            if board == N6:
+                tail = {"label": b"reserved\0", "reg": struct.pack(">II", 0x1fc00000, 0x400000)}
+                with self.assertRaises(ValueError):
+                    VERIFY["check_layout"]({**nodes, "tail": tail}, board, True)
+                nodes["tail"] = {**tail, "read-only": b""}
             VERIFY["check_layout"](nodes, board, True)
+            nodes.pop("tail", None)
             nodes["ubi"]["compatible"] = b"linux,ubi\0"
             VERIFY["check_layout"](nodes, board, False)
             with self.assertRaises(ValueError):
                 VERIFY["check_layout"](nodes, board, True)
-            with self.assertRaises(ValueError):
-                VERIFY["check_layout"](nodes, S if board == P else P, False)
+            for other in {S, P, N6} - {board}:
+                with self.subTest(board=board, other=other), self.assertRaises(ValueError):
+                    VERIFY["check_layout"](nodes, other, False)
             nodes["kernel"]["reg"] = b"wrong"
             with self.assertRaises(ValueError):
                 VERIFY["check_layout"](nodes, board, False)
+
+    def test_fwtool_profile_and_aliases_are_board_specific(self):
+        check = VERIFY["check_metadata"]
+        for board, compat in ((S, "2.0"), (P, "1.0"), (N6, "2.0")):
+            name = board.replace("_", ",")
+            field = "supported_devices" if compat == "1.0" else "new_supported_devices"
+            ids = [name, name] + (["zte,zxen-g100s-17n3"] if board == S else [])
+            meta = {"compat_version": compat, field: ids,
+                    "version": {"target": "zte/zx279133", "board": board}}
+            if compat == "2.0":
+                meta["supported_devices"] = [" ".join(ids) + " - Image version mismatch: image 2.0"]
+            check(meta, board)
+            for other in {S, P, N6} - {board}:
+                with self.subTest(board=board, other=other), self.assertRaises(ValueError):
+                    check(meta, other)
+                foreign = other.replace("_", ",")
+                for bad in ({field: ids + [foreign]}, {"supported_devices": [foreign]},
+                            {"version": {**meta["version"], "board": other}}):
+                    with self.subTest(board=board, bad=bad), self.assertRaises(ValueError):
+                        check({**meta, **bad}, board)
+
+    @unittest.skipUnless(shutil.which("clang") and shutil.which("dtc"), "Requires clang and dtc")
+    def test_compiled_normal_and_transit_dtb(self):
+        thermal = runpy.run_path(str(TOOLS.parents[1] / "tests/dataplane/test_thermal.py"))
+        include = thermal["bindings"](self.directory)
+        for board in (S, P, N6):
+            for transit in (False, True):
+                stem = "zx279133-" + board.replace("_", "-") + ("-migrate" if transit else "")
+                with self.subTest(profile=stem):
+                    src = subprocess.check_output(["clang", "-E", "-x", "assembler-with-cpp",
+                        "-nostdinc", "-undef", "-P", "-D__DTS__", "-I", include, thermal["DTS"] / (stem + ".dts")])
+                    dtb = subprocess.check_output(["dtc", "-q", "-I", "dts", "-O", "dtb", "-"], input=src)
+                    nodes = VERIFY["tree"](dtb)
+                    VERIFY["check_dtb"](nodes, board, transit)
+                    for other in {S, P, N6} - {board}:
+                        with self.assertRaises(ValueError):
+                            VERIFY["check_dtb"](nodes, other, transit)
+                    if board == N6 and transit:
+                        with self.assertRaisesRegex(ValueError, "unclaimed"):
+                            VERIFY["check_dtb"]({**nodes, "/gpio-leds": {}}, N6, True)
+
+    def test_n6_recovery_and_caldata_gates(self):
+        check = VERIFY["check_board_gates"]
+        board = b"zte,g100p-17n6"
+        rom = {"lib/preinit/05_zte_ubi_overlay_prepare": board, "lib/upgrade/platform.sh": board,
+               "lib/upgrade/zte-g100-image.sh": board, VERIFY["OTA_KEY"]: b"pinned",
+               "etc/hotplug.d/firmware/11-mt76-caldata": board + b" mount_jffs2_ro /caldata 7680 9379"}
+        rescue = {k: v for k, v in rom.items() if k.startswith("lib/")}
+        rescue["rom/" + VERIFY["OTA_KEY"]] = b"pinned"
+        rescue["usr/bin/usign"] = b"\x7fELF"
+        check(N6, rom.__getitem__, rescue)
+        for files in (rom, rescue):
+            for name in files:
+                with self.subTest(path=name), self.assertRaises(ValueError), \
+                        patch.dict(files, {name: b"invalid"}):
+                    check(N6, rom.__getitem__, rescue)
 
     def test_datapath_dt(self):
         ph_woe = struct.pack(">I", 49)
@@ -125,6 +189,14 @@ class ReleaseTests(unittest.TestCase):
         }
         VERIFY["check_datapath"](g100s)
         VERIFY["check_datapath"](g100p)
+        n6 = {**g100p, "": {"compatible": b"zte,g100p-17n6\0zte,zx279133\0"}}
+        VERIFY["check_datapath"](n6)
+        for inherited in ({"zte,g100s-tcf": b""}, {"zte,tcf-queues": b""},
+                          {"memory-region": ph_woe + ph_tcf}):
+            with self.subTest(n6=inherited), self.assertRaises(ValueError):
+                VERIFY["check_datapath"]({**n6, "/soc/woe": {**n6["/soc/woe"], **inherited}})
+        with self.assertRaises(ValueError):
+            VERIFY["check_datapath"]({**g100s, "": n6[""]})
         for path, key, bad in (
             ("/soc/spi", "status", b"disabled\0"),
             ("/soc/woe", "status", b"disabled\0"),
@@ -236,7 +308,7 @@ class ReleaseTests(unittest.TestCase):
         files["www/luci-static/resources/view/ttyd/config.js"] = b"m = new form.Map('ttyd');\n"
         files["www/luci-static/resources/view/ttyd/zwrt-term.js"] = b"luci.zwrt-ttyd mixed_content\n"
         files["www/luci-static/resources/view/ttyd/zwrt-config.js"] = b"luci.zwrt-ttyd handleSaveApply\n"
-        files["etc/uci-defaults/09_istoreos"] = b"is_zte_g100_router g100s-17n3 g100p-17n3-256m\n"
+        files["etc/uci-defaults/09_istoreos"] = b"is_zte_g100_router g100s-17n3 g100p-17n3-256m g100p-17n6\n"
         files["etc/init.d/cpufreq"] += b"scaling_max_freq scaling_min_freq 1200000"
         files["etc/init.d/g100s-lowlat"] += b"cpupin aql_txq_limit zx279133-pon"
         files["sbin/cpuinfo"] += b"zx279133_pvt"

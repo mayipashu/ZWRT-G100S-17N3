@@ -259,7 +259,7 @@ class TtydAndDefaultsTests(unittest.TestCase):
 
     def test_09_istoreos_exempts_g100_and_preserves_upgrade_settings(self):
         # G100S and G100P must preserve explicit TTYD bindings (device, IP, Unix socket)
-        for compat in ("zte,g100s-17n3\0", "zte,g100p-17n3-256m\0"):
+        for compat in ("zte,g100s-17n3\0", "zte,g100p-17n3-256m\0", "zte,g100p-17n6\0"):
             for iface in ("@lan", "br-lan", "192.168.100.1", "/var/run/ttyd.sock"):
                 with self.subTest(compat=compat, iface=iface):
                     out = self._run_09(

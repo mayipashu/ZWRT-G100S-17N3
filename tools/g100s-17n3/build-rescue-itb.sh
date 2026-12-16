@@ -1,30 +1,33 @@
 #!/usr/bin/env bash
-# Build slim <= 15 MiB 464M RAM transit & recovery FIT image (transit-464m-initramfs.itb)
-# directly from already-built OpenWrt .apk packages, kernel Image, and
-# zx279133-zte-g100s-17n3-migrate.dtb (no-auto-UBI, 464M mtd8 ubi @ 0x2c00000).
+# Build a <= 15 MiB RAM transit & recovery FIT from the shared kernel,
+# existing APKs and the board-specific no-auto-UBI DTB.
 set -euo pipefail
 
 TOPDIR="$(cd "$(dirname "$0")/../.." && pwd)"
 
-# G100_VARIANT selects the board flash layout:
+# G100_VARIANT selects a board, not just its flash size:
 #   464m (default): G100S-17N3 512 MiB NAND, ubi @ 0x2c00000 size 0x1d000000
 #   256m          : G100P-17N3 256 MiB NAND, ubi @ 0x2700000 size 0xd500000
+#   17n6          : G100P-17N6 512 MiB NAND, no G100S TCF pool
 G100_VARIANT="${G100_VARIANT:-464m}"
 case "$G100_VARIANT" in
 	464m)
 		MIG_DEVICE="zte_g100s-17n3-migrate"
 		MIG_DTB_NAME="zx279133-zte-g100s-17n3-migrate.dtb"
-		MIG_UBI_REG="reg = <0x2c00000 0x1d000000>"
 		DEF_OUT_NAME="istoreos-zte-zx279133-zte_g100s-17n3-transit-464m-initramfs.itb"
 		;;
 	256m)
 		MIG_DEVICE="zte_g100p-17n3-256m-migrate"
 		MIG_DTB_NAME="zx279133-zte-g100p-17n3-256m-migrate.dtb"
-		MIG_UBI_REG="reg = <0x2700000 0xd500000>"
 		DEF_OUT_NAME="istoreos-zte-zx279133-zte_g100p-17n3-256m-transit-initramfs.itb"
 		;;
+	17n6)
+		MIG_DEVICE="zte_g100p-17n6-migrate"
+		MIG_DTB_NAME="zx279133-zte-g100p-17n6-migrate.dtb"
+		DEF_OUT_NAME="istoreos-zte-zx279133-zte_g100p-17n6-transit-initramfs.itb"
+		;;
 	*)
-		echo "Unknown G100_VARIANT=$G100_VARIANT (expected 464m or 256m)" >&2
+		echo "Unknown G100_VARIANT=$G100_VARIANT (expected 464m, 256m or 17n6)" >&2
 		exit 1
 		;;
 esac
@@ -35,12 +38,27 @@ PKG_DIR="${TOPDIR}/staging_dir/packages/zte"
 STAGING_TARGET="${TOPDIR}/staging_dir/target-aarch64_cortex-a53_musl"
 
 KERNEL_IMG="${KDIR}/Image"
-DTB_MIGRATE=$(ls "${KDIR}"/linux-*/arch/arm64/boot/dts/zte/${MIG_DTB_NAME} | head -n 1)
-LINUX_VER="$(basename "$(ls -d "${KDIR}"/linux-* | head -n 1)" | sed 's/^linux-//')"
+dtbs=("${KDIR}"/linux-*/arch/arm64/boot/dts/zte/"$MIG_DTB_NAME")
+(( ${#dtbs[@]} == 1 )) || { echo "Ambiguous migrate DTB: $MIG_DTB_NAME" >&2; exit 1; }
+DTB_MIGRATE=${dtbs[0]}
+LINUX_VER=${DTB_MIGRATE#"$KDIR"/linux-}
+LINUX_VER=${LINUX_VER%%/*}
 
 [ -f "$KERNEL_IMG" ] || { echo "Missing kernel Image: $KERNEL_IMG" >&2; exit 1; }
 [ -f "$DTB_MIGRATE" ] || { echo "Missing migrate DTB: $DTB_MIGRATE" >&2; exit 1; }
 [ -f "${PKG_DIR}/packages.adb" ] || { echo "Missing merged packages.adb: ${PKG_DIR}/packages.adb" >&2; exit 1; }
+
+# An N3 DTB can have exactly the N6 partition offsets. Validate identity and
+# hardware gates against the same binary DTB reader as the final FIT verifier.
+python3 -B - "$TOPDIR/tools/g100s-17n3/verify-dual-images.py" "$DTB_MIGRATE" "${MIG_DEVICE%-migrate}" <<'PY'
+from pathlib import Path
+import runpy
+import sys
+
+verify = runpy.run_path(sys.argv[1])
+nodes = verify["tree"](Path(sys.argv[2]).read_bytes())
+verify["check_dtb"](nodes, sys.argv[3], True)
+PY
 
 WORK="$(mktemp -d)"
 trap "rm -rf \"$WORK\"" EXIT
@@ -85,6 +103,9 @@ RESCUE_PKGS=(
 	kmod-zte-direct-ge
 	kmod-zte-zx279201
 )
+if [[ $G100_VARIANT == 17n6 ]]; then
+	RESCUE_PKGS+=(usign)
+fi
 
 echo "[INFO] Installing ${#RESCUE_PKGS[@]} minimal rescue packages into $ROOT..."
 IPKG_INSTROOT="$ROOT" "${HOST_BIN}/fakeroot" "${HOST_BIN}/apk" \
@@ -125,6 +146,14 @@ echo "[INFO] Running OpenWrt prepare_rootfs post-install & rc.d enable..."
 cp -a "${TOPDIR}/target/linux/generic/other-files/init" "$ROOT/init"
 chmod 0755 "$ROOT/init"
 
+# RAM transit has no squashfs mount. Pin the same public key at the path
+# consumed by g100_verify_signature; never take a key from the upgrade tar.
+if [[ $G100_VARIANT == 17n6 ]]; then
+	key=usr/share/zte-ota/keys/release-current.pub
+	install -Dm0644 "$TOPDIR/package/zte/zte-core/files/$key" "$ROOT/rom/$key"
+	test -x "$ROOT/usr/bin/usign"
+fi
+
 # Clean transient build artifacts from rootfs
 rm -rf "$ROOT/boot" "$ROOT/tmp"/* "$ROOT/lib/apk/db"/*.post-install* "$ROOT/var/lock"/*.lock
 
@@ -152,15 +181,6 @@ echo "[INFO] Rescue rootfs uncompressed size: $(du -sh "$ROOT" | awk "{print \$1
 
 # Compress kernel Image with gzip -12 (libdeflate)
 "${HOST_BIN}/libdeflate-gzip" -12 -c "$KERNEL_IMG" > "$WORK/kernel.gz"
-
-# Verify migrate DTB has the expected ubi partition for this variant and NO linux,ubi
-DTC="${KDIR}/linux-${LINUX_VER}/scripts/dtc/dtc"
-"$DTC" -I dtb -O dts "$DTB_MIGRATE" > "$WORK/migrate.dts" 2>/dev/null
-if grep -q "linux,ubi" "$WORK/migrate.dts"; then
-	echo "[ERROR] Migrate DTB still contains linux,ubi!" >&2
-	exit 1
-fi
-grep -q "$MIG_UBI_REG" "$WORK/migrate.dts" || { echo "[ERROR] Migrate DTB missing ${G100_VARIANT} ubi partition ($MIG_UBI_REG)!" >&2; exit 1; }
 
 # Generate FIT .its and build final .itb with OpenWrt mkits.sh + mkimage
 "${TOPDIR}/scripts/mkits.sh" \
