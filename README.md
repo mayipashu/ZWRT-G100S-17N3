@@ -1,4 +1,4 @@
-# ZWRT v2.2.1 · 中兴 G100-17N3（512M / 256M 闪存双版）
+# ZWRT v2.2.1 · 中兴 G100-17N3 与 G100P-17N6
 
 [![Release v2.2.1](https://img.shields.io/badge/release-v2.2.1-2563eb)](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v2.2.1) [![Base iStoreOS 25.12.6](https://img.shields.io/badge/iStoreOS-25.12.6-0f766e)](https://github.com/istoreos/istoreos) [![Kernel Linux 7.3.8](https://img.shields.io/badge/Linux-7.3.8-334155)](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.2.1/packages.adb)
 
@@ -7,14 +7,19 @@
 **[下载 v2.2.1](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v2.2.1)** · [文件校验清单][sums] · [v2.2.1 内核软件源][kmods-v2] · [OTA 更新清单][ota-manifest] · [架构文档](docs/architecture/PATCH-INDEX.md) · [无线实测](docs/G100_WIFI_VALIDATION_ZH.md) · [问题反馈](https://github.com/Heroicus/ZWRT-G100S-17N3/issues)
 
 > [!WARNING]
-> **按闪存大小选包，不按外壳印的 S / P 区分。** G100S-17N3 与 G100P-17N3 主控、512M 运行内存、Wi-Fi 7、双光口与 2.5G + 千兆网口完全相同，仅板载 **SPI-NAND 闪存容量（512M / 256M）**（对应 UBI 分区布局 464M / 213M，不能互刷）与 **RJ11 语音口数量**（G100P 为 4 口、G100S 为 1 口；开源固件当前均维持 SLIC 安全复位不启用 VoIP，专项逆向评估中）不同。为兼容既有设备一键在线 OTA，底层 `.bin` 文件名维持不变（512M 闪存选 `zte_g100s-17n3` / `g100s-17n3`，256M 闪存选 `zte_g100p-17n3-256m` / `g100p-17n3-256m`）。其他 ZX279133 机型也不适用。
+> **先核对板型，再核对容量。G100P-17N6（vid=11）只用 `zte,g100p-17n6`。** 虽然它与 G100S-17N3 的闪存布局及兼容版本相同，光模块和设备树不同，禁止互刷。N6 目前仅有源码适配，**不在上方 v2.2.0 下载包中**，尚未完成实机验证。
+>
+> **以下按容量选包的规则仅适用于 17N3。** G100S-17N3 与 G100P-17N3 主控、512M 运行内存、Wi-Fi 7、双光口与 2.5G + 千兆网口完全相同，仅板载 **SPI-NAND 闪存容量（512M / 256M）**（对应 UBI 分区布局 464M / 213M，不能互刷）与 **RJ11 语音口数量**（G100P 为 4 口、G100S 为 1 口；开源固件当前均维持 SLIC 安全复位不启用 VoIP，专项逆向评估中）不同。为兼容既有设备一键在线 OTA，底层 `.bin` 文件名维持不变（512M 闪存选 `zte_g100s-17n3` / `g100s-17n3`，256M 闪存选 `zte_g100p-17n3-256m` / `g100p-17n3-256m`）。其他 ZX279133 机型也不适用。
 
-## 按闪存大小选对固件
+## 按板型和闪存大小选对固件
 
 | 闪存版本 | 闪存 / UBI（均 512M 内存） | 对应文件名关键字（兼容 OTA 维持不变） | 已迁移设备的板型标识 | 兼容版本 | 升级镜像与指南 |
 | --- | --- | --- | --- | --- | --- |
-| **512M 闪存版** | 512 / 464 MiB | `g100s-17n3` | `zte,g100s-17n3` | `2.0` | [下载 512M 闪存版 .bin][s-bin] · [安装指南](docs/INSTALL_GUIDE_ZH.md) |
-| **256M 闪存版** | 256 / 213 MiB | `g100p-17n3-256m` | `zte,g100p-17n3-256m` | `1.0` | [下载 256M 闪存版 .bin][p-bin] · [安装指南](docs/G100P_256M_PORT_ZH.md) |
+| **17N3 · 512M 闪存版** | 512 / 464 MiB | `g100s-17n3` | `zte,g100s-17n3` | `2.0` | [下载 512M 闪存版 .bin][s-bin] · [安装指南](docs/INSTALL_GUIDE_ZH.md) |
+| **17N3 · 256M 闪存版** | 256 / 213 MiB | `g100p-17n3-256m` | `zte,g100p-17n3-256m` | `1.0` | [下载 256M 闪存版 .bin][p-bin] · [安装指南](docs/G100P_256M_PORT_ZH.md) |
+| **G100P-17N6 · VID 11** | 512 / 464 MiB | `g100p-17n6` | `zte,g100p-17n6` | `2.0` | [先做 RAM 中转验证](docs/INSTALL_GUIDE_ZH.md#n6-transit)，无正式下载 |
+
+N6 的擦除块为 256 KiB，启动内核上限为 15 MiB，TCF 默认关闭。GN28L96 的出厂文件分别对应对称 10G-EPON、XGS-PON 和 XG-PON；有校准文件不代表已通过运营商注册或业务测试。见[光模块与板级验证](docs/architecture/03-zx279201-miniolt-and-10gepon.md)。
 
 **验证范围**
 - **实机验证（256M 闪存版）**：基于 ZWRT 2.0 同源 Linux 7.3.8 内核、内核级 `ksmbd` 文件共享与回收后的保留内存布局（`idm_reserved=3M`）完成实机刷入与压测——有线实测 **1,740 Mbps**，移除 `quickstart` 前整机内存占用 **37%**，运行温度 **48.5°C**，内核全程 **0 oops**。
@@ -46,13 +51,13 @@ uci -q get 'system.@system[0].compat_version'
 
 两个闪存版本的 `kernel` 分区大小均为 `01000000`。512M 闪存版的 `ubi` 应为 `1d000000`（464M），256M 闪存版应为 `0d500000`（213M）。若有额外的 `rescue` 分区、仍在使用原厂双系统，或闪存容量与兼容版本对不上，请先阅读对应迁移指南，停止常规升级。
 
-### 怎么用发布页里的文件
+### 怎么用 v2.2.0 发布页里的文件（仅 17N3）
 
 - **同布局升级**按本机闪存容量选择对应的 `*-squashfs-sysupgrade.bin`（文件名中 `g100s-17n3` 为 512M 闪存版，`g100p-17n3-256m` 为 256M 闪存版，保持不变以兼容一键 OTA）。下载后对照 [SHA256SUMS.txt][sums] 中的完整文件名和 SHA-256。Linux 使用 `sha256sum 文件名`，macOS 使用 `shasum -a 256 文件名`，Windows 使用 `Get-FileHash 文件名 -Algorithm SHA256`。
 - **首次迁移或恢复**按对应闪存版本的指南选择 `*-transit-464m-initramfs.itb`（512M 闪存）或 `*-transit-initramfs.itb`（256M 闪存）和迁移工具。`.itb` 用来启动内存过渡系统，不能上传到日常升级页面。首次迁移会覆盖原厂分区，请先把完整备份保存到电脑并验证可读性。
 - **核对软件包**可查看 [512M 闪存版清单][s-packages] 或 [256M 闪存版清单][p-packages]。`SHA256SUMS-464m.txt`、`SHA256SUMS-256m.txt` 和 `SHA256SUMS.tools.txt` 分别对应两组闪存版本文件和共用工具。
 
-## 同布局升级
+## 同板型、同布局升级（已发布的 17N3）
 
 - **已运行 v2.0.0 及以后版本**：可直接在首页使用内置**一键在线 OTA**（自动查询 [OTA 更新清单][ota-manifest]，通过板型与分区布局校验、内存安全余量检查、流式 SHA-256 与 `sysupgrade -T` 干跑预检、刷写前二次复核等五重防变砖保护后再保留配置刷写）。
 - **从 v1.5.0 / v1.x 升级到 v2.2.1**：按以下步骤通过网页或 SSH 同布局无损直刷（可保留配置）：
@@ -127,6 +132,10 @@ v2.0.0 使用原生轻量首页取代原 `quickstart`，用内核级 `ksmbd` 替
 
 ## 常见问题
 
+**原厂设备标识修改后，PON SN 显示无效怎么办？**
+
+TR-069 设备标识可能覆盖出厂标签 512。系统优先使用手工配置的 `pon.main.serial_number`；出厂值无效时会尝试合并标签 2176、2177。仍无有效值时，请在 **光猫管理 → 光猫配置 → 基础接入与认证** 输入本机 PON SN：12 位（4 位 ASCII 字母或数字 + 8 位十六进制），或 16 位纯十六进制。不要截取设备标识，也不要把真实认证信息贴到反馈中。
+
 **LAN1 显示 1000 Mbps，是否代表 2.5G 没有工作？**
 
 先在光猫上运行 `ethtool lan1`，对照本机和对端的通告能力以及最终 `Speed`。内部 2500BASE-X 已连接时，外部电口仍可与千兆对端协商为 1000 Mbps。拿不到 DHCP 地址时，可从其他 LAN 口进入管理页核对 LAN1 链路状态。
@@ -156,9 +165,9 @@ iw dev | grep -E 'Interface|channel'
 发布流程为仓库内的 kernel 和 kmod APK 逐包签名，同时签署软件源索引。固件和过渡镜像用下载页的 SHA-256 清单核对。APK 公钥的 DER SHA-256 指纹为 `56b9ce0342b6c975d5223b160d7a9ec4b76953600908d3a165b1a2b680f12f2c`。
 
 <details>
-<summary>从源码构建两个板型</summary>
+<summary>从源码构建三个板型</summary>
 
-使用独立的 Linux 构建目录。参考工作流安装依赖及 Go / Rust（`aarch64-unknown-linux-musl`）工具链。[G100S 配置](configs/g100s-17n3-istoreos-25.12.defconfig)和 [G100P 配置](configs/g100p-17n3-256m-istoreos-25.12.defconfig)共用一次内核编译。调频准备脚本先核对上游文件指纹，再更新此构建目录里的原生调频服务。
+使用独立的 Linux 构建目录。参考工作流安装依赖及 Go / Rust（`aarch64-unknown-linux-musl`）工具链。[G100S 配置](configs/g100s-17n3-istoreos-25.12.defconfig)、[G100P-17N3 配置](configs/g100p-17n3-256m-istoreos-25.12.defconfig)和 [G100P-17N6 配置](configs/g100p-17n6-istoreos-25.12.defconfig)共用一次内核编译。调频准备脚本先核对上游文件指纹，再更新此构建目录里的原生调频服务。
 
 ```bash
 git clone https://github.com/Heroicus/ZWRT-G100S-17N3.git
@@ -179,6 +188,8 @@ make -j4
 fingerprint=$(openssl pkey -pubin -in public-key.pem -outform DER | sha256sum | cut -d' ' -f1)
 tools/g100s-17n3/stage-dual-release.sh "$work/result" "$fingerprint"
 ```
+
+三个板型的正式镜像与过渡镜像均须通过独立的设备树校验，不能用容量代替身份。打包阶段的校验和只覆盖当时的文件；离线签署升级镜像后，应对最终的镜像、软件包清单、过渡镜像和迁移工具重新生成各板型校验清单（包括 `SHA256SUMS-17n6.txt`）及 `SHA256SUMS.txt`，再验证签名与 `ota/latest.json`、`ota/latest.json.sig` 的一致性。
 
 首次本地构建会生成本地签名密钥。不要提交或分享私钥。自编译镜像应使用自己签名且与内核匹配的软件源。`$work/result/release` 包含镜像、工具及校验清单，`$work/result/kmods` 包含软件包和索引。
 

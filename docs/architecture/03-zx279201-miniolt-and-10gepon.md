@@ -241,16 +241,25 @@ sequenceDiagram
   - 独立实现 IEEE 802.3ah 5s `lost_link_timer`、15s 僵尸 O5 自动无损 EMAC 软复位重注册，以及 EPON 模式下无条件运行 `zte_oam_periodic()`（不再误受 `oam_fd >= 0` 门控）。
 - **与 `v4 SHM` 零冲突共存**：上述改动完整保留本仓库自定义的 C11 SeqLock mmap 遥测引擎（`pon_shm.c` / `rpcd_zte_pon.c`）与经过实网验证的 GPON/XG-PON OMCI 流解析逻辑（`omci_flow.c` 仅增补 EPON 状态 JSON 字段 `epon_auth_mode`、`oam_ctc_version`、`oam_churning_cnt` 与 `mib_count=0`）。
 
-### 2.3 `G100P-17N6`（对称 10G-EPON）板级兼容与验证边界
+### 2.3 G100P-17N6：板型与光模块
 
-- **板级兼容两项最小改动**：
-  1. `package/zte/zte-core/src/pon_calibrate.c`：对齐原厂 `GN28L96.ko` 的对称/非对称 BOSA 校准路由逻辑，按当前 `pon.main.mode` 精准分选 `bob_GN28L96_epons.bin`（`10gepon_sym`）、`bob_GN28L96_gpons.bin`（`xgspon`）、`bob_GN28L96_epon.bin`（`10gepon_asym` / `epon`）与 `bob_GN28L96_gpon.bin`（`xgpon` / `gpon`）及对应 `bobdefault_*` / `bob/*` 候选，并保留跨对称度与跨协议兜底，确保对称 10G 机型不会误落回 2.5G 非对称 LUT、非对称 XG-PON 线路也不会误加载 10G 对称 LUT。
-  2. `package/zte/luci-app-zte-pon/root/usr/sbin/zte-pon-mgr`：`has_symmetric_10g_optics()` 优先识别显式 UCI 开关 `pon.main.symmetric_10g='1'`，使共用 G100S 512 MiB 设备树（无 `zte,symmetric-10g-bosa` 属性）的对称 10G 光模块机型能够保留 `10gepon_sym` / `xgspon` 而不被自动降级。
-- **硬件与原厂固件交叉核验（`G100P-17N6` / `vid=11`）**：
-  - 针对 `G100P-17N6` 原厂固件分区镜像的脱敏逆向核对确认：其 512 MiB NAND 分区布局（`parameter tags` 位于 `0x600000`、`kernel1` 位于 `0x1c00000`）与 U-Boot 引导环境与 `G100S-17N3` 一致；`mtd3` 同时包含 IEEE CRC32 校验通过的 `bob_GN28L96_epons.bin`、`bob_GN28L96_gpons.bin`、`bob_GN28L96_gpon.bin`（与上述 `pon_calibrate.c` 分选表完全吻合）以及下行 FTTR 校准文件 `bob_ux3326s.bin`；原厂核心 PON/BOSA 模块的硬件寄存器路径（Triple Churning `0x200814..0x200824`、`USCH_CFG 0x28000` `WAN_EN`）与 `406`/`420` 内核补丁完全一致。
-- **离线验证与诚实边界**：
-  - **已通过验证**：新增基于真实 `socketpair` 的帧级回归测试 `tests/pon/epon_oam_test.c`（覆盖 8 步完整 CTC 3.0 交互含 VID 1213 端口 VLAN 与 9B Churning）与 `symmetric_10g='1'` 能力测试，全套 `tests/pon/verify.py` 8/8 在 macOS 与 Linux 均通过；全部改动文件在 `aarch64-openwrt-linux-musl-gcc -std=c11 -O2 -Wall -Wextra -Werror -DZTE_CORE_MULTICALL` 下针对 Linux 7.3.8 `zte_pon.h` 零警告通过交叉编译。
-  - **诚实测试边界**：维护环境当前为上行 XG-PON 实网，尚无真实对称 10G-EPON 线路或 `G100P-17N6 (vid=11)` 实机用于验证 LOID + Churning + Capabilities/VLAN 之后的端到端 PPPoE PADO 收发；需由社区 `10gepon_sym` 用户在 `v1.4.3` 上完成最终实网确认。
+| 板型标识 | VID | NAND / UBI | PEB | 兼容版本 | 上联光模块 |
+| --- | ---: | --- | --- | --- | --- |
+| `zte,g100s-17n3` | 14 | 512 / 464 MiB | 256 KiB | 2.0 | GN28L95 |
+| `zte,g100p-17n3-256m` | 10 | 256 / 213 MiB | 128 KiB | 1.0 | GN28L95 |
+| `zte,g100p-17n6` | 11 | 512 / 464 MiB | 256 KiB | 2.0 | GN28L96 |
+
+N6 的原厂分区证据支持沿用 512 MiB 布局：环境区从 `0x300000` 开始，参数区从 `0x600000` 开始，内核与 UBI 分别从 `0x1c00000`、`0x2c00000` 开始。板型来自独立设备树，不能由 NAND 大小或兼容版本推断。WOE 保留双端口，N6 不使用 G100S 专用 TCF 内存区。
+
+| 接入制式 | 规范模式名 | 本机出厂文件 | 文件内标识 |
+| --- | --- | --- | --- |
+| 对称 10G-EPON | `10gepon_sym` | `bob_GN28L96_epons.bin` | `XESPON` |
+| XGS-PON | `xgspon` | `bob_GN28L96_gpons.bin` | `XGSPON` |
+| XG-PON | `xgpon` | `bob_GN28L96_gpon.bin` | `XGPON` |
+
+每份文件为 1,024 字节数据和 4 字节 CRC32。自动和手工校准都检查芯片、模式与校验值；首份损坏时只接受本机其他分区内同模式的有效副本。`calib_requested_mode` 保存规范名，切换对称度后不得复用旧状态。`_gpon` 文件不证明普通 GPON 可用；非对称 10G-EPON 也没有独立的 N6 出厂文件证据。
+
+先执行 [RAM 中转检查](../INSTALL_GUIDE_ZH.md#n6-transit)。上联优先选硬件 I²C0，不把 PCA9535 扩展器当成光模块。下联 UX3326S 有出厂校准文件，但仍需核实伴生芯片、总线和 GPIO。Mini-OLT 默认关闭。离线 OAM 和校准测试不能证明实机注册、测距、认证、VLAN 下发或 PPPoE 收发成功；各制式需分别实测。
 
 ---
 
@@ -264,7 +273,7 @@ sequenceDiagram
 | Mini-OLT 服务与 ARM32hf 垫片 | `package/zte/zte-miniolt/{Makefile,src/libctsgw.c,files/*}` | 3,680 B freestanding `libctsgw.so`、`hexdump` 导入校验、`LD_PRELOAD` 隔离 |
 | EPON / 10G-EPON 内核驱动 | `target/linux/zte/patches-7.3/{406,420,722}-net-zx279133-*.patch` | `mode=4` `xemac_init`、UOPC/USCH、Ring 0 Q8 OAM 与 Churning/Ctrl ioctl |
 | CTC 3.0 EPON OAM 引擎 | `package/zte/zte-pon-tools/src/{epon_oam.c,main.c,uci_cfg.c,omci_flow.c,zte_pond.h}` | Passive Discovery、7B 确认、`0x05` 认证、9B Churning、扩展变量与端口 VLAN |
-| `G100P-17N6` 板级兼容 | `package/zte/zte-core/src/pon_calibrate.c`, `package/zte/luci-app-zte-pon/root/usr/sbin/zte-pon-mgr` | `bob_GN28L96_{epons,gpons,epon,gpon}.bin` 对称/非对称分选、`pon.main.symmetric_10g='1'` 显式保留 |
+| `G100P-17N6` 板级兼容 | `package/zte/zte-rs/crates/{zte-sys,zte-pon-mgr,zte-sqm-engine,zte-pon-omci}` | GN28L96 模式选择、CRC、状态与手工校准 |
 | 离线回归套件 | `tests/accel/test_fttr_miniolt.py`, `tests/pon/{epon_oam_test.c,verify.py}` | `765`/`766` C 单测、`libctsgw` Event 3 栈邻接测试、无 `od` 导入测试、CTC 3.0 帧级测试 |
 
 ### 本地复现离线回归
