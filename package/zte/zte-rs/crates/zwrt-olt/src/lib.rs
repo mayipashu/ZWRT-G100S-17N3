@@ -445,17 +445,18 @@ pub fn arm_serve_safety_guard(
     Ok(guard)
 }
 
-/// Configures the ZX279201 Mini-OLT PON SerDes upstream rate via sibling `miniolt_power` sysfs
-/// (`"gpon"` for 1.244G US standard GPON vs `"gpon-sym"` for 2.488G US GPON-SYM, matching OEM
-/// `plat_132.ko:mode_gpon_cfg_201` vs `mode_gpon_syn_cfg_201` on chip `0x201d`).
+/// Configures the ZX279201 (`ChipType 0x201d`) Mini-OLT PON SerDes via sibling `miniolt_power`
+/// sysfs. Verified from OEM `plat_132.ko:zx_pon_clk_init_201` (`0x1213c..0x12160`): on chip
+/// `0x201d`, BOTH standard 1.244G GPON (`lan_pon_mode_201 == '0'`) and 2.488G GPON-SYM
+/// unconditionally use `mode_gpon_syn_cfg_201` (`"gpon-sym"`, 2.488G SerDes) paired with
+/// `0x03004a = 0x0f54` (`oversampling_sel=1`, 2x oversampling) + `0x030251 = 0x07fd_07ff`.
 /// Falls back cleanly to `"1"` on older kernels that only accept boolean `0`/`1`.
 pub fn configure_miniolt_serdes_mode(
     fttr_ctrl_path: Option<&Path>,
     family: PonFamily,
 ) -> Result<Option<&'static str>> {
     let token = match family {
-        PonFamily::Gpon => "gpon",
-        PonFamily::GponSym => "gpon-sym",
+        PonFamily::Gpon | PonFamily::GponSym => "gpon-sym",
         _ => return Ok(None),
     };
     let Some(ctrl) = fttr_ctrl_path else {
@@ -1642,25 +1643,26 @@ mod integration_tests {
         fs::write(&ctrl, "").unwrap();
         fs::write(&power, "0\n").unwrap();
 
-        // 1. Standard GPON selects 1.244G US ("gpon").
+        // 1. Standard GPON on chip 0x201d selects "gpon-sym" (2.488G SerDes + 2x oversampling,
+        // matching OEM plat_132.ko:zx_pon_clk_init_201).
         assert_eq!(
             configure_miniolt_serdes_mode(Some(&ctrl), PonFamily::Gpon).unwrap(),
-            Some("gpon")
+            Some("gpon-sym")
         );
-        assert_eq!(fs::read_to_string(&power).unwrap(), "gpon\n");
+        assert_eq!(fs::read_to_string(&power).unwrap(), "gpon-sym\n");
 
-        // 2. Symmetric GPON selects 2.488G US ("gpon-sym").
+        // 2. Symmetric GPON also selects "gpon-sym" (2.488G US).
         assert_eq!(
             configure_miniolt_serdes_mode(Some(&ctrl), PonFamily::GponSym).unwrap(),
             Some("gpon-sym")
         );
         assert_eq!(fs::read_to_string(&power).unwrap(), "gpon-sym\n");
 
-        // 3. Older kernel rejecting "gpon" with EINVAL falls back cleanly to "1".
+        // 3. Older kernel rejecting "gpon-sym" with EINVAL falls back cleanly to "1".
         let mut writes = Vec::new();
-        let res = write_miniolt_power_with_fallback(&power, "gpon", |_p, s| {
+        let res = write_miniolt_power_with_fallback(&power, "gpon-sym", |_p, s| {
             writes.push(s.to_string());
-            if s == "gpon\n" {
+            if s == "gpon-sym\n" {
                 Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "EINVAL"))
             } else {
                 Ok(())
@@ -1668,7 +1670,7 @@ mod integration_tests {
         })
         .unwrap();
         assert_eq!(res, Some("1"));
-        assert_eq!(writes, vec!["gpon\n".to_string(), "1\n".to_string()]);
+        assert_eq!(writes, vec!["gpon-sym\n".to_string(), "1\n".to_string()]);
 
         // 4. Non-GPON family or missing miniolt_power is a clean no-op.
         assert_eq!(
