@@ -6,33 +6,49 @@ pub mod abi;
 pub mod device;
 pub mod vectors;
 
+#[cfg(target_os = "linux")]
 use std::io;
-use std::os::raw::{c_int, c_void};
+#[cfg(target_os = "linux")]
+use std::os::raw::c_void;
+use std::os::raw::c_int;
 use std::ptr;
 
-use zte_sys::libc_ffi::{self, cstr_from_buf, monotonic_ns, socklen_t, OwnedFd, O_CLOEXEC, O_RDWR};
+use zte_sys::libc_ffi::{self, cstr_from_buf, monotonic_ns, OwnedFd, O_CLOEXEC, O_RDWR};
 
 use self::abi::{
     crypt_auth_op, crypt_op, session_info_op, session_op, zx_sec_op,
-    zx_tls12_crypto_info_aes_gcm_128, zx_tls12_crypto_info_aes_gcm_256, ZxSecAlg, CIOCASYMFEAT,
+    ZxSecAlg, CIOCASYMFEAT,
     CIOCAUTHCRYPT, CIOCCRYPT, CIOCFSESSION, CIOCGSESSINFO, CIOCGSESSION, COP_DECRYPT, COP_ENCRYPT,
     COP_FLAG_FINAL, COP_FLAG_WRITE_IV, CRIOGET, CRYPTO_AES_CBC, CRYPTO_AES_CTR, CRYPTO_AES_GCM,
-    CRYPTO_SHA2_256_HMAC, CRYPTO_SM4_CBC, EBADMSG, SIOP_FLAG_KERNEL_DRIVER_ONLY, SOL_TCP, SOL_TLS,
-    SPLICE_F_MORE, TCP_NODELAY, TCP_ULP, TLS_1_2_VERSION, TLS_1_3_VERSION, TLS_CIPHER_AES_GCM_128,
-    TLS_CIPHER_AES_GCM_256, TLS_RX, TLS_TX, ZX_SEC_DEF_ARENA_SIZE, ZX_SEC_DEV_PATH,
+    CRYPTO_SHA2_256_HMAC, CRYPTO_SM4_CBC, EBADMSG, SIOP_FLAG_KERNEL_DRIVER_ONLY,
+    ZX_SEC_DEF_ARENA_SIZE, ZX_SEC_DEV_PATH,
     ZX_SEC_DIR_DECRYPT, ZX_SEC_DIR_ENCRYPT, ZX_SEC_MAX_BATCH,
 };
 use self::device::{
-    _exit, create_loopback_tcp_pair, errno_desc, fork, pipe2, recv, send, splice, waitpid,
+    _exit, errno_desc, fork, waitpid,
     ZxSecHandle,
 };
 use self::vectors::{
-    parse_args, parse_debugfs_gcm_completed, wipe_struct, SecCmd, BENCH_KEY32, CTR192_EXP_CT16,
+    parse_args, SecCmd, BENCH_KEY32, CTR192_EXP_CT16,
     CTR192_EXP_NEXT_IV, CTR192_IV0, CTR192_KEY, CTR192_PT16, EXP_HMAC_SHA256, GCM256_EXP_CT60,
     GCM256_EXP_TAG16, GCM_AAD20, GCM_IV12, GCM_KEY256, GCM_PT60, RFC4231_KEY, RFC4231_MSG,
     SM4_EXP_CT, SM4_KEY_PT,
 };
 
+#[cfg(target_os = "linux")]
+use self::vectors::{parse_debugfs_gcm_completed, wipe_struct};
+#[cfg(target_os = "linux")]
+use self::device::{create_loopback_tcp_pair, pipe2, recv, send, splice};
+#[cfg(target_os = "linux")]
+use self::abi::{
+    zx_tls12_crypto_info_aes_gcm_128, zx_tls12_crypto_info_aes_gcm_256, SOL_TCP, SOL_TLS,
+    SPLICE_F_MORE, TCP_NODELAY, TCP_ULP, TLS_1_2_VERSION, TLS_1_3_VERSION, TLS_CIPHER_AES_GCM_128,
+    TLS_CIPHER_AES_GCM_256, TLS_RX, TLS_TX,
+};
+#[cfg(target_os = "linux")]
+use zte_sys::libc_ffi::socklen_t;
+
+#[cfg(target_os = "linux")]
 fn read_debugfs_gcm_completed() -> Option<(u64, u64)> {
     let text = std::fs::read_to_string("/sys/kernel/debug/zx279133-ipsec/stats").ok()?;
     parse_debugfs_gcm_completed(&text)
@@ -874,6 +890,7 @@ pub fn cmd_bench(dur_sec: f64) -> i32 {
     0
 }
 
+#[cfg(target_os = "linux")]
 fn run_ktls_pair_test(tls_ver: u16, cipher_type: u16, use_splice: bool, dur_sec: f64) -> i32 {
     const CHUNK: usize = 16384;
     let ver_s = if tls_ver == TLS_1_3_VERSION {
@@ -1163,6 +1180,13 @@ fn run_ktls_pair_test(tls_ver: u16, cipher_type: u16, use_splice: bool, dur_sec:
     rc
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn cmd_ktls_bench(_dur_sec: f64) -> i32 {
+    eprintln!("zx-sec-ctl: kTLS benchmark requires Linux");
+    1
+}
+
+#[cfg(target_os = "linux")]
 pub fn cmd_ktls_bench(dur_sec: f64) -> i32 {
     let mut rc = 0;
     rc |= run_ktls_pair_test(TLS_1_2_VERSION, TLS_CIPHER_AES_GCM_128, false, 0.0);

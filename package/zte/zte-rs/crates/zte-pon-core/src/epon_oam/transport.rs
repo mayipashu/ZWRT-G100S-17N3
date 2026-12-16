@@ -3,23 +3,28 @@
 //! for `epon_oam`.
 
 use crate::epon_oam::ctc::encode_shm_ddm_10b;
-use crate::epon_oam::proto::{
-    oam_periodic_with, oam_process_frame_with, OamTransport, SLOW_PROTO_MAC,
-};
+use crate::epon_oam::proto::{oam_periodic_with, oam_process_frame_with, OamTransport};
+#[cfg(target_os = "linux")]
+use crate::epon_oam::proto::SLOW_PROTO_MAC;
 use crate::pon_shm::{ShmReader, ZTE_PON_SHM_PATH};
+use crate::sys_linux::{last_errno, ENETDOWN, ENOSYS, IFF_UP};
+#[cfg(target_os = "linux")]
 use crate::sys_linux::{
-    ifreq, last_errno, packet_mreq, ENETDOWN, ENOSYS, ENXIO, ETH_P_SLOW, FD_CLOEXEC, F_SETFD,
-    IFF_UP, MSG_DONTWAIT, PACKET_ADD_MEMBERSHIP, PACKET_MR_MULTICAST, SIOCGIFFLAGS, SIOCGIFHWADDR,
-    SIOCGIFINDEX, SOL_PACKET, SO_ERROR,
+    ifreq, packet_mreq, ENXIO, ETH_P_SLOW, FD_CLOEXEC, F_SETFD, MSG_DONTWAIT,
+    PACKET_ADD_MEMBERSHIP, PACKET_MR_MULTICAST, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX,
+    SOL_PACKET, SO_ERROR,
 };
 use crate::types::PonRuntimeState;
 use crate::uci_cfg::read_bosa_ddm_raw;
 use std::fs;
 use std::io::Read;
-use std::os::raw::{c_int, c_void};
+use std::os::raw::c_void;
+#[cfg(target_os = "linux")]
+use std::os::raw::c_int;
+use zte_sys::libc_ffi::{self, EAGAIN, EINTR, EINVAL, ENODEV, EOPNOTSUPP, EWOULDBLOCK};
+#[cfg(target_os = "linux")]
 use zte_sys::libc_ffi::{
-    self, AF_PACKET, EAGAIN, EINTR, EINVAL, ENODEV, EOPNOTSUPP, EWOULDBLOCK, F_GETFL, F_SETFL,
-    O_NONBLOCK, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_RAW, SOL_SOCKET,
+    AF_PACKET, F_GETFL, F_SETFL, O_NONBLOCK, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_RAW, SOL_SOCKET,
 };
 use zte_sys::sysfs;
 use zte_sys::uapi_pon::{

@@ -11,7 +11,7 @@ use std::time::Duration;
 use zte_sys::libc_ffi::close;
 
 use crate::syscall::{
-    sys_prctl_set_name, sys_watchdog_disable, sys_watchdog_keepalive, sys_watchdog_open,
+    sys_watchdog_disable, sys_watchdog_keepalive, sys_watchdog_open,
     sys_watchdog_set_timeout,
 };
 
@@ -85,7 +85,8 @@ impl WatchdogController {
         let handle = thread::Builder::new()
             .name("zwrt-wdt".to_string())
             .spawn(move || {
-                let _ = sys_prctl_set_name("zwrt-wdt");
+                #[cfg(target_os = "linux")]
+                let _ = crate::syscall::sys_prctl_set_name("zwrt-wdt");
                 loop {
                     let guard = match shared_bg.cv_lock.lock() {
                         Ok(g) => g,

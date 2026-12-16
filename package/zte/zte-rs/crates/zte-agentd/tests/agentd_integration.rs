@@ -8,6 +8,9 @@
 //! - Automatic `timerfd`-driven transactional rollback guard
 //! - Real POSIX ustar sysupgrade `.bin` inspection & diagnostic bundle redaction
 
+// The daemon uses Linux epoll, timerfd and signalfd.
+#![cfg(target_os = "linux")]
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::mem::size_of;

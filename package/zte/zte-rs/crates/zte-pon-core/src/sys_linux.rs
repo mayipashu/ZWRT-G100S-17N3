@@ -4,9 +4,12 @@
 
 #![allow(dead_code, non_camel_case_types)]
 
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::io;
-use std::os::raw::{c_char, c_int, c_ulong, c_void};
+use std::os::raw::{c_int, c_ulong};
+#[cfg(target_os = "linux")]
+use std::os::raw::{c_char, c_void};
 use zte_sys::libc_ffi;
 
 // Verified on aarch64 Linux/musl

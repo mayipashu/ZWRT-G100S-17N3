@@ -944,6 +944,7 @@ mod tests {
         assert!(!is_fake_ipv6(Ipv6Addr::new(0x2001, 0x4860, 0, 0, 0, 0, 0, 1)));
     }
 
+    #[cfg(target_os = "linux")] // Starts the epoll server.
     #[test]
     fn full_loopback_udp_dhcp_and_udp_tcp_dns_integration() {
         let report = run_self_test().expect("loopback self-test should succeed");
@@ -959,6 +960,7 @@ mod tests {
         assert!(report.passed);
     }
 
+    #[cfg(target_os = "linux")] // Starts the epoll server.
     #[test]
     fn cli_self_test_leases_and_cache_stats() {
         let mut out = Vec::new();

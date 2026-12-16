@@ -19,10 +19,11 @@ use phases::{
 use supervisor::{
     build_dropbear_args, default_service_specs, resolve_service_order, ServiceTier, Supervisor,
 };
-use syscall::{
-    ensure_boot_path_env, sys_prctl_set_name, sys_prctl_subreaper, LiveSysOps, SignalBus,
-    SimSysOps, SysOps,
-};
+#[cfg(target_os = "linux")]
+use syscall::{ensure_boot_path_env, sys_prctl_set_name, sys_prctl_subreaper};
+#[cfg(any(target_os = "linux", test))]
+use syscall::{LiveSysOps, SignalBus};
+use syscall::{SimSysOps, SysOps};
 use timing::BootTimeline;
 
 pub const BOOT_TIMING_PATH: &str = "/run/zwrt/boot-timing.json";
@@ -244,6 +245,18 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     }
 
+    // Never invoke Linux-specific mount and reboot ABIs on a host OS.
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("zwrt-init: live boot requires Linux");
+        1
+    }
+    #[cfg(target_os = "linux")]
+    run_live(opts)
+}
+
+#[cfg(target_os = "linux")]
+fn run_live(opts: CliOptions) -> i32 {
     // Live PID 1 mode
     let pid = unsafe { zte_sys::libc_ffi::getpid() };
     if pid != 1 && !opts.force_non_pid1 {

@@ -1087,6 +1087,9 @@ const LIBC_FFI_INCLUDES: &str = r#"
 #include <mtd/mtd-abi.h>
 "#;
 
+// These native probes require Linux UAPI and libc headers. The portable C/Rust
+// SeqLock roundtrip below continues to exercise the frozen SHM layout on macOS.
+#[cfg(target_os = "linux")]
 #[test]
 fn uapi_npu_pon_shm_sec_abi_parity() {
     let tmp = make_temp_dir("uapi");
@@ -1117,6 +1120,7 @@ fn uapi_npu_pon_shm_sec_abi_parity() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn libc_ffi_aarch64_linux_abi_parity() {
     let tmp = make_temp_dir("libc");
@@ -1135,6 +1139,67 @@ fn libc_ffi_aarch64_linux_abi_parity() {
     spec.assert_matches(&c_map);
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_host_io_abi_parity() {
+    let tmp = make_temp_dir("darwin");
+    let mut s = ParitySpec::default();
+    macro_rules! check_host_flags {
+        ($($flag:ident),*) => {
+            $(check_i64!(s, stringify!($flag), libc_ffi::$flag);)*
+        };
+    }
+    check_host_flags!(
+        O_CREAT,
+        O_EXCL,
+        O_TRUNC,
+        O_APPEND,
+        O_CLOEXEC,
+        O_NONBLOCK,
+        CLOCK_MONOTONIC,
+        SOL_SOCKET,
+        SO_SNDTIMEO,
+        SO_RCVTIMEO,
+        EAGAIN,
+        EWOULDBLOCK
+    );
+    check_struct!(
+        s,
+        libc_ffi::sockaddr_un,
+        "struct sockaddr_un",
+        [sun_len, sun_family, sun_path]
+    );
+    let src_path = tmp.join("host_io.c");
+    fs::write(
+        &src_path,
+        format!(
+            r#"
+#include <stddef.h>
+#include <stdio.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <time.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+int main(void) {{
+{}
+    return 0;
+}}
+"#,
+            s.emit_c_prints()
+        ),
+    )
+    .unwrap();
+    s.assert_matches(&compile_and_run_c(
+        "cc",
+        &src_path,
+        &tmp.join("host_io"),
+        &[],
+    ));
+    fs::remove_dir_all(tmp).unwrap();
 }
 
 #[test]

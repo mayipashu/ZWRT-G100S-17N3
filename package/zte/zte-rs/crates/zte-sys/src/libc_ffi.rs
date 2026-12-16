@@ -68,12 +68,12 @@ pub const fn iowr<T>(ty: u8, nr: u8) -> c_ulong {
 pub const O_RDONLY: c_int = 0;
 pub const O_WRONLY: c_int = 1;
 pub const O_RDWR: c_int = 2;
-pub const O_CREAT: c_int = 0o100;
-pub const O_EXCL: c_int = 0o200;
-pub const O_TRUNC: c_int = 0o1000;
-pub const O_APPEND: c_int = 0o2000;
-pub const O_NONBLOCK: c_int = 0o4000;
-pub const O_CLOEXEC: c_int = 0o2000000;
+pub const O_CREAT: c_int = if cfg!(target_os = "macos") { 0x200 } else { 0o100 };
+pub const O_EXCL: c_int = if cfg!(target_os = "macos") { 0x800 } else { 0o200 };
+pub const O_TRUNC: c_int = if cfg!(target_os = "macos") { 0x400 } else { 0o1000 };
+pub const O_APPEND: c_int = if cfg!(target_os = "macos") { 8 } else { 0o2000 };
+pub const O_NONBLOCK: c_int = if cfg!(target_os = "macos") { 4 } else { 0o4000 };
+pub const O_CLOEXEC: c_int = if cfg!(target_os = "macos") { 0x0100_0000 } else { 0o2000000 };
 
 // mmap flags
 pub const PROT_NONE: c_int = 0;
@@ -94,7 +94,7 @@ pub const PRIO_PROCESS: c_int = 0;
 
 // clocks
 pub const CLOCK_REALTIME: c_int = 0;
-pub const CLOCK_MONOTONIC: c_int = 1;
+pub const CLOCK_MONOTONIC: c_int = if cfg!(target_os = "macos") { 6 } else { 1 };
 
 // signals
 pub const SIGHUP: c_int = 1;
@@ -125,15 +125,15 @@ pub const IPPROTO_IPV6: c_int = 41;
 pub const IPPROTO_ICMPV6: c_int = 58;
 pub const IPPROTO_RAW: c_int = 255;
 
-pub const SOL_SOCKET: c_int = 1;
+pub const SOL_SOCKET: c_int = if cfg!(target_os = "macos") { 0xffff } else { 1 };
 pub const SO_REUSEADDR: c_int = 2;
 pub const SO_BROADCAST: c_int = 6;
 pub const SO_SNDBUF: c_int = 7;
 pub const SO_RCVBUF: c_int = 8;
 pub const SO_KEEPALIVE: c_int = 9;
 pub const SO_REUSEPORT: c_int = 15;
-pub const SO_RCVTIMEO: c_int = 20;
-pub const SO_SNDTIMEO: c_int = 21;
+pub const SO_RCVTIMEO: c_int = if cfg!(target_os = "macos") { 0x1006 } else { 20 };
+pub const SO_SNDTIMEO: c_int = if cfg!(target_os = "macos") { 0x1005 } else { 21 };
 pub const SO_BINDTODEVICE: c_int = 25;
 
 pub const IP_TOS: c_int = 1;
@@ -207,8 +207,8 @@ pub const MEMGETBADBLOCK: c_ulong = iow::<i64>(b'M', 11);
 // errno constants
 pub const EINTR: c_int = 4;
 pub const EIO: c_int = 5;
-pub const EAGAIN: c_int = 11;
-pub const EWOULDBLOCK: c_int = 11;
+pub const EAGAIN: c_int = if cfg!(target_os = "macos") { 35 } else { 11 };
+pub const EWOULDBLOCK: c_int = if cfg!(target_os = "macos") { 35 } else { 11 };
 pub const ENOMEM: c_int = 12;
 pub const EACCES: c_int = 13;
 pub const EBUSY: c_int = 16;
@@ -314,15 +314,24 @@ pub struct sockaddr_in6 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct sockaddr_un {
+    #[cfg(target_os = "macos")]
+    pub sun_len: u8,
+    #[cfg(target_os = "macos")]
+    pub sun_family: u8,
+    #[cfg(not(target_os = "macos"))]
     pub sun_family: sa_family_t,
-    pub sun_path: [u8; 108],
+    pub sun_path: [u8; UNIX_PATH_MAX],
 }
+
+const UNIX_PATH_MAX: usize = if cfg!(target_os = "macos") { 104 } else { 108 };
 
 impl Default for sockaddr_un {
     fn default() -> Self {
         Self {
-            sun_family: AF_UNIX as u16,
-            sun_path: [0; 108],
+            #[cfg(target_os = "macos")]
+            sun_len: std::mem::size_of::<Self>() as u8,
+            sun_family: AF_UNIX as _,
+            sun_path: [0; UNIX_PATH_MAX],
         }
     }
 }

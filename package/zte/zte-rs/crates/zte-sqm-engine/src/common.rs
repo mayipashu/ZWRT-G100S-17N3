@@ -4,10 +4,13 @@
 
 #![allow(dead_code)]
 
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+use std::os::raw::{c_char, c_int, c_long, c_ulong};
+#[cfg(target_os = "linux")]
+use std::os::raw::{c_uint, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{compiler_fence, Ordering};
 use zte_sys::libc_ffi;
