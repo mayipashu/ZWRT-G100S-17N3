@@ -53,7 +53,7 @@ emit_json_escaped_str() {
 }
 
 is_valid_json_object() {
-	printf '%s' "$1" | LC_ALL=C awk '
+	printf '%s' "$1" | LC_ALL=C awk -v public_json="${2:-0}" '
 		function skip_ws(    c) {
 			while (pos <= len) {
 				c = substr(s, pos, 1)
@@ -142,7 +142,7 @@ is_valid_json_object() {
 				skip_ws()
 			}
 		}
-		function parse_object(depth,    c) {
+		function parse_object(depth,    c, start, key) {
 			if (depth > 64 || pos > len || substr(s, pos, 1) != "{") return 0
 			pos++
 			skip_ws()
@@ -151,7 +151,14 @@ is_valid_json_object() {
 				return 1
 			}
 			while (1) {
+				start = pos
 				if (!parse_string()) return 0
+				# The daemon emits fixed unescaped names. Never forward a credential
+				# from an unexpected status/snapshot, including nested ONU objects.
+				if (public_json) {
+					key = substr(s, start + 1, pos - start - 2)
+					if (key == "loid_password" || index(key, bs)) return 0
+				}
 				skip_ws()
 				if (pos > len || substr(s, pos, 1) != ":") return 0
 				pos++
@@ -211,7 +218,7 @@ is_valid_json_object() {
 json_extract_scalar() {
 	local input="$1"
 	local key="$2"
-	local raw nl
+	local raw nl kind="${3:-}"
 
 	[ -n "$input" ] || return 0
 	nl='
@@ -219,7 +226,7 @@ json_extract_scalar() {
 	case "$key" in
 	*[!A-Za-z0-9_]*) ;;
 	*)
-		if command -v jsonfilter >/dev/null 2>&1; then
+		if [ -z "$kind" ] && command -v jsonfilter >/dev/null 2>&1; then
 			raw="$(printf '%s' "$input" | jsonfilter -e "@.${key}" 2>/dev/null; printf 'x')"
 			raw="${raw%x}"
 			raw="${raw%"$nl"}"
@@ -229,7 +236,7 @@ json_extract_scalar() {
 		;;
 	esac
 
-	printf '%s' "$input" | LC_ALL=C awk -v target="$key" '
+	printf '%s' "$input" | LC_ALL=C awk -v target="$key" -v kind="$kind" '
 		function skip_ws(    c) {
 			while (pos <= len) {
 				c = substr(s, pos, 1)
@@ -237,7 +244,7 @@ json_extract_scalar() {
 				pos++
 			}
 		}
-		function read_string(    c, out, i) {
+		function read_string(    c, out, i, code) {
 			if (pos > len || substr(s, pos, 1) != dq) { ok = 0; return "" }
 			pos++
 			out = ""
@@ -259,11 +266,14 @@ json_extract_scalar() {
 					else if (c == "f") { out = out "\f"; pos++ }
 					else if (c == "u") {
 						pos++
+						code = 0
 						for (i = 0; i < 4; i++) {
 							if (pos > len || index(hex, substr(s, pos, 1)) == 0) { ok = 0; return "" }
+							code = code * 16 + index(hex, tolower(substr(s, pos, 1))) - 1
 							pos++
 						}
-						out = out "?"
+						if (kind && (code < 32 || code > 126)) { ok = 0; return "" }
+						out = out (code >= 32 && code <= 126 ? sprintf("%c", code) : "?")
 					} else { ok = 0; return "" }
 				} else if (index(ctrl, c) > 0) {
 					ok = 0; return ""
@@ -371,6 +381,8 @@ json_extract_scalar() {
 				skip_ws()
 				if (k == target) {
 					c = substr(s, pos, 1)
+					if (kind && (found || (kind == "string" && c != dq) ||
+					    (kind == "flag" && c != "0" && c != "1"))) exit 1
 					if (c == dq) {
 						result = read_string()
 						found = 1
@@ -399,7 +411,9 @@ json_extract_scalar() {
 				pos++
 				skip_ws()
 			}
-			if (ok && found) printf "%s", result
+			if (kind && (!ok || result ~ /[^ -~]/)) exit 1
+			# Prefix present fields to distinguish an explicit empty string from omission.
+			if (ok && found) printf "%s%s", (kind ? "+" : ""), result
 		}
 	'
 }
@@ -591,6 +605,107 @@ olt_enabled_valid() {
 	esac
 }
 
+# Read an optional auth field without collapsing trailing newlines or whitespace.
+# The strict JSON reader prefixes a supplied field with "+" and rejects bad types.
+olt_auth_field() {
+	local field="$1" default="$2" value nl='
+'
+	case "$3" in +*) printf '%s' "${3#+}"; return 0 ;; esac
+	value="$("$UCI_BIN" -q get "zwrt-olt.main.$field" 2>/dev/null && printf x)" || [ "$?" = 1 ] || return 1
+	value="${value%x}"
+	value="${value%"$nl"}"
+	case "$value" in *[![:print:]]*) return 1 ;; esac
+	printf '%s' "${value:-$default}"
+}
+
+# The read path only needs presence, never the stored password. Keep the value
+# inside the pipe, including when a caller asks the shell to trace execution.
+olt_auth_config() {
+	local LC_ALL=C
+	auth_mode="$(olt_auth_field auth_mode legacy "$auth_mode")" || return 1
+	auth_me="$(olt_auth_field auth_me auto "$auth_me")" || return 1
+	auth_profile="$(olt_auth_field auth_profile ct_fttr "$auth_profile")" || return 1
+	loid="$(olt_auth_field loid '' "$loid")" || return 1
+	case "$auth_mode" in legacy|loid|loid_pw|accept_any) ;; *) return 1 ;; esac
+	case "$auth_me" in auto|ctc_65530|itu_256) ;; *) return 1 ;; esac
+	case "$auth_profile" in ct_fttr|custom) ;; *) return 1 ;; esac
+	case "$loid" in *[![:print:]]*) return 1 ;; esac
+	[ "${#loid}" -le 24 ] || return 1
+	loid_password_set=false
+	if "$UCI_BIN" -q get zwrt-olt.main.loid_password 2>/dev/null |
+		LC_ALL=C awk 'END { exit !(NR == 1 && length($0) > 0 && length($0) <= 12 && $0 !~ /[^ -~]/) }'; then
+		loid_password_set=true
+	fi
+}
+
+olt_validate_auth_request() {
+	auth_mode="$(json_extract_scalar "$input" auth_mode string)" || return 1
+	auth_me="$(json_extract_scalar "$input" auth_me string)" || return 1
+	auth_profile="$(json_extract_scalar "$input" auth_profile string)" || return 1
+	loid="$(json_extract_scalar "$input" loid string)" || return 1
+	loid_password="$(json_extract_scalar "$input" loid_password string)" || return 1
+	clear_password="$(json_extract_scalar "$input" clear_loid_password flag)" || return 1
+	# A plain stop must work even if the stored auth policy is damaged.
+	# Older callers also never overwrite a policy they did not submit.
+	if [ -z "$auth_mode$auth_me$auth_profile$loid$loid_password$clear_password" ]; then
+		save_auth=0
+		[ "$enabled" = 0 ] && return 0
+	fi
+	olt_auth_config || return 1
+	loid_password="${loid_password#+}"
+	[ "${#loid_password}" -le 12 ] || return 1
+	case "$clear_password" in
+	''|+0) clear_password=0 ;;
+	+1) [ -z "$loid_password" ] || return 1; clear_password=1 ;;
+	*) return 1 ;;
+	esac
+	case "$mode:$auth_mode" in epon-*:legacy) ;; epon-*:*) return 1 ;; esac
+	case "$auth_profile:$auth_mode" in
+	custom:loid|custom:loid_pw) [ -n "$loid" ] || return 1 ;;
+	esac
+	if [ "$auth_profile:$auth_mode" = custom:loid_pw ]; then
+		[ "$clear_password" = 0 ] && { [ -n "$loid_password" ] || [ "$loid_password_set" = true ]; } || return 1
+	fi
+}
+
+olt_save_config() (
+	local escaped
+	umask 077
+	if [ "$UCI_BIN" = uci ] && [ ! -f "$ZWRT_OLT_CONFIG_FILE" ]; then
+		: > "$ZWRT_OLT_CONFIG_FILE" || return 1
+	fi
+	if [ -f "$ZWRT_OLT_CONFIG_FILE" ]; then
+		chmod 0600 "$ZWRT_OLT_CONFIG_FILE" || return 1
+	fi
+	"$UCI_BIN" set zwrt-olt.main='olt' &&
+	"$UCI_BIN" set zwrt-olt.main.enabled="$enabled" &&
+	"$UCI_BIN" set zwrt-olt.main.mode="$mode" &&
+	"$UCI_BIN" set zwrt-olt.main.policy_mode="$policy_mode" || return 1
+	if [ "$save_auth" = 0 ]; then
+		"$UCI_BIN" commit zwrt-olt
+		return $?
+	fi
+	"$UCI_BIN" set zwrt-olt.main.auth_mode="$auth_mode" &&
+	"$UCI_BIN" set zwrt-olt.main.auth_me="$auth_me" &&
+	"$UCI_BIN" set zwrt-olt.main.auth_profile="$auth_profile" || return 1
+	if [ -n "$loid" ]; then
+		"$UCI_BIN" set zwrt-olt.main.loid="$loid" || return 1
+	elif [ -n "$("$UCI_BIN" -q get zwrt-olt.main.loid)" ]; then
+		"$UCI_BIN" delete zwrt-olt.main.loid || return 1
+	fi
+	if [ -n "$loid_password" ]; then
+		# Quote like UCI export. The shell builtin feeds stdin; no secret in
+		# process arguments, environment, temporary scripts or diagnostics.
+		escaped="$(printf '%s\n' "$loid_password" | sed "s/'/'\\\\''/g")" || return 1
+		printf "set zwrt-olt.main.loid_password='%s'\n" "$escaped" |
+			"$UCI_BIN" -q batch || return 1
+		[ "$("$UCI_BIN" -q get zwrt-olt.main.loid_password)" = "$loid_password" ] || return 1
+	elif [ "$clear_password" = 1 ] && [ "$loid_password_set" = true ]; then
+		"$UCI_BIN" delete zwrt-olt.main.loid_password || return 1
+	fi
+	"$UCI_BIN" commit zwrt-olt
+)
+
 olt_is_running() {
 	if [ -x "$ZWRT_OLT_INIT" ] && "$ZWRT_OLT_INIT" running >/dev/null 2>&1; then
 		return 0
@@ -630,7 +745,7 @@ olt_read_fault_error() {
 	local raw failed_flag msg
 	[ -r "$ZWRT_OLT_FAULT_FILE" ] || return 1
 	raw="$(cat "$ZWRT_OLT_FAULT_FILE" 2>/dev/null || true)"
-	[ -n "$raw" ] && is_valid_json_object "$raw" || return 1
+	[ -n "$raw" ] && is_valid_json_object "$raw" 1 || return 1
 	failed_flag="$(json_extract_scalar "$raw" failed)"
 	[ "$failed_flag" = "true" ] || return 1
 	msg="$(json_extract_scalar "$raw" error)"
@@ -680,6 +795,8 @@ olt_snapshot_runtime_state() {
 }
 
 olt_handle_overview() {
+	set +x
+	local auth_mode="" auth_me="" auth_profile="" loid="" loid_password_set
 	local enabled raw_mode raw_policy mode policy
 	local sysfs_present iso_raw iso_val stats_raw tx_drops rx_drops total_drops
 	local running init_avail bin_avail source service_state snap_raw diag_raw status_raw
@@ -692,6 +809,12 @@ olt_handle_overview() {
 	if olt_mode_valid "$raw_mode"; then mode="$raw_mode"; else mode="gpon"; fi
 	raw_policy="$("$UCI_BIN" -q get zwrt-olt.main.policy_mode 2>/dev/null || echo transparent)"
 	if olt_policy_valid "$raw_policy"; then policy="$raw_policy"; else policy="transparent"; fi
+
+	if ! olt_auth_config; then
+		printf '{"ok":false,"service_state":"unknown","config":{"enabled":%s,"mode":"%s","policy_mode":"%s","auth_mode":"invalid"},"error":"请检查下联光口认证配置"}\n' \
+			"$enabled" "$mode" "$policy"
+		return 0
+	fi
 
 	sysfs_present="false"
 	iso_val="null"
@@ -738,7 +861,7 @@ olt_handle_overview() {
 		owner_present=true
 		if [ -r "$ZWRT_OLT_STATE_FILE" ]; then
 			snap_raw="$(cat "$ZWRT_OLT_STATE_FILE" 2>/dev/null || true)"
-			if [ -n "$snap_raw" ] && is_valid_json_object "$snap_raw"; then
+			if [ -n "$snap_raw" ] && is_valid_json_object "$snap_raw" 1; then
 				service_state="$(olt_snapshot_runtime_state "$snap_raw")"
 				if [ "$service_state" = "running" ]; then
 					source="snapshot"
@@ -776,7 +899,7 @@ olt_handle_overview() {
 			trap 'rm -rf "$tmpdir"' EXIT INT TERM
 			if "$ZWRT_OLT_BIN" --mode "$mode" status </dev/null >"$tmpdir/status.out" 2>"$tmpdir/status.err"; then
 				status_raw="$(cat "$tmpdir/status.out" 2>/dev/null || true)"
-				if [ -n "$status_raw" ] && is_valid_json_object "$status_raw"; then
+				if [ -n "$status_raw" ] && is_valid_json_object "$status_raw" 1; then
 					source="on-demand"
 					extracted_diag="$(json_extract_object "$status_raw" '光模块')"
 					if [ -n "$extracted_diag" ] && is_valid_json_object "$extracted_diag"; then
@@ -797,7 +920,9 @@ olt_handle_overview() {
 
 	printf '{"ok":true,"running":%s,"service_state":"%s","init_available":%s,"source":"%s","binary_available":%s,' \
 		"$running" "$service_state" "$init_avail" "$source" "$bin_avail"
-	printf '"config":{"enabled":%s,"mode":"%s","policy_mode":"%s"},' "$enabled" "$mode" "$policy"
+	printf '"config":{"enabled":%s,"mode":"%s","policy_mode":"%s",' "$enabled" "$mode" "$policy"
+	printf '"auth_mode":"%s","auth_me":"%s","auth_profile":"%s","loid":"%s","loid_password_set":%s},' \
+		"$auth_mode" "$auth_me" "$auth_profile" "$(emit_json_escaped_str "$loid")" "$loid_password_set"
 	printf '"sysfs":{"present":%s,"client_isolate":%s,"isolate_drops":%s,"tx_drops":%s,"rx_drops":%s,"isolate_stats_raw":"%s"},' \
 		"$sysfs_present" "$iso_val" "$total_drops" "$tx_drops" "$rx_drops" "$(emit_json_escaped_str "$stats_raw")"
 	printf '"snapshot":%s,"diag":%s,"status":%s,"fault_error":"%s","error":"%s"}\n' \
@@ -805,6 +930,8 @@ olt_handle_overview() {
 }
 
 olt_handle_apply() {
+	set +x
+	local auth_mode auth_me auth_profile loid loid_password_set loid_password clear_password save_auth=1
 	local input enabled mode policy_mode iso_val sysfs_applied laser_off_called
 	local init_rc stop_rc laser_off_rc still_running service_state runtime_verified
 	local snap_raw snap_state err_msg iso_now state_dir oem_active=false
@@ -835,6 +962,11 @@ olt_handle_apply() {
 		return 0
 	fi
 
+	if ! olt_validate_auth_request; then
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"请检查下联认证方式、逻辑标识和密码。EPON 仅支持原有接入方式。"}\n'
+		return 0
+	fi
+
 	if oem_olt_running; then
 		if [ "$enabled" = 1 ]; then
 			printf '{"ok":false,"config_saved":false,"service_state":"failed","runtime_verified":false,"error":"下联光口正由原厂服务使用，无法启动"}\n'
@@ -844,19 +976,12 @@ olt_handle_apply() {
 		oem_active=true
 	fi
 
-	if [ "$UCI_BIN" = "uci" ] && [ ! -f "$ZWRT_OLT_CONFIG_FILE" ] && [ -w "$(dirname "$ZWRT_OLT_CONFIG_FILE")" ]; then
-		: > "$ZWRT_OLT_CONFIG_FILE" 2>/dev/null || true
-	fi
-
-	if ! "$UCI_BIN" set zwrt-olt.main='olt' >/dev/null 2>&1 || \
-	   ! "$UCI_BIN" set zwrt-olt.main.enabled="$enabled" >/dev/null 2>&1 || \
-	   ! "$UCI_BIN" set zwrt-olt.main.mode="$mode" >/dev/null 2>&1 || \
-	   ! "$UCI_BIN" set zwrt-olt.main.policy_mode="$policy_mode" >/dev/null 2>&1 || \
-	   ! "$UCI_BIN" commit zwrt-olt >/dev/null 2>&1; then
+	if ! olt_save_config >/dev/null 2>&1; then
 		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"写入下联光口配置失败"}\n'
 		return 0
 	fi
 
+	unset input loid_password
 	iso_val="0"
 	[ "$policy_mode" = "surveillance" ] && iso_val="1"
 	sysfs_applied="false"
@@ -925,7 +1050,7 @@ olt_handle_apply() {
 		runtime_verified="false"
 		if [ -r "$ZWRT_OLT_STATE_FILE" ]; then
 			snap_raw="$(cat "$ZWRT_OLT_STATE_FILE" 2>/dev/null || true)"
-			if [ -n "$snap_raw" ] && is_valid_json_object "$snap_raw"; then
+			if [ -n "$snap_raw" ] && is_valid_json_object "$snap_raw" 1; then
 				snap_state="$(olt_snapshot_runtime_state "$snap_raw")"
 				if [ "$snap_state" = "failed" ]; then
 					err_msg="$(json_extract_scalar "$(json_extract_object "$snap_raw" status)" '故障原因')"
@@ -1016,7 +1141,7 @@ olt_handle_discover() {
 		return 0
 	fi
 	snap_raw="$(cat "$ZWRT_OLT_STATE_FILE" 2>/dev/null || true)"
-	if [ -z "$snap_raw" ] || ! is_valid_json_object "$snap_raw"; then
+	if [ -z "$snap_raw" ] || ! is_valid_json_object "$snap_raw" 1; then
 		printf '{"ok":false,"mode":"%s","error":"下联光口运行快照未就绪，拒绝离线扫描"}\n' "$mode"
 		return 0
 	fi
@@ -1124,7 +1249,8 @@ list)
 	"unbind_bridge": { "payload": "string" },
 	"cleanup_download": { "path": "string" },
 	"olt_overview": {},
-	"olt_apply": { "enabled": 0, "mode": "string", "policy_mode": "string" },
+	"olt_apply": { "enabled": 0, "mode": "string", "policy_mode": "string", "auth_mode": "string", "auth_me": "string", "auth_profile": "string", "loid": "string", "loid_password": "string", "clear_loid_password": 0 },
+	"olt_set": { "enabled": 0, "mode": "string", "policy_mode": "string", "auth_mode": "string", "auth_me": "string", "auth_profile": "string", "loid": "string", "loid_password": "string", "clear_loid_password": 0 },
 	"olt_discover": { "mode": "string" }
 }
 EOF
@@ -1153,7 +1279,7 @@ call)
 	bind_bridge)       run_bind_cmd bind-bridge ;;
 	unbind_bridge)     run_bind_cmd unbind-bridge ;;
 	olt_overview)      olt_handle_overview ;;
-	olt_apply)         olt_handle_apply ;;
+	olt_apply|olt_set) olt_handle_apply ;;
 	olt_discover)      olt_handle_discover ;;
 	cleanup_download)
 		input="$(cat)"

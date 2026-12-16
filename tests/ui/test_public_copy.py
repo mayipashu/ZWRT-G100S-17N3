@@ -142,7 +142,7 @@ class PublicCopy(unittest.TestCase):
         self.assertNotIn("*", acl_raw, "ACL must never grant wildcard permissions")
         acl = json.loads(acl_raw)["luci-app-zte-pon"]
         self.assertEqual(acl["read"]["ubus"].get("luci.zte-pon"), ["olt_overview"])
-        self.assertEqual(acl["write"]["ubus"].get("luci.zte-pon"), ["olt_apply", "olt_discover"])
+        self.assertEqual(acl["write"]["ubus"].get("luci.zte-pon"), ["olt_apply", "olt_set", "olt_discover"])
 
         # Zero resident process defaults in UCI config, init script, and Makefile
         uci_cfg = (pon_app / "root/etc/config/zwrt-olt").read_text()

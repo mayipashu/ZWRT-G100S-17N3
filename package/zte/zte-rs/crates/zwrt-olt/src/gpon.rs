@@ -841,7 +841,8 @@ impl PonMacHal for GponMacHal {
             } else {
                 Some(onu_id as u16)
             },
-            raw_status: f3,
+            // Bits 31:24 are the received CRC, not the HAL LOS/Dying Gasp flags.
+            raw_status: f3 & 0x00ff_ffff,
         };
         Ok(Some((
             ControlMsg::GponPloam {

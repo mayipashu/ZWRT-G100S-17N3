@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::auth::{AuthMode, AuthPolicy};
 use crate::bus::{read_fttr_sysfs_status, LaserSafetyGuard, Zx279201Bus};
 use crate::gpon::{
     GPON_BROADCAST_GEM_ID, GPON_EXT_BURST_T3_OPER, GPON_EXT_BURST_T3_SYNC, GPON_MULTICAST_GEM_ID,
@@ -29,7 +30,8 @@ use crate::hal::{
     RangingMeta, Result,
 };
 use crate::omci::{
-    AniGOpticalDiag, OmciFormat, OmciMaster, OmciTransport, ProvisionReport, UniKind, VlanTagMode,
+    AniGOpticalDiag, LoidMe, OmciFormat, OmciMaster, OmciTransport, ProvisionReport, UniKind,
+    VlanTagMode,
 };
 use crate::policy::{
     AlarmRecord, BusinessMode, MonitoringPolicy, OnuResourcePlan, OpticalHealthLevel, PolicyConfig,
@@ -169,7 +171,8 @@ pub mod ploam {
     // Upstream PLOAMu
     pub const US_SERIAL_NUMBER_ONU: u8 = 0x01;
     pub const US_XGPON_REGISTRATION: u8 = 0x02;
-    pub const US_DYING_GASP: u8 = 0x04;
+    pub const US_DYING_GASP: u8 = crate::gpon::ploamu::DYING_GASP;
+    pub const US_NO_MESSAGE: u8 = crate::gpon::ploamu::NO_MESSAGE;
     pub const US_ACK: u8 = 0x09;
     pub const US_XGPON_DYING_GASP: u8 = 0x12;
 
@@ -226,6 +229,9 @@ pub struct OnuRecord {
     pub vendor_oui: String,
     pub epon_mac: Option<[u8; 6]>,
     pub state: OnuState,
+    pub auth_status: u8,
+    pub auth_me: Option<LoidMe>,
+    pub loid: String,
     pub plan: OnuResourcePlan,
     pub rtt_bits: u32,
     pub eqd: u32,
@@ -236,6 +242,25 @@ pub struct OnuRecord {
     pub ctc_vlan_applied: bool,
     pub last_seen_secs: u64,
     pub provision_steps: Vec<String>,
+}
+
+impl OnuRecord {
+    fn carries_data(&self) -> bool {
+        matches!(
+            self.state,
+            OnuState::Active | OnuState::Authenticated | OnuState::OmciProvisioned
+        )
+    }
+
+    fn clear_session(&mut self) {
+        self.auth_me = None;
+        self.auth_status = 0;
+        self.loid.clear();
+        self.tcont_instance = None;
+        self.bridged_unis.clear();
+        self.unlocked_unis.clear();
+        self.provision_steps.clear();
+    }
 }
 
 /// 单轮编排周期执行摘要。
@@ -253,6 +278,7 @@ pub struct TickSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServeOptions {
     pub state_file: PathBuf,
+    pub auth_config: Option<PathBuf>,
     pub policy_mode: BusinessMode,
     pub isolate_override: Option<bool>,
     pub enable_laser: bool,
@@ -262,6 +288,7 @@ impl Default for ServeOptions {
     fn default() -> Self {
         Self {
             state_file: PathBuf::from(DEFAULT_SERVE_STATE_FILE),
+            auth_config: None,
             policy_mode: BusinessMode::TransparentBridge,
             isolate_override: None,
             enable_laser: false,
@@ -298,6 +325,15 @@ pub enum CliCommand {
 
 /// 解析 CLI 子命令（`status` / `diag` / `laser-off` / `serve` / `onus` / `discover` / `mode` / `policy` / `alarms` / `isolate`）。
 pub fn parse_cli_command(args: &[&str]) -> Result<CliCommand> {
+    // Reject unsupported credential options without echoing their contents.
+    if args
+        .iter()
+        .any(|v| v.starts_with("--loid-password") || v.starts_with("--loid_password"))
+    {
+        return Err(OltError::InvalidArg(
+            "请通过受保护的认证文件配置下联凭据".into(),
+        ));
+    }
     if args.is_empty() {
         return Ok(CliCommand::Status);
     }
@@ -310,6 +346,14 @@ pub fn parse_cli_command(args: &[&str]) -> Result<CliCommand> {
             let mut idx = 1usize;
             while idx < args.len() {
                 match args[idx] {
+                    "--auth-config" => {
+                        let path = args.get(idx + 1).filter(|s| !s.is_empty() && !s.starts_with("--"));
+                        if opts.auth_config.is_some() || path.is_none() {
+                            return Err(OltError::InvalidArg("请指定一个认证文件路径".into()));
+                        }
+                        opts.auth_config = path.map(PathBuf::from);
+                        idx += 2;
+                    }
                     "--state-file" => {
                         let raw = args.get(idx + 1).ok_or_else(|| {
                             OltError::InvalidArg("参数 --state-file 缺少路径".to_string())
@@ -345,11 +389,10 @@ pub fn parse_cli_command(args: &[&str]) -> Result<CliCommand> {
                         opts.enable_laser = true;
                         idx += 1;
                     }
-                    other => {
-                        return Err(OltError::InvalidArg(format!(
-                            "serve 子命令不支持参数 '{}'，可选: --state-file, --policy, --isolate, --enable-laser",
-                            other
-                        )));
+                    _ => {
+                        return Err(OltError::InvalidArg(
+                            "serve 可选参数：--state-file, --auth-config, --policy, --isolate, --enable-laser".into(),
+                        ));
                     }
                 }
             }
@@ -467,6 +510,8 @@ pub struct OltEngine {
     hal: Box<dyn PonMacHal>,
     omci_transport: Box<dyn OmciTransport>,
     omci_master: OmciMaster,
+    auth: AuthPolicy,
+    auth_snapshot_file: Option<PathBuf>,
     policy: MonitoringPolicy,
     spi_bus: Option<Arc<dyn Zx279201Bus>>,
     safety_guard: Option<LaserSafetyGuard>,
@@ -499,6 +544,8 @@ impl OltEngine {
             hal,
             omci_transport,
             omci_master: OmciMaster::new(),
+            auth: AuthPolicy::default(),
+            auth_snapshot_file: None,
             policy,
             spi_bus: None,
             safety_guard: None,
@@ -741,6 +788,9 @@ impl OltEngine {
         self.initialized = false;
         self.fault_state = None;
 
+        if self.auth.enabled() && self.family().is_epon() {
+            return Err(OltError::InvalidArg("EPON 不支持下联 OMCI 认证".into()));
+        }
         if enable_laser {
             if self.spi_bus.is_none() {
                 return Err(OltError::SafetyInterlock(
@@ -785,6 +835,24 @@ impl OltEngine {
 
         self.hal.init_link(self.pon_port)?;
         self.policy.apply_isolation_sysfs()?;
+        if self.auth.enabled() {
+            // A previous supervisor may have exited with active subscriber
+            // tables. Scrub only the data slots this MAC can allocate, while
+            // TX is still disabled; never perform SPI cleanup after shutdown.
+            self.onus.clear();
+            self.serial_index.clear();
+            self.next_onu_id = 1;
+            self.refresh_bwmap_and_gems()?;
+            let family = self.family();
+            let last = if family.is_gpon() {
+                crate::gpon::GPON_MAX_ONU_ID
+            } else {
+                crate::xgpon::XGPON_MAX_ONU_ID
+            };
+            for id in 1..=last {
+                self.block_subscriber(id, self.policy.plan_onu_resources(family, id)?)?;
+            }
+        }
 
         if enable_laser {
             let guard = self.safety_guard.as_ref().expect("safety_guard checked");
@@ -866,6 +934,12 @@ impl OltEngine {
 
         self.laser_enabled = false;
         self.initialized = false;
+        self.auth_snapshot_file = None;
+        if self.auth.enabled() {
+            self.onus.clear();
+            self.serial_index.clear();
+            self.next_onu_id = 1;
+        }
         if let Err(e) = self.policy.sync_active_gems(&[]) {
             first_err.get_or_insert(e);
         }
@@ -876,6 +950,20 @@ impl OltEngine {
         } else {
             Ok(())
         }
+    }
+
+    fn load_serve_auth(&mut self, opts: &ServeOptions) -> Result<()> {
+        let policy = match opts.auth_config.as_deref() {
+            Some(path) => AuthPolicy::load(path)?,
+            None => AuthPolicy::default(),
+        };
+        if self.initialized && (policy.enabled() || self.auth.enabled()) {
+            return Err(OltError::InvalidArg(
+                "切换认证策略前请先停止下联服务".into(),
+            ));
+        }
+        self.auth = policy;
+        Ok(())
     }
 
     /// Advances one service/ranging cycle (150 ms fast ranging during O2-O4, strictly read-only
@@ -1054,9 +1142,11 @@ impl OltEngine {
         if let Some(iso) = opts.isolate_override {
             cfg.client_isolate = iso;
         }
+        // Auth changes use a supervised restart, never replace credentials
+        // underneath an active data plane.
         let startup = self
-            .policy
-            .set_config(cfg)
+            .load_serve_auth(opts)
+            .and_then(|_| self.policy.set_config(cfg))
             .map_err(|e| crate::with_shutdown_error(e, self.stop()))
             .and_then(|_| self.start(opts.enable_laser));
         if let Err(e) = startup {
@@ -1065,6 +1155,7 @@ impl OltEngine {
             return Err(e);
         }
 
+        self.auth_snapshot_file = self.auth.enabled().then(|| opts.state_file.clone());
         let mut loop_res: Result<()> = Ok(());
         let mut steps = 0usize;
         while !stop_flag.load(Ordering::SeqCst) {
@@ -1203,7 +1294,7 @@ impl OltEngine {
         let targets: Vec<(u16, String, u16)> = self
             .onus
             .values()
-            .filter(|o| matches!(o.state, OnuState::Active | OnuState::OmciProvisioned))
+            .filter(|o| o.carries_data())
             .map(|o| (o.onu_id, o.serial_str.clone(), o.ani_g_instance))
             .collect();
 
@@ -1284,7 +1375,7 @@ impl OltEngine {
             let new_plan = self.policy.plan_onu_resources(family, onu_id)?;
             let should_reprovision = if let Some(rec) = self.onus.get_mut(&onu_id) {
                 rec.plan = new_plan;
-                matches!(rec.state, OnuState::Active | OnuState::OmciProvisioned)
+                rec.carries_data()
             } else {
                 false
             };
@@ -1520,6 +1611,17 @@ impl OltEngine {
             j.kv_str("序列号", &onu.serial_str);
             j.kv_str("厂商识别码", &onu.vendor_oui);
             j.kv_str("状态", onu_state_label_zh(&onu.state));
+            let auth_state = match onu.state {
+                _ if !self.auth.enabled() => "legacy",
+                OnuState::AuthPending => "pending",
+                OnuState::Rejected => "rejected",
+                OnuState::Authenticated | OnuState::OmciProvisioned => "authenticated",
+                _ => "none",
+            };
+            j.kv_str("auth_state", auth_state);
+            j.kv_u64("auth_status", u64::from(onu.auth_status));
+            j.kv_str("auth_me", onu.auth_me.map_or("none", LoidMe::as_str));
+            j.kv_str("loid", &onu.loid);
             j.kv_u64("分配通道ID", u64::from(onu.plan.alloc_id));
             j.kv_u64("业务GEM通道", u64::from(onu.plan.traffic_gem_id));
             if let Some(vid) = onu.plan.isolated_vlan {
@@ -1609,10 +1711,7 @@ impl OltEngine {
     }
 
     pub fn online_onu_count(&self) -> usize {
-        self.onus
-            .values()
-            .filter(|o| matches!(o.state, OnuState::Active | OnuState::OmciProvisioned))
-            .count()
+        self.onus.values().filter(|o| o.carries_data()).count()
     }
 
     fn send_broadcast_overhead(&self) -> Result<()> {
@@ -1734,6 +1833,13 @@ impl OltEngine {
                         .map(|o| matches!(o.state, OnuState::Ranging | OnuState::Discovered))
                         .unwrap_or(false);
 
+                if self.auth.enabled()
+                    && is_ranging_resp
+                    && self.onus[&u16::from(onu_id)].serial.0 != sn
+                {
+                    // A delayed ranging reply for another serial cannot claim this slot.
+                    return Ok(());
+                }
                 if !is_ranging_resp {
                     let assigned = self.register_or_reuse_onu(sn, None)?;
                     summary.newly_discovered.push(assigned);
@@ -1762,6 +1868,7 @@ impl OltEngine {
                     self.activate_gpon_onu(assigned, meta.rtt_bits, eqd, summary)?;
                 }
             }
+            ploam::US_NO_MESSAGE => {}
             ploam::US_DYING_GASP => {
                 let target = u16::from(onu_id);
                 if let Some(alarm) = self.report_dying_gasp(target)? {
@@ -1858,6 +1965,10 @@ impl OltEngine {
                         .map(|o| matches!(o.state, OnuState::Ranging | OnuState::Discovered))
                         .unwrap_or(false);
 
+                if self.auth.enabled() && is_ranging_resp && self.onus[&onu_id].serial.0 != sn {
+                    // A delayed ranging reply for another serial cannot claim this slot.
+                    return Ok(());
+                }
                 if !is_ranging_resp {
                     let assigned = self.register_or_reuse_onu(sn, None)?;
                     summary.newly_discovered.push(assigned);
@@ -1890,7 +2001,7 @@ impl OltEngine {
                     rec.last_seen_secs = self.now_secs;
                 }
             }
-            ploam::US_DYING_GASP | ploam::US_XGPON_DYING_GASP => {
+            ploam::US_XGPON_DYING_GASP => {
                 if let Some(alarm) = self.report_dying_gasp(onu_id)? {
                     summary.offline_cleaned.push(onu_id);
                     summary.alarms_raised.push(alarm);
@@ -1949,6 +2060,105 @@ impl OltEngine {
         self.enable_onu_tables_and_provision_omci(onu_id, rtt_bits, eqd, summary)
     }
 
+    fn block_subscriber(&self, onu_id: u16, plan: OnuResourcePlan) -> Result<()> {
+        self.hal
+            .bind_alloc(self.pon_port, plan.alloc_id, onu_id, false)?;
+        self.hal
+            .bind_gem_route(self.pon_port, plan.traffic_gem_id, GemRoute::Drop)?;
+        if self.auth.enabled() {
+            self.hal.unbind_gem_ds(self.pon_port, plan.traffic_gem_id)?;
+        }
+        Ok(())
+    }
+
+    /// Return the wire status, or 0 when no reliable decision was acknowledged.
+    /// Only peer protocol failures/timeouts are local. Bus/I/O/interlock errors
+    /// must still reach the existing fail-safe shutdown path.
+    fn authenticate_onu(&mut self, onu_id: u16) -> Result<u8> {
+        let family = self.family();
+        let transport = self.omci_transport.as_ref();
+        let candidates = match self.auth.me {
+            None => &[LoidMe::Ctc65530, LoidMe::Itu256][..],
+            Some(ref me) => std::slice::from_ref(me),
+        };
+        let mut unsupported = 0;
+        for &me in candidates {
+            let raw = match self.omci_master.get_loid(transport, family, onu_id, me) {
+                Ok(Some(raw)) => raw,
+                Ok(None) => {
+                    unsupported += 1;
+                    continue;
+                }
+                Err(OltError::Protocol(_) | OltError::Timeout(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            // This ME now owns the whole exchange, including negative SETs.
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let valid = raw[..end].iter().all(|b| (0x20..=0x7e).contains(b))
+                && raw[end..].iter().all(|&b| b == 0);
+            let rec = self.onus.get_mut(&onu_id).expect("registered ONU");
+            rec.auth_me = Some(me);
+            if valid {
+                rec.loid = String::from_utf8_lossy(&raw[..end]).into_owned();
+            }
+            let password_ok = if self.auth.mode == AuthMode::LoidPw {
+                match self
+                    .omci_master
+                    .get_loid_password(transport, family, onu_id, me)
+                {
+                    Ok(pw) => self.auth.matches_password(&pw),
+                    Err(OltError::Protocol(_) | OltError::Timeout(_)) => false,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                true
+            };
+            let current = &self.onus[&onu_id];
+            let status = if !valid {
+                2
+            } else if self.auth.mode == AuthMode::AcceptAny {
+                1
+            } else if raw != self.auth.loid {
+                2
+            } else if !password_ok {
+                3
+            } else if self.onus.values().any(|other| {
+                other.serial != current.serial
+                    && other.carries_data()
+                    && other.auth_status == 1
+                    && other.loid == current.loid
+            }) {
+                4
+            } else {
+                1
+            };
+            return match self
+                .omci_master
+                .set_loid_auth_status(transport, family, onu_id, me, status)
+            {
+                Ok(()) => Ok(status),
+                Err(OltError::Protocol(_) | OltError::Timeout(_)) if status == 1 => {
+                    // The peer may have applied the positive SET before its
+                    // acknowledgement was lost. Revoke it on the same ME.
+                    match self
+                        .omci_master
+                        .set_loid_auth_status(transport, family, onu_id, me, 2)
+                    {
+                        Ok(()) | Err(OltError::Protocol(_) | OltError::Timeout(_)) => Ok(0),
+                        Err(e) => Err(e),
+                    }
+                }
+                Err(OltError::Protocol(_) | OltError::Timeout(_)) => Ok(status),
+                Err(e) => Err(e),
+            };
+        }
+        // A timeout, malformed reply or a single forced ME is not evidence
+        // that a generic ONU lacks both LOID implementations.
+        Ok(u8::from(
+            self.auth.mode == AuthMode::AcceptAny && unsupported == 2,
+        ))
+    }
+
     /// 通用 GPON / XG(S)-PON 激活后三表放通 + BWmap 刷新 + G.988 OMCI 自动透明桥接下发。
     fn enable_onu_tables_and_provision_omci(
         &mut self,
@@ -1965,24 +2175,58 @@ impl OltEngine {
                 .ok_or_else(|| OltError::Protocol(format!("未知 ONU {}", onu_id)))?;
             rec.rtt_bits = rtt_bits;
             rec.eqd = eqd;
-            rec.state = OnuState::Active;
+            rec.state = if self.auth.enabled() {
+                OnuState::AuthPending
+            } else {
+                OnuState::Active
+            };
             rec.last_seen_secs = self.now_secs;
             (rec.plan, rec.serial_str.clone())
         };
 
-        // 放通三大硬件表：
-        // 1) 上行 T-CONT -> ONU-ID（默认 OMCI T-CONT 与业务 T-CONT）
+        // Legacy retains the existing table write order. With authentication
+        // enabled the default Alloc-ID and OMCI GEM are the only open paths.
         self.hal.bind_alloc(self.pon_port, onu_id, onu_id, true)?;
+        if self.auth.enabled() {
+            self.block_subscriber(onu_id, plan)?;
+            self.hal
+                .bind_gem_ds(self.pon_port, plan.omci_gem_id, onu_id, false)?;
+            self.hal
+                .bind_gem_route(self.pon_port, plan.omci_gem_id, GemRoute::Omci)?;
+            self.refresh_bwmap_and_gems()?;
+            // A synchronous exchange can span multiple receive deadlines.
+            // Publish the closed gate before waiting, not just after the tick.
+            if let Some(path) = &self.auth_snapshot_file {
+                write_file_atomic(path, &self.serve_state_json(true, self.now_secs))?;
+            }
+            let status = self.authenticate_onu(onu_id)?;
+            let rec = self.onus.get_mut(&onu_id).expect("registered ONU");
+            rec.auth_status = status;
+            if status != 1 {
+                rec.state = OnuState::Rejected;
+                // Keep the rejection visible, but release the management burst.
+                self.hal.bind_alloc(self.pon_port, onu_id, onu_id, false)?;
+                self.hal
+                    .bind_gem_route(self.pon_port, plan.omci_gem_id, GemRoute::Drop)?;
+                self.hal.unbind_gem_ds(self.pon_port, plan.omci_gem_id)?;
+                return self.refresh_bwmap_and_gems();
+            }
+            rec.state = OnuState::Authenticated;
+        }
         self.hal
             .bind_alloc(self.pon_port, plan.alloc_id, onu_id, true)?;
         // 2) 下行 GEM -> ONU-ID（明文默认 aes_en=false）
-        self.hal
-            .bind_gem_ds(self.pon_port, plan.omci_gem_id, onu_id, false)?;
+        if !self.auth.enabled() {
+            self.hal
+                .bind_gem_ds(self.pon_port, plan.omci_gem_id, onu_id, false)?;
+        }
         self.hal
             .bind_gem_ds(self.pon_port, plan.traffic_gem_id, onu_id, false)?;
         // 3) 上行 GEM 路由：OMCI -> 0x0701, 业务 -> 0x0702（GPON 同步放通组播/广播 GEM）
-        self.hal
-            .bind_gem_route(self.pon_port, plan.omci_gem_id, GemRoute::Omci)?;
+        if !self.auth.enabled() {
+            self.hal
+                .bind_gem_route(self.pon_port, plan.omci_gem_id, GemRoute::Omci)?;
+        }
         self.hal
             .bind_gem_route(self.pon_port, plan.traffic_gem_id, GemRoute::EthData)?;
         if family.is_gpon() {
@@ -2348,9 +2592,22 @@ impl OltEngine {
     ) -> Result<u16> {
         let family = self.family();
         if let Some(&existing_id) = self.serial_index.get(&serial_bytes) {
+            // Re-discovery can arrive without a preceding LOS or Dying_Gasp.
+            // Withdraw the old session before issuing a new ranging grant.
+            if self.auth.enabled()
+                && self
+                    .onus
+                    .get(&existing_id)
+                    .is_some_and(OnuRecord::carries_data)
+            {
+                self.cleanup_offline_onu(existing_id, OnuState::Offline)?;
+            }
             let plan = self.policy.plan_onu_resources(family, existing_id)?;
             if let Some(rec) = self.onus.get_mut(&existing_id) {
                 rec.state = OnuState::Discovered;
+                if self.auth.enabled() {
+                    rec.clear_session();
+                }
                 rec.plan = plan;
                 rec.epon_mac = epon_mac.or(rec.epon_mac);
                 rec.last_seen_secs = self.now_secs;
@@ -2388,6 +2645,9 @@ impl OltEngine {
                 vendor_oui,
                 epon_mac,
                 state: OnuState::Discovered,
+                auth_status: 0,
+                auth_me: None,
+                loid: String::new(),
                 plan,
                 rtt_bits: 0,
                 eqd: 0,
@@ -2453,6 +2713,9 @@ impl OltEngine {
         };
         if let Some(rec) = self.onus.get_mut(&onu_id) {
             rec.state = offline_state;
+            if self.auth.enabled() {
+                rec.clear_session();
+            }
             rec.last_seen_secs = self.now_secs;
         }
         let family = self.family();
@@ -2461,10 +2724,10 @@ impl OltEngine {
             self.hal
                 .bind_gem_route(self.pon_port, plan.omci_gem_id, GemRoute::Drop)?;
         }
-        self.hal.bind_alloc(self.pon_port, plan.alloc_id, onu_id, false)?;
-        self.hal
-            .bind_gem_route(self.pon_port, plan.traffic_gem_id, GemRoute::Drop)?;
-
+        self.block_subscriber(onu_id, plan)?;
+        if self.auth.enabled() {
+            self.hal.unbind_gem_ds(self.pon_port, plan.omci_gem_id)?;
+        }
         self.refresh_bwmap_and_gems()?;
         Ok(())
     }
@@ -2472,12 +2735,6 @@ impl OltEngine {
     /// 按所有在线从光猫重算并下发 BWmap/GATE 授权表，同时同步活跃 GEM 至内核 `fttr_gem_list`。
     fn refresh_bwmap_and_gems(&self) -> Result<()> {
         let family = self.family();
-        let active_onus: Vec<&OnuRecord> = self
-            .onus
-            .values()
-            .filter(|o| matches!(o.state, OnuState::Active | OnuState::OmciProvisioned))
-            .collect();
-
         let mut grants = Vec::new();
         let mut active_gems = Vec::new();
         let mut cursor: u32 = 128; // 留出帧头保护间隔
@@ -2492,9 +2749,25 @@ impl OltEngine {
         };
         let data_grant = self.policy.grant_size_bytes(family, default_data_grant);
 
-        for onu in &active_onus {
+        for onu in self.onus.values() {
+            if onu.state == OnuState::AuthPending {
+                // A standalone OMCC allocation must also terminate its burst.
+                grants.push(GrantEntry {
+                    alloc_or_llid: onu.onu_id,
+                    start_time: cursor,
+                    grant_size: 192,
+                    flags: grant_flags::FIRST_OF_BURST
+                        | grant_flags::LAST_OF_BURST
+                        | grant_flags::PLOAM_EN
+                        | grant_flags::DBR_EN,
+                });
+                cursor = cursor.saturating_add(192 + guard_gap);
+                continue;
+            }
+            if !onu.carries_data() {
+                continue;
+            }
             active_gems.push(onu.plan.traffic_gem_id);
-
             match family {
                 PonFamily::Gpon | PonFamily::GponSym | PonFamily::XgPon | PonFamily::XgsPon => {
                     // 默认 OMCI / PLOAM 授权
@@ -2532,6 +2805,12 @@ impl OltEngine {
 
         if let Some(last) = grants.last_mut() {
             last.flags |= grant_flags::END_OF_FRAME | grant_flags::END_OF_MAP;
+        }
+        if self.auth.enabled() && family.is_gpon() && active_gems.is_empty() {
+            for gem in [GPON_MULTICAST_GEM_ID, GPON_BROADCAST_GEM_ID] {
+                self.hal
+                    .bind_gem_route(self.pon_port, gem, GemRoute::Drop)?;
+            }
         }
         self.hal.program_bwmap(self.pon_port, &grants)?;
         self.policy.sync_active_gems(&active_gems)
@@ -2635,6 +2914,9 @@ pub fn onu_state_label_zh(s: &OnuState) -> &'static str {
         OnuState::Offline => "离线",
         OnuState::Discovered => "已发现",
         OnuState::Ranging => "测距中",
+        OnuState::AuthPending => "认证中",
+        OnuState::Authenticated => "已认证",
+        OnuState::Rejected => "认证未通过",
         OnuState::Active => "光路已激活",
         OnuState::OmciProvisioned => "桥接业务已下发",
         OnuState::Los => "光路断纤（LOS）",
@@ -3079,6 +3361,8 @@ mod tests {
 
         let cmd = parse_cli_command(&[
             "serve",
+            "--auth-config",
+            "/tmp/test-auth.conf",
             "--state-file",
             "/tmp/test-olt.json",
             "--policy",
@@ -3092,6 +3376,7 @@ mod tests {
             cmd,
             CliCommand::Serve(ServeOptions {
                 state_file: PathBuf::from("/tmp/test-olt.json"),
+                auth_config: Some(PathBuf::from("/tmp/test-auth.conf")),
                 policy_mode: BusinessMode::SurveillanceIsolated,
                 isolate_override: Some(true),
                 enable_laser: true,
@@ -3288,6 +3573,7 @@ mod tests {
         assert!(snapshot_before_exit.contains("\"updated_at\":1734250000"));
 
         let opts = ServeOptions {
+            auth_config: None,
             state_file: state_path.clone(),
             policy_mode: BusinessMode::SurveillanceIsolated,
             isolate_override: Some(true),
@@ -3464,6 +3750,7 @@ mod tests {
             .with_led_controller(Box::new(MemoryPonLedController::new()));
         for (enable_laser, cause) in [(true, "未检测到有效 UX3326S"), (false, "系统 I/O 错误")] {
             let opts = ServeOptions {
+                auth_config: None,
                 state_file: state.clone(),
                 policy_mode: BusinessMode::TransparentBridge,
                 isolate_override: None,
@@ -3800,6 +4087,7 @@ mod tests {
             .with_safety_guard(guard2);
 
         let opts = ServeOptions {
+            auth_config: None,
             state_file: state_path.clone(),
             policy_mode: BusinessMode::TransparentBridge,
             isolate_override: None,
@@ -3822,5 +4110,466 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use crate::bus::{InMemoryBus, SimulatedGponPloamRx};
+    use crate::gpon::{gpon_ploam_to_words, GponMacHal};
+    use crate::mock_ont::{tests::make_engine, MockAuthFault, MockFiberBus, MockOnt};
+    use crate::omci::LoidMe::{Ctc65530 as Ctc, Itu256 as Itu};
+    use crate::policy::MemoryFttrSysfs;
+    use std::sync::Mutex;
+
+    type Rig = (OltEngine, Arc<Mutex<MockFiberBus>>, Arc<MemoryFttrSysfs>);
+
+    fn discover(family: PonFamily, config: &str, onts: Vec<MockOnt>) -> Rig {
+        let (mut engine, bus, gems) = make_engine(family, onts, PolicyConfig::transparent());
+        if !config.is_empty() {
+            engine.auth = AuthPolicy::parse(config).unwrap();
+        }
+        engine.start(true).unwrap();
+        engine.trigger_discovery().unwrap();
+        engine.tick(1).unwrap();
+        assert!(engine.is_laser_enabled() && !engine.is_faulted());
+        (engine, bus, gems)
+    }
+
+    fn assert_data((engine, bus, gems): &Rig, id: u16, allowed: bool) {
+        let rec = engine.onu(id).unwrap();
+        let plan = rec.plan;
+        let bus = bus.lock().unwrap();
+        assert_eq!(rec.state == OnuState::OmciProvisioned, allowed);
+        assert_eq!(!rec.bridged_unis.is_empty(), allowed);
+        assert_eq!(
+            bus.alloc_bindings.get(&plan.alloc_id),
+            allowed.then_some(&id)
+        );
+        assert_eq!(
+            bus.gem_ds_bindings.get(&plan.traffic_gem_id).copied(),
+            allowed.then_some((id, false))
+        );
+        assert_eq!(
+            bus.gem_routes.get(&plan.traffic_gem_id),
+            Some(if allowed {
+                &GemRoute::EthData
+            } else {
+                &GemRoute::Drop
+            })
+        );
+        assert_eq!(
+            bus.last_bwmap
+                .iter()
+                .any(|g| g.alloc_or_llid == plan.alloc_id),
+            allowed
+        );
+        assert_eq!(
+            gems.gem_list_snapshot().contains(&plan.traffic_gem_id),
+            allowed
+        );
+        assert!(bus.laser_on && engine.is_laser_enabled() && !engine.is_faulted());
+    }
+
+    fn preset(me: LoidMe) -> MockOnt {
+        MockOnt::zte_zteg().with_loid(me, b"subGateway", b"0000000000")
+    }
+
+    #[test]
+    fn legacy_upgrade_never_queries_or_requires_credentials() {
+        for cfg in ["", "auth_mode=legacy\nauth_me=auto\nauth_profile=ct_fttr"] {
+            let rig = discover(PonFamily::Gpon, cfg, vec![MockOnt::zte_zteg()]);
+            assert_data(&rig, 1, true);
+            assert!(rig.1.lock().unwrap().onts[0].auth_requests.is_empty());
+            assert!(rig.0.onus_json().contains(r#""auth_state":"legacy""#));
+        }
+        for args in [
+            vec!["serve", "--auth-config"],
+            vec!["serve", "--auth-config", "a", "--auth-config", "b"],
+            vec!["serve", "--loid-password", "not-used"],
+            vec!["serve", "--loid-password=not-used"],
+        ] {
+            assert!(!parse_cli_command(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("not-used"));
+        }
+    }
+
+    #[test]
+    fn ct_and_custom_auth_use_one_me_and_do_not_disclose_password() {
+        for family in [
+            PonFamily::Gpon,
+            PonFamily::GponSym,
+            PonFamily::XgPon,
+            PonFamily::XgsPon,
+        ] {
+            let rig = discover(family, "auth_mode=loid_pw", vec![preset(Ctc)]);
+            assert_data(&rig, 1, true);
+            let bus = rig.1.lock().unwrap();
+            assert_eq!(
+                bus.onts[0].auth_requests,
+                [(Ctc, 0x4000), (Ctc, 0x2000), (Ctc, 0x1000)]
+            );
+            assert_eq!(bus.onts[0].auth_status, Some((Ctc, 1)));
+        }
+        let cfg = "auth_mode=loid_pw\nauth_profile=custom\nloid=012345678901234567890123\nloid_password=Test!1234567";
+        let ont = MockOnt::zte_zteg().with_loid(Ctc, b"012345678901234567890123", b"Test!1234567");
+        let rig = discover(PonFamily::Gpon, cfg, vec![ont]);
+        assert_data(&rig, 1, true);
+        let state = rig.0.serve_state_json(true, 1);
+        for field in [
+            r#""auth_state":"authenticated""#,
+            r#""auth_status":1"#,
+            r#""auth_me":"ctc_65530""#,
+            r#""loid":"012345678901234567890123""#,
+        ] {
+            assert!(state.contains(field));
+        }
+        let output = format!(
+            "{state} {:?} {} {:?} {:?}",
+            rig.0.auth,
+            rig.0.auth,
+            rig.0.onus(),
+            rig.1.lock().unwrap().onts
+        );
+        for forbidden in [
+            "loid_password",
+            "Test!1234567",
+            &format!("{:?}", b"Test!1234567"),
+        ] {
+            assert!(!output.contains(forbidden));
+        }
+    }
+
+    #[test]
+    fn auto_falls_back_only_during_loid_get_and_honors_forced_me() {
+        for fault in [
+            MockAuthFault::Unsupported,
+            MockAuthFault::Timeout,
+            MockAuthFault::Error,
+        ] {
+            for pass in [true, false] {
+                let mut ont = if pass {
+                    preset(Itu)
+                } else {
+                    MockOnt::zte_zteg().with_loid(Itu, b"subGateway", b"incorrect")
+                };
+                ont.auth_fault = Some((Ctc, 0x4000, fault));
+                let rig = discover(PonFamily::Gpon, "auth_mode=loid_pw", vec![ont]);
+                assert_data(&rig, 1, pass);
+                let bus = rig.1.lock().unwrap();
+                assert_eq!(
+                    bus.onts[0].auth_requests,
+                    [(Ctc, 0x4000), (Itu, 0x40), (Itu, 0x20), (Itu, 0x10)]
+                );
+                assert_eq!(
+                    bus.onts[0].auth_status,
+                    Some((Itu, if pass { 1 } else { 3 }))
+                );
+            }
+        }
+        let both = preset(Itu).with_loid(Ctc, b"other", b"0000000000");
+        for (cfg, pass) in [("auto", false), ("ctc_65530", false), ("itu_256", true)] {
+            let rig = discover(
+                PonFamily::Gpon,
+                &format!("auth_mode=loid\nauth_me={cfg}"),
+                vec![both.clone()],
+            );
+            assert_data(&rig, 1, pass);
+            let bus = rig.1.lock().unwrap();
+            assert_eq!(bus.onts[0].auth_requests.len(), 2); // no password read
+            assert_eq!(
+                bus.onts[0].auth_status,
+                Some(if pass { (Itu, 1) } else { (Ctc, 2) })
+            );
+        }
+    }
+
+    #[test]
+    fn accept_any_still_probes_and_only_exempts_two_explicitly_unsupported_mes() {
+        for me in [Some(Ctc), Some(Itu), None] {
+            let mut ont = MockOnt::zte_zteg();
+            if let Some(me) = me {
+                ont = ont.with_loid(me, b"different", b"");
+            }
+            let rig = discover(PonFamily::Gpon, "auth_mode=accept_any", vec![ont]);
+            assert_data(&rig, 1, true);
+            let rec = rig.0.onu(1).unwrap();
+            assert_eq!((rec.auth_me, rec.auth_status), (me, 1));
+            let bus = rig.1.lock().unwrap();
+            assert_eq!(bus.onts[0].auth_status, me.map(|m| (m, 1)));
+            let requests = &bus.onts[0].auth_requests;
+            assert_eq!(requests[0], (Ctc, 0x4000));
+            assert_eq!(requests.len(), if me == Some(Itu) { 3 } else { 2 });
+            if me.is_none() {
+                assert_eq!(requests[1], (Itu, 0x40));
+                drop(bus);
+                assert!(rig.0.onus_json().contains(r#""auth_me":"none""#));
+            }
+        }
+        for cfg in ["auth_mode=loid", "auth_mode=accept_any\nauth_me=ctc_65530"] {
+            let rig = discover(PonFamily::Gpon, cfg, vec![MockOnt::zte_zteg()]);
+            assert_data(&rig, 1, false);
+        }
+    }
+
+    #[test]
+    fn negative_status_and_noncanonical_padding_keep_data_closed() {
+        for (loid, password, status) in [
+            (&b"bad"[..], &b"0000000000"[..], 2),
+            (b"subGateway", b"wrong", 3),
+            (b"subGateway\0x", b"0000000000", 2),
+            (b"subGateway", b"0000000000\0x", 3),
+            (b"sub\nGateway", b"0000000000", 2),
+            (b"subGateway ", b"0000000000", 2),
+        ] {
+            let ont = MockOnt::zte_zteg().with_loid(Ctc, loid, password);
+            let rig = discover(PonFamily::Gpon, "auth_mode=loid_pw", vec![ont]);
+            assert_data(&rig, 1, false);
+            let rec = rig.0.onu(1).unwrap();
+            assert_eq!((rec.state, rec.auth_status), (OnuState::Rejected, status));
+            assert!(rec.loid.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+            assert!(rig.0.onus_json().contains(r#""auth_state":"rejected""#));
+            let bus = rig.1.lock().unwrap();
+            assert_eq!(bus.onts[0].auth_status, Some((Ctc, status)));
+            assert_eq!(bus.onts[0].state.mib_reset_count, 0);
+        }
+    }
+
+    #[test]
+    fn peer_errors_in_get_password_or_set_cannot_authorize() {
+        for fault in [
+            MockAuthFault::WrongTci,
+            MockAuthFault::WrongOnu,
+            MockAuthFault::Malformed,
+            MockAuthFault::Timeout,
+            MockAuthFault::Error,
+        ] {
+            for (mode, mask) in [
+                ("loid_pw", 0x4000),
+                ("accept_any", 0x4000),
+                ("loid_pw", 0x2000),
+                ("loid_pw", 0x1000),
+                ("accept_any", 0x1000),
+            ] {
+                let mut ont = preset(Ctc);
+                ont.auth_fault = Some((Ctc, mask, fault));
+                let rig = discover(PonFamily::Gpon, &format!("auth_mode={mode}"), vec![ont]);
+                assert_data(&rig, 1, false);
+                let rec = rig.0.onu(1).unwrap();
+                assert_eq!(rec.state, OnuState::Rejected);
+                assert_ne!(rec.auth_status, 1);
+                if mask == 0x2000 {
+                    assert_eq!(rig.1.lock().unwrap().onts[0].auth_status, Some((Ctc, 3)));
+                }
+                assert_ne!(rig.1.lock().unwrap().onts[0].auth_status, Some((Ctc, 1)));
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_or_bad_peer_never_disturbs_existing_subscriber() {
+        for mode in ["loid", "loid_pw"] {
+            for (id, expected) in [(&b"subGateway"[..], 4), (b"other", 2)] {
+                let mut rig = discover(
+                    PonFamily::Gpon,
+                    &format!("auth_mode={mode}"),
+                    vec![preset(Ctc)],
+                );
+                let old_grants = rig.1.lock().unwrap().last_bwmap.clone();
+                let second = MockOnt::huawei_hwtc().with_loid(Itu, id, b"0000000000");
+                rig.1.lock().unwrap().onts.push(second);
+                rig.0.trigger_discovery().unwrap();
+                let result = rig.0.tick(2).unwrap();
+                assert!(result.newly_provisioned.is_empty());
+                assert_data(&rig, 1, true);
+                assert_data(&rig, 2, false);
+                assert_eq!(rig.0.online_onu_count(), 1);
+                assert_eq!(rig.0.onu(2).unwrap().auth_status, expected);
+                assert_eq!(
+                    rig.1.lock().unwrap().onts[1].auth_status,
+                    Some((Itu, expected))
+                );
+                assert_eq!(rig.1.lock().unwrap().last_bwmap, old_grants);
+                rig.0
+                    .apply_policy_config(PolicyConfig::surveillance_isolated())
+                    .unwrap();
+                assert_data(&rig, 1, true);
+                assert_data(&rig, 2, false);
+            }
+        }
+    }
+
+    #[test]
+    fn disconnect_rediscovery_and_restart_revoke_authorization() {
+        let mut rig = discover(PonFamily::Gpon, "auth_mode=loid_pw", vec![preset(Ctc)]);
+        let serial = rig.0.onu(1).unwrap().serial.0;
+        // Same serial without an intervening LOS must also pass a fresh exchange.
+        rig.1.lock().unwrap().reset_ont_for_rejoin(&serial);
+        rig.0.trigger_discovery().unwrap();
+        assert_eq!(rig.0.tick(2).unwrap().newly_provisioned, vec![1]);
+        assert_data(&rig, 1, true);
+        assert_eq!(rig.1.lock().unwrap().onts[0].auth_requests.len(), 6);
+        rig.1.lock().unwrap().inject_los(1);
+        assert_eq!(rig.0.tick(3).unwrap().offline_cleaned, vec![1]);
+        assert_data(&rig, 1, false);
+        let rec = rig.0.onu(1).unwrap();
+        assert!(rec.loid.is_empty() && rec.auth_me.is_none() && rec.auth_status == 0);
+        rig.1.lock().unwrap().onts[0] =
+            MockOnt::zte_zteg().with_loid(Ctc, b"subGateway", b"changed");
+        rig.0.trigger_discovery().unwrap();
+        rig.0.tick(4).unwrap();
+        assert_data(&rig, 1, false);
+        assert_eq!(rig.0.onu(1).unwrap().auth_status, 3);
+        rig.0.stop().unwrap();
+        assert!(rig.0.onus().is_empty() && rig.2.gem_list_snapshot().is_empty());
+    }
+
+    #[test]
+    fn pending_snapshot_precedes_the_first_credential_exchange() {
+        let (mut engine, _, _) = make_engine(
+            PonFamily::Gpon,
+            vec![preset(Ctc)],
+            PolicyConfig::transparent(),
+        );
+        engine.auth = AuthPolicy::parse("auth_mode=loid_pw").unwrap();
+        engine.start(true).unwrap();
+        let path = std::env::temp_dir().join(format!("olt-pending-{}.json", current_unix_nanos()));
+        engine.auth_snapshot_file = Some(path.clone());
+        engine.trigger_discovery().unwrap();
+        engine.tick(1).unwrap();
+        let pending = fs::read_to_string(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(pending.contains(r#""auth_state":"pending""#));
+        assert!(pending.contains(r#""auth_status":0"#));
+        assert!(!pending.contains("subGateway") && !pending.contains("loid_password"));
+        assert!(engine
+            .onus_json()
+            .contains(r#""auth_state":"authenticated""#));
+    }
+
+    #[test]
+    fn gpon_no_message_and_crc_metadata_are_not_dying_gasp() {
+        let mut rig = discover(PonFamily::Gpon, "auth_mode=loid", vec![preset(Ctc)]);
+        let spi = Arc::new(InMemoryBus::new_zx279201());
+        let hal = GponMacHal::new(spi.clone(), PonFamily::Gpon).unwrap();
+        for msg in [0x04, 0x03] {
+            let [data0, data1, data2] = gpon_ploam_to_words(1, msg, [0; 10]);
+            spi.push_gpon_ploamu(
+                0,
+                SimulatedGponPloamRx {
+                    data0,
+                    data1,
+                    data2,
+                    info3: 0xc000_0000,
+                    info4: 0,
+                    info5: 0,
+                },
+            );
+            let wire = hal.poll_control(0).unwrap().unwrap();
+            rig.1.lock().unwrap().upstream_queue.push_back(wire);
+            let s = rig.0.tick(2).unwrap();
+            if msg == 0x04 {
+                assert!(s.offline_cleaned.is_empty());
+                assert_data(&rig, 1, true);
+            } else {
+                assert_eq!(s.offline_cleaned, vec![1]);
+                let rec = rig.0.onu(1).unwrap();
+                assert_eq!(rec.state, OnuState::DyingGasp);
+                assert_eq!(rec.auth_status, 0);
+                assert_data(&rig, 1, false);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervised_restart_with_changed_policy_does_not_reuse_an_active_grant() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut rig = discover(PonFamily::Gpon, "auth_mode=loid_pw", vec![preset(Ctc)]);
+        assert_data(&rig, 1, true);
+        let serial = rig.0.onu(1).unwrap().serial.0;
+        rig.0.stop().unwrap();
+        assert!(rig.0.onus().is_empty() && rig.2.gem_list_snapshot().is_empty());
+        assert!(!rig.1.lock().unwrap().laser_on);
+
+        let dir = std::env::temp_dir().join(format!("olt-restart-{}", current_unix_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("auth.conf");
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "auth_mode=loid_pw\nauth_me=ctc_65530\nauth_profile=custom\nloid=subGateway\nloid_password=Changed!").unwrap();
+        let CliCommand::Serve(mut opts) = parse_cli_command(&[
+            "serve",
+            "--auth-config",
+            path.to_str().unwrap(),
+            "--enable-laser",
+        ])
+        .unwrap() else {
+            unreachable!()
+        };
+        opts.state_file = dir.join("state.json");
+
+        // A new owner gets a fresh guard but the same simulated MAC, peer
+        // and sysfs, deliberately including the old hardware table entries.
+        let (mut next, _, _) = make_engine(PonFamily::Gpon, vec![], PolicyConfig::transparent());
+        next.hal = rig.0.hal;
+        next.omci_transport = rig.0.omci_transport;
+        next.policy = rig.0.policy;
+        rig.1.lock().unwrap().reset_ont_for_rejoin(&serial);
+        next.run_serve_loop(&opts, &AtomicBool::new(false), Some(1))
+            .unwrap();
+        let bus = rig.1.lock().unwrap();
+        assert_eq!(bus.onts[0].auth_status, Some((Ctc, 3)));
+        assert_eq!(bus.onts[0].state.mib_reset_count, 1);
+        assert!(bus.last_bwmap.is_empty() && bus.alloc_bindings.is_empty());
+        assert!(!bus.gem_ds_bindings.contains_key(&256));
+        assert_eq!(bus.gem_routes.get(&256), Some(&GemRoute::Drop));
+        assert!(rig.2.gem_list_snapshot().is_empty());
+        assert!(!opts.state_file.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn misdirected_ranging_response_does_not_claim_another_serial() {
+        for family in [PonFamily::Gpon, PonFamily::XgPon] {
+            let (mut engine, bus, gems) =
+                make_engine(family, vec![preset(Ctc)], PolicyConfig::transparent());
+            engine.auth = AuthPolicy::parse("auth_mode=loid").unwrap();
+            engine.start(true).unwrap();
+            engine.trigger_discovery().unwrap();
+            let (msg, meta) = engine.hal.poll_control(0).unwrap().unwrap();
+            let mut summary = TickSummary::default();
+            engine.handle_control_msg(msg, meta, &mut summary).unwrap();
+            let (mut reply, meta) = engine.hal.poll_control(0).unwrap().unwrap();
+            match &mut reply {
+                ControlMsg::GponPloam { data, .. } => data[7] ^= 1,
+                ControlMsg::XgponPloam { body, .. } => body[7] ^= 1,
+                _ => unreachable!(),
+            }
+            engine
+                .handle_control_msg(reply, meta, &mut summary)
+                .unwrap();
+            assert_eq!(engine.onu(1).unwrap().state, OnuState::Ranging);
+            assert!(bus.lock().unwrap().onts[0].auth_requests.is_empty());
+            assert!(gems.gem_list_snapshot().is_empty());
+        }
+    }
+
+    #[test]
+    fn non_omci_families_cannot_silently_bypass_authentication() {
+        let (mut engine, bus, gems) =
+            make_engine(PonFamily::Epon1G, vec![], PolicyConfig::transparent());
+        engine.auth = AuthPolicy::parse("auth_mode=loid").unwrap();
+        assert!(matches!(engine.start(true), Err(OltError::InvalidArg(_))));
+        assert!(!bus.lock().unwrap().laser_on);
+        assert!(gems.gem_list_snapshot().is_empty());
     }
 }

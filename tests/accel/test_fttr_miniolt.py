@@ -16,6 +16,7 @@ PATCHES = ROOT / 'target/linux/zte/patches-7.3'
 MINIOLT = ROOT / 'package/zte/zte-miniolt'
 PON_TOOLS = ROOT / 'package/zte/zte-pon-tools'
 PON_ONUS = ROOT / 'target/linux/zte/image/pon-onus.mk'
+OLT_INIT = ROOT / 'package/zte/luci-app-zte-pon/root/etc/init.d/zwrt-olt'
 
 
 def extract_func(src, signature_prefix):
@@ -52,6 +53,114 @@ class MiniOltTests(unittest.TestCase):
                '-o', str(out), *libs]
         subprocess.run(cmd, cwd=self.root, check=True, timeout=30)
         return out
+
+    def test_native_auth_file_and_policy_reload(self):
+        # Exercise the real start/reload/supervisor paths with only local files.
+        run = self.root / 'run'
+        spi = self.root / 'spi/port'
+        net = self.root / 'net'
+        for directory in (spi, net / 'mini-olt', net / 'fttr0'):
+            directory.mkdir(parents=True)
+        (spi / 'fttr_ctrl').touch()
+        (spi / 'fttr_status').write_text('tx_disable=1 laser_allowed=0\n')
+        (self.root / 'companion_miniolt_enable').touch()
+        (net / 'fttr0/fttr_client_isolate').touch()
+        gems = net / 'fttr0/fttr_gem_list'
+        gems.touch()
+        uci = self.root / 'uci'
+        uci.write_text('#!/bin/sh\n[ "$1 $2" = "-q get" ] && [ -f "$3" ] || exit 1\ncat "$3"\n')
+        uci.chmod(0o755)
+        olt = self.root / 'olt'
+        olt.write_text('''#!/bin/sh
+printf '%s\\n' "$@" >> child.argv
+[ "$1" = laser-off ] && exit 0
+cp run/supervisor owner.argv
+exit 7
+''')
+        olt.chmod(0o755)
+        env = dict(os.environ, UCI_BIN=str(uci), ZWRT_OLT_BIN=str(olt),
+                   ZWRT_OLT_STATE_DIR=str(run), ZWRT_OLT_LOCK_DIR=str(self.root / 'lock'),
+                   ZWRT_OLT_STATE_FILE=str(run / 'state.json'), ZWRT_OLT_FAULT_FILE=str(run / 'fault.json'),
+                   ZWRT_OLT_ISOLATE_SYSFS=str(net / 'fttr0/fttr_client_isolate'),
+                   ZWRT_OLT_SPI_ROOT=str(spi.parent), ZWRT_OLT_SPI_DEVICES=str(spi.parent),
+                   ZWRT_OLT_ETH_SYSFS=str(self.root), ZWRT_OLT_NET_ROOT=str(net),
+                   ZWRT_OLT_PERIPHERAL_DEV=str(olt), ZWRT_OLT_IP_BIN='/usr/bin/true',
+                   ZTE_MINIOLT_INIT=str(self.root / 'no-oem'))
+        harness = '''
+initscript="$1"
+. "$initscript"
+procd_open_instance() { :; }
+procd_set_param() {
+    printf '%s\\n' "$@" >> procd.log
+    if [ "$1" = command ]; then shift; printf '%s\\n' "$@" > procd.argv; fi
+}
+procd_close_instance() { :; }
+service_running() { [ -f running ]; }
+procd_send_signal() { echo "$3" >> signals; rm -f running; cleanup_olt_runtime_files; }
+start() { start_service; }
+"$2"
+'''
+
+        def set_option(key, value):
+            (self.root / ('zwrt-olt.main.' + key)).write_text(value + '\n')
+
+        def invoke(action, expected=0):
+            result = subprocess.run(['/bin/sh', '-x', '-c', harness, 'sh', OLT_INIT, action],
+                                    cwd=self.root, env=env, capture_output=True, text=True,
+                                    errors='replace', timeout=10)
+            self.assertEqual(result.returncode, expected)
+            self.assertFalse(list(run.glob('.auth.*')))
+            self.assertNotIn('Marker', result.stdout + result.stderr)
+            return (self.root / 'procd.argv').read_text().splitlines()
+
+        secret = " Marker=$'\\ "
+        auth = run / 'auth.conf'
+        set_option('enabled', '1')
+        args = invoke('start_service')
+        self.assertEqual(args[args.index('--auth-config') + 1], str(auth))
+        self.assertEqual(auth.read_text(), 'auth_mode=legacy\nauth_me=auto\nauth_profile=ct_fttr\n'
+                         'loid=\nloid_password=\n')
+        (self.root / 'running').touch()
+        gems.write_text('1024\n')
+        invoke('reload_service')
+        self.assertEqual(gems.read_text(), '1024\n')
+        self.assertFalse((self.root / 'signals').exists())
+        for key, value in [('auth_mode', 'loid_pw'), ('auth_me', 'itu_256'),
+                           ('auth_profile', 'custom'), ('loid', '012345678901234567890123'),
+                           ('loid_password', '000000000000')]:
+            set_option(key, value)
+        self.assertEqual(invoke('reload_service'), args)
+        self.assertEqual((self.root / 'signals').read_text(), 'TERM\n')
+        self.assertEqual(gems.read_text(), '\n')
+        self.assertTrue(auth.read_text().endswith('loid_password=000000000000\n'))
+        (self.root / 'running').touch()
+        (run / 'state.json').write_text('{"running":true}\n')
+        set_option('loid_password', secret)
+        self.assertEqual(invoke('reload_service'), args)
+        self.assertEqual((self.root / 'signals').read_text(), 'TERM\nTERM\n')
+        self.assertFalse((run / 'state.json').exists())
+        self.assertEqual(auth.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(auth.read_text(), 'auth_mode=loid_pw\nauth_me=itu_256\nauth_profile=custom\n'
+                         'loid=012345678901234567890123\nloid_password=' + secret + '\n')
+        owner = subprocess.run(args, cwd=self.root, env=env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(owner.returncode, 0)
+        self.assertFalse(auth.exists())
+        self.assertNotIn('Marker', owner.stdout + owner.stderr)
+        for path in ('procd.argv', 'procd.log', 'owner.argv', 'child.argv', 'run/fault.json'):
+            contents = (self.root / path).read_text()
+            self.assertNotIn('Marker', contents)
+            self.assertNotIn('--loid-password', contents)
+        invoke('start_service')
+        invoke('stop_service')
+        self.assertFalse(auth.exists())
+        for invalid in ('', 'x' * 13, 'x\n', 'x\nauth_mode=legacy', 'x\t', 'x\x1e', '非ASCII'):
+            set_option('loid_password', invalid)
+            invoke('start_service', expected=1)
+            self.assertFalse(auth.exists())
+        set_option('loid_password', secret)
+        set_option('mode', 'epon-10g')
+        invoke('start_service', expected=1)
+        self.assertFalse(auth.exists())
 
     def test_765_allowlist_and_laser_safety(self):
         (self.root / 'drivers/mfd').mkdir(parents=True)

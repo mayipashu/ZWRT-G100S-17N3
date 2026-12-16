@@ -18,8 +18,8 @@ use crate::hal::{
 };
 use crate::omci::{
     decode_miniolt_rx_frame, encode_miniolt_rx_frame, encode_miniolt_tx_frame,
-    encode_optical_test_tlvs, me_class, OmciMessage, OmciMsgType, OmciResult, OmciTransport,
-    MINIOLT_HEADER_LEN, OMCI_BASELINE_LEN,
+    encode_optical_test_tlvs, me_class, LoidMe, LoidPassword, OmciMessage, OmciMsgType, OmciResult,
+    OmciTransport, MINIOLT_HEADER_LEN, OMCI_BASELINE_LEN,
 };
 
 /// 单台仿真从光猫的光学状态（支持测试期间动态注入光衰/升温/高偏置）。
@@ -62,6 +62,17 @@ pub struct MockOntProvisionState {
     pub ctc_port_isolated: bool,
 }
 
+/// Inject a fault into one ME/attribute without affecting other exchanges or ONUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MockAuthFault {
+    Timeout,
+    WrongTci,
+    WrongOnu,
+    Malformed,
+    Error,
+    Unsupported,
+}
+
 /// 多品牌老光猫仿真器。
 #[derive(Debug, Clone)]
 pub struct MockOnt {
@@ -82,9 +93,22 @@ pub struct MockOnt {
     pub optical: MockOpticalMetrics,
     pub state: MockOntProvisionState,
     pub registered: bool,
+    credentials: BTreeMap<LoidMe, ([u8; 24], LoidPassword)>,
+    pub auth_requests: Vec<(LoidMe, u16)>,
+    pub auth_status: Option<(LoidMe, u8)>,
+    pub auth_fault: Option<(LoidMe, u16, MockAuthFault)>,
 }
 
 impl MockOnt {
+    pub fn with_loid(mut self, me: LoidMe, loid: &[u8], password: &[u8]) -> Self {
+        let mut id = [0; 24];
+        let mut pw = [0; 12];
+        id[..loid.len()].copy_from_slice(loid);
+        pw[..password.len()].copy_from_slice(password);
+        self.credentials.insert(me, (id, LoidPassword(pw)));
+        self
+    }
+
     /// 华为 `HWTC`：4 口 PPTP Ethernet UNI (`0x0101..0x0104`) + 标准 T-CONT (`0x8000`)。
     pub fn huawei_hwtc() -> Self {
         Self {
@@ -111,6 +135,10 @@ impl MockOnt {
             },
             state: MockOntProvisionState::default(),
             registered: false,
+            credentials: BTreeMap::new(),
+            auth_requests: Vec::new(),
+            auth_status: None,
+            auth_fault: None,
         }
     }
 
@@ -140,6 +168,10 @@ impl MockOnt {
             },
             state: MockOntProvisionState::default(),
             registered: false,
+            credentials: BTreeMap::new(),
+            auth_requests: Vec::new(),
+            auth_status: None,
+            auth_fault: None,
         }
     }
 
@@ -169,6 +201,10 @@ impl MockOnt {
             },
             state: MockOntProvisionState::default(),
             registered: false,
+            credentials: BTreeMap::new(),
+            auth_requests: Vec::new(),
+            auth_status: None,
+            auth_fault: None,
         }
     }
 
@@ -198,6 +234,10 @@ impl MockOnt {
             },
             state: MockOntProvisionState::default(),
             registered: false,
+            credentials: BTreeMap::new(),
+            auth_requests: Vec::new(),
+            auth_status: None,
+            auth_fault: None,
         }
     }
 
@@ -221,6 +261,10 @@ impl MockOnt {
             optical: MockOpticalMetrics::default(),
             state: MockOntProvisionState::default(),
             registered: false,
+            credentials: BTreeMap::new(),
+            auth_requests: Vec::new(),
+            auth_status: None,
+            auth_fault: None,
         }
     }
 
@@ -239,6 +283,51 @@ impl MockOnt {
             entries.push((me_class::VEIP, v));
         }
         entries
+    }
+
+    fn auth_target(req: &OmciMessage) -> Option<(LoidMe, u16)> {
+        if !matches!(req.msg_type, OmciMsgType::Get | OmciMsgType::Set) {
+            return None;
+        }
+        let me = match req.me_class {
+            me_class::CTC_LOID => LoidMe::Ctc65530,
+            me_class::ONU_G => LoidMe::Itu256,
+            _ => return None,
+        };
+        Some((
+            me,
+            u16::from_be_bytes(req.contents.get(..2)?.try_into().ok()?),
+        ))
+    }
+
+    fn handle_auth(&mut self, req: &OmciMessage, me: LoidMe, mask: u16) -> Vec<u8> {
+        if !req.ar || req.ak || req.me_instance != 0 {
+            return vec![OmciResult::ParameterError as u8];
+        }
+        let Some((id, pw)) = self.credentials.get(&me) else {
+            return vec![OmciResult::UnknownEntity as u8];
+        };
+        match req.msg_type {
+            OmciMsgType::Get => {
+                let mut out = vec![OmciResult::Success as u8];
+                out.extend_from_slice(&mask.to_be_bytes());
+                if mask == me.loid_mask() {
+                    out.extend_from_slice(id);
+                } else if mask == me.password_mask() {
+                    out.extend_from_slice(&pw.0);
+                } else {
+                    return vec![OmciResult::ParameterError as u8];
+                }
+                out
+            }
+            OmciMsgType::Set
+                if mask == me.status_mask() && matches!(req.contents.get(2), Some(0..=4)) =>
+            {
+                self.auth_status = Some((me, req.contents[2]));
+                vec![OmciResult::Success as u8]
+            }
+            _ => vec![OmciResult::ParameterError as u8],
+        }
     }
 
     /// 处理一条 OMCI 请求，返回 `(同步响应报文, 可选异步 TestResult 通知)`。
@@ -279,8 +368,11 @@ impl MockOnt {
                 }
             }
             OmciMsgType::Create => vec![self.handle_omci_create(req) as u8],
-            OmciMsgType::Set => vec![self.handle_omci_set(req) as u8],
-            OmciMsgType::Get => self.handle_omci_get(req),
+            OmciMsgType::Get | OmciMsgType::Set => match Self::auth_target(req) {
+                Some((me, mask)) => self.handle_auth(req, me, mask),
+                None if req.msg_type == OmciMsgType::Set => vec![self.handle_omci_set(req) as u8],
+                None => self.handle_omci_get(req),
+            },
             OmciMsgType::Test => {
                 if req.me_class == me_class::ANI_G
                     && req.me_instance == self.ani_g_instance
@@ -660,6 +752,7 @@ impl MockFiberBus {
             ont.registered = false;
             ont.assigned_onu_id = None;
             ont.eqd_received = None;
+            ont.auth_status = None;
         }
     }
 
@@ -1101,6 +1194,15 @@ impl PonMacHal for MockOltHal {
         Ok(())
     }
 
+    fn unbind_gem_ds(&self, _pon: u8, gem_id: u16) -> Result<()> {
+        self.bus
+            .lock()
+            .map_err(|_| OltError::Bus("仿真总线锁异常".to_string()))?
+            .gem_ds_bindings
+            .remove(&gem_id);
+        Ok(())
+    }
+
     fn bind_gem_route(&self, _pon: u8, gem_id: u16, route: GemRoute) -> Result<()> {
         let mut bus = self
             .bus
@@ -1115,11 +1217,38 @@ impl PonMacHal for MockOltHal {
 #[derive(Clone)]
 pub struct MockOmciTransport {
     bus: Arc<Mutex<MockFiberBus>>,
+    #[cfg(test)]
+    check_gates: Option<Arc<crate::policy::MemoryFttrSysfs>>,
 }
 
 impl MockOmciTransport {
     pub fn new(bus: Arc<Mutex<MockFiberBus>>) -> Self {
-        Self { bus }
+        Self {
+            bus,
+            #[cfg(test)]
+            check_gates: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn assert_management_only(&self, bus: &MockFiberBus, onu_id: u16) {
+        let Some(sysfs) = &self.check_gates else {
+            return;
+        };
+        let alloc = bus.family.default_traffic_alloc_id(onu_id, 1);
+        let gem = bus.family.default_traffic_gem_id(onu_id, 1);
+        assert_eq!(bus.gem_routes.get(&onu_id), Some(&GemRoute::Omci));
+        assert_eq!(bus.gem_ds_bindings.get(&onu_id), Some(&(onu_id, false)));
+        assert_eq!(bus.alloc_bindings.get(&onu_id), Some(&onu_id));
+        assert!(bus
+            .last_bwmap
+            .iter()
+            .any(|g| g.alloc_or_llid == onu_id && g.grant_size > 0));
+        assert!(!bus.alloc_bindings.contains_key(&alloc));
+        assert!(!bus.gem_ds_bindings.contains_key(&gem));
+        assert!(!matches!(bus.gem_routes.get(&gem), Some(GemRoute::EthData)));
+        assert!(!bus.last_bwmap.iter().any(|g| g.alloc_or_llid == alloc));
+        assert!(!sysfs.gem_list_snapshot().contains(&gem));
     }
 }
 
@@ -1168,21 +1297,63 @@ impl OmciTransport for MockOmciTransport {
             )));
         }
 
+        let target = MockOnt::auth_target(&req);
+        #[cfg(test)]
+        if target.is_some() {
+            self.assert_management_only(&bus, onu_id);
+        }
         let ont = bus
             .onts
             .iter_mut()
             .find(|o| o.assigned_onu_id == Some(onu_id))
             .ok_or_else(|| OltError::Timeout(format!("ONU {} 未响应 OMCI", onu_id)))?;
 
-        let (resp, notif) = ont.handle_omci(&req);
-        let resp_bytes = resp.encode()?;
+        let fault = target.and_then(|attr| {
+            ont.auth_requests.push(attr);
+            ont.auth_fault
+                .and_then(|(me, mask, f)| (attr == (me, mask)).then_some(f))
+        });
+        let (mut resp, notif) = match fault {
+            Some(MockAuthFault::Timeout) => return Err(OltError::Timeout("模拟 OMCI 超时".into())),
+            Some(f @ (MockAuthFault::Unsupported | MockAuthFault::Error)) => {
+                let result = if f == MockAuthFault::Unsupported {
+                    OmciResult::NotSupported
+                } else {
+                    OmciResult::ProcessingError
+                };
+                (
+                    OmciMessage::new_response(
+                        req.tci,
+                        req.msg_type,
+                        req.format,
+                        req.me_class,
+                        req.me_instance,
+                        vec![result as u8],
+                    ),
+                    None,
+                )
+            }
+            _ => ont.handle_omci(&req),
+        };
+        if fault == Some(MockAuthFault::WrongTci) {
+            resp.tci ^= 1;
+        }
+        let mut resp_bytes = resp.encode()?;
+        if fault == Some(MockAuthFault::Malformed) {
+            resp_bytes.truncate(43);
+        }
         if let Some(n) = notif {
             let n_bytes = n.encode()?;
             bus.omci_notifications.push_back((onu_id, n_bytes));
         }
 
         // 3. 封装回上行 0x0701 线帧再解封装返回，完整验证 RX 路径
-        let wire_rx = encode_miniolt_rx_frame(onu_id, &resp_bytes)?;
+        let reply_id = if fault == Some(MockAuthFault::WrongOnu) {
+            onu_id ^ 1
+        } else {
+            onu_id
+        };
+        let wire_rx = encode_miniolt_rx_frame(reply_id, &resp_bytes)?;
         let (rx_onu, rx_payload) = decode_miniolt_rx_frame(&wire_rx)?;
         if rx_onu != onu_id {
             return Err(OltError::Protocol("0x0701 回程 ONU-ID 不一致".to_string()));
@@ -1210,7 +1381,7 @@ pub fn build_four_vendor_onts() -> Vec<MockOnt> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use std::sync::Arc;
@@ -1266,15 +1437,18 @@ mod tests {
         Ux3326Calibration::parse_5744(&blob).unwrap()
     }
 
-    fn make_engine(
+    pub(crate) fn make_engine(
         family: PonFamily,
         onts: Vec<MockOnt>,
         cfg: PolicyConfig,
     ) -> (OltEngine, Arc<Mutex<MockFiberBus>>, Arc<MemoryFttrSysfs>) {
         let bus = MockFiberBus::new(family, onts);
         let hal = Box::new(MockOltHal::new(Arc::clone(&bus)));
-        let omci_tx = Box::new(MockOmciTransport::new(Arc::clone(&bus)));
         let sysfs = Arc::new(MemoryFttrSysfs::new());
+        let omci_tx = Box::new(MockOmciTransport {
+            bus: Arc::clone(&bus),
+            check_gates: Some(Arc::clone(&sysfs)),
+        });
         let policy = MonitoringPolicy::new(cfg, Box::new(SharedMemorySysfs(Arc::clone(&sysfs))));
 
         let spi = Arc::new(InMemoryBus::new_zx279201());
@@ -1288,6 +1462,86 @@ mod tests {
             .with_ux3326(xcvr, Some(spi))
             .with_safety_guard(guard);
         (engine, bus, sysfs)
+    }
+
+    #[test]
+    fn loid_baseline_layout_and_fixed_width_round_trip() {
+        for (me, class, id_mask, pw_mask, status_mask) in [
+            (LoidMe::Ctc65530, 0xfffa, 0x4000, 0x2000, 0x1000),
+            (LoidMe::Itu256, 0x0100, 0x0040, 0x0020, 0x0010),
+        ] {
+            assert_eq!(me.class_id(), class);
+            let mut ont =
+                MockOnt::zte_zteg().with_loid(me, b"0012345678901234567890 !", b"ABCd1234! ~?");
+            ont.assigned_onu_id = Some(7);
+            let family = PonFamily::Gpon;
+            let bus = MockFiberBus::new(family, vec![ont]);
+            bus.lock().unwrap().gem_routes.insert(7, GemRoute::Omci);
+            let transport = MockOmciTransport::new(bus.clone());
+            let master = crate::omci::OmciMaster::new();
+            assert_eq!(
+                master.get_loid(&transport, family, 7, me).unwrap(),
+                Some(*b"0012345678901234567890 !")
+            );
+            let pw = master.get_loid_password(&transport, family, 7, me).unwrap();
+            assert!(pw.matches(b"ABCd1234! ~?"));
+            assert!(!pw.matches(b"ABCd1234! ~!"));
+            assert_eq!(format!("{pw:?}"), "[redacted]");
+            for status in 0..=4 {
+                master
+                    .set_loid_auth_status(&transport, family, 7, me, status)
+                    .unwrap();
+                assert_eq!(bus.lock().unwrap().onts[0].auth_status, Some((me, status)));
+            }
+            let shared = bus.lock().unwrap();
+            let ont = &shared.onts[0];
+            assert_eq!(&ont.auth_requests[..2], &[(me, id_mask), (me, pw_mask)]);
+            assert_eq!(&ont.auth_requests[2..], &[(me, status_mask); 5]);
+            assert_eq!(shared.omci_wire_tx_lengths, vec![108; 7]);
+            let raw_pw = format!("{:?}", b"ABCd1234! ~?");
+            assert!(!format!("{ont:?}").contains(&raw_pw));
+            let msg = OmciMessage::new_response(
+                3,
+                OmciMsgType::Get,
+                OmciFormat::Baseline,
+                class,
+                0,
+                b"ABCd1234! ~?".to_vec(),
+            );
+            assert!(!format!("{msg:?}").contains(&raw_pw));
+        }
+    }
+
+    #[test]
+    fn loid_mock_distinguishes_no_support_from_transport_faults() {
+        let me = LoidMe::Ctc65530;
+        let mut ont = MockOnt::zte_zteg().with_loid(me, b"short", b"test");
+        ont.assigned_onu_id = Some(7);
+        let family = PonFamily::Gpon;
+        let bus = MockFiberBus::new(family, vec![ont]);
+        bus.lock().unwrap().gem_routes.insert(7, GemRoute::Omci);
+        let transport = MockOmciTransport::new(bus.clone());
+        let master = crate::omci::OmciMaster::new();
+        let get = |me| master.get_loid(&transport, family, 7, me);
+        let mut expected = [0; 24];
+        expected[..5].copy_from_slice(b"short");
+        assert_eq!(get(me).unwrap(), Some(expected));
+        let pw = master.get_loid_password(&transport, family, 7, me).unwrap();
+        assert!(pw.matches(b"test\0\0\0\0\0\0\0\0"));
+        assert_eq!(get(LoidMe::Itu256).unwrap(), None);
+        let inject = |fault| bus.lock().unwrap().onts[0].auth_fault = Some((me, 0x4000, fault));
+        inject(MockAuthFault::Unsupported);
+        assert_eq!(get(me).unwrap(), None);
+        for fault in [
+            MockAuthFault::Timeout,
+            MockAuthFault::WrongTci,
+            MockAuthFault::WrongOnu,
+            MockAuthFault::Malformed,
+            MockAuthFault::Error,
+        ] {
+            inject(fault);
+            assert!(get(me).is_err());
+        }
     }
 
     #[test]

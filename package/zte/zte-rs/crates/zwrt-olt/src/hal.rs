@@ -264,6 +264,9 @@ pub enum OnuState {
     Offline,
     Discovered,
     Ranging,
+    AuthPending,
+    Authenticated,
+    Rejected,
     Active,
     OmciProvisioned,
     Los,
@@ -276,6 +279,9 @@ impl fmt::Display for OnuState {
             Self::Offline => "离线",
             Self::Discovered => "已发现",
             Self::Ranging => "测距中",
+            Self::AuthPending => "认证中",
+            Self::Authenticated => "已认证",
+            Self::Rejected => "认证未通过",
             Self::Active => "已激活",
             Self::OmciProvisioned => "业务已下发",
             Self::Los => "光信号丢失",
@@ -447,6 +453,11 @@ pub trait PonMacHal: Send + Sync {
     fn program_bwmap(&self, pon: u8, grants: &[GrantEntry]) -> Result<()>;
     fn bind_alloc(&self, pon: u8, alloc_id: u16, onu_id: u16, enable: bool) -> Result<()>;
     fn bind_gem_ds(&self, pon: u8, gem_id: u16, onu_id: u16, aes_en: bool) -> Result<()>;
+    /// Restore the all-zero GPON/XG(S)-PON downstream table entry. ONU 0 is
+    /// never allocated. Also withdraw the route, upstream grant and kernel GEM.
+    fn unbind_gem_ds(&self, pon: u8, gem_id: u16) -> Result<()> {
+        self.bind_gem_ds(pon, gem_id, 0, false)
+    }
     fn bind_gem_route(&self, pon: u8, gem_id: u16, route: GemRoute) -> Result<()>;
 }
 

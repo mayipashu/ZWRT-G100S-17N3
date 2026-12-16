@@ -13,7 +13,8 @@ var callOltOverview = rpc.declare({
 var callOltApply = rpc.declare({
 	object: 'luci.zte-pon',
 	method: 'olt_apply',
-	params: [ 'enabled', 'mode', 'policy_mode' ],
+	params: [ 'enabled', 'mode', 'policy_mode', 'auth_mode', 'auth_me', 'auth_profile',
+		'loid', 'loid_password', 'clear_loid_password' ],
 	expect: { '': {} }
 });
 
@@ -54,6 +55,49 @@ var OLT_POLICIES = [
 		desc: '仅通主路由，防横向互访'
 	}
 ];
+
+var AUTH_MODES = [
+	[ 'legacy', '原有接入方式（不认证）' ],
+	[ 'loid', '仅校验 LOID' ],
+	[ 'loid_pw', '校验 LOID 和密码' ],
+	[ 'accept_any', '允许所有光猫接入' ]
+];
+var AUTH_MES = [
+	[ 'auto', '自动（优先电信，再试国际标准）' ],
+	[ 'ctc_65530', '电信 CTC 65530' ],
+	[ 'itu_256', '国际标准 ONU-G 256' ]
+];
+var AUTH_PROFILES = [
+	[ 'ct_fttr', '电信 FTTR（subGateway，10 位全零密码）' ],
+	[ 'custom', '自定义' ]
+];
+
+function authSelect(field, label, options, onChange) {
+	return E('select', {
+		'class': 'ont_olt_select', 'data-field': field, 'aria-label': label, 'change': onChange
+	}, options.map(function(item) {
+		return E('option', { 'value': item[0] }, item[1]);
+	}));
+}
+
+function authRow(label, control, hint) {
+	return E('div', { 'class': 'ont_olt_form_row' }, [
+		E('div', { 'class': 'ont_olt_field_label' }, label),
+		E('div', {}, hint ? [ control, hint ] : [ control ])
+	]);
+}
+
+function authBadge(item) {
+	switch (item && item.auth_state) {
+	case 'legacy': return api.badge('muted', '未启用', false);
+	case 'pending': return api.badge('warn', '认证中', false);
+	case 'authenticated': return api.badge('ok', '认证通过', false);
+	case 'rejected':
+		var errors = { 2: 'LOID 不符', 3: '密码不符', 4: 'LOID 重复' };
+		return api.badge('err', errors[Number(item.auth_status)] || '认证失败', false);
+	default: return api.badge('muted', '未认证', false);
+	}
+}
 
 function pad2(n) {
 	return n < 10 ? ('0' + n) : String(n);
@@ -296,6 +340,7 @@ function normalizeOverview(raw, lastConfig) {
 	return {
 		_normalized: true,
 		ok: ok,
+		configLoaded: !!(data.config && data.config.enabled != null) || !!lastConfig,
 		running: serviceState === 'running',
 		canStop: enabled === 1 || serviceState === 'running' || serviceState === 'starting',
 		serviceState: serviceState,
@@ -306,7 +351,12 @@ function normalizeOverview(raw, lastConfig) {
 		config: {
 			enabled: enabled,
 			mode: mode,
-			policy_mode: policyMode
+			policy_mode: policyMode,
+			auth_mode: cfg.auth_mode || 'legacy',
+			auth_me: cfg.auth_me || 'auto',
+			auth_profile: cfg.auth_profile || 'ct_fttr',
+			loid: typeof cfg.loid === 'string' ? cfg.loid : '',
+			loid_password_set: cfg.loid_password_set === true
 		},
 		sysfs: {
 			present: api.flagOn(sysfs.present),
@@ -337,6 +387,9 @@ function renderOnusTable(list) {
 					E('th', {}, '序列号'),
 					E('th', {}, '厂商'),
 					E('th', {}, '状态'),
+					E('th', {}, '认证'),
+					E('th', {}, '认证协议'),
+					E('th', {}, '上报的 LOID'),
 					E('th', {}, '收光'),
 					E('th', {}, '发光'),
 					E('th', {}, '链路'),
@@ -348,6 +401,10 @@ function renderOnusTable(list) {
 				var snTxt = (item && item['序列号']) ? String(item['序列号']) : '-';
 				var vendorTxt = (item && item['厂商识别码']) ? String(item['厂商识别码']) : '-';
 				var stateTxt = (item && item['状态']) ? String(item['状态']) : '未知';
+				var authMe = item && item.auth_me === 'ctc_65530' ? 'CTC 65530'
+					: (item && item.auth_me === 'itu_256' ? 'ONU-G 256' : '-');
+				var loidCell = E('td', { 'class': 'zont-mono', 'style': 'white-space:pre;' });
+				setText(loidCell, item && item.loid);
 				var rxTxt = fmtMetric(item ? item['接收光功率dBm'] : null, 2, 'dBm', true);
 				var txTxt = fmtMetric(item ? item['发射光功率dBm'] : null, 2, 'dBm', true);
 				var healthTxt = (item && item['光链路健康']) ? String(item['光链路健康']) : '未知';
@@ -359,6 +416,9 @@ function renderOnusTable(list) {
 					E('td', { 'class': 'zont-mono' }, snTxt),
 					E('td', { 'class': 'zont-mono' }, vendorTxt),
 					E('td', {}, api.badge(onuStateTone(stateTxt), stateTxt, false)),
+					E('td', {}, authBadge(item)),
+					E('td', {}, authMe),
+					loidCell,
 					E('td', { 'class': 'zont-mono' }, rxTxt),
 					E('td', { 'class': 'zont-mono' }, txTxt),
 					E('td', {}, api.badge(alarmLevelTone(healthTxt), healthTxt, false)),
@@ -444,16 +504,14 @@ return view.extend({
 
 	refreshOverview: function(syncForm, savedConfig) {
 		var self = this;
-		var lastConfig = savedConfig || this.overview.config;
+		var lastConfig = savedConfig || (this.overview.configLoaded ? this.overview.config : null);
 		this.setBusy(true);
 		return callOltOverview().then(function(res) {
 			self.loadError = null;
 			self.overview = normalizeOverview(res, lastConfig);
 			if (syncForm !== false) {
-				self.formState = {
-					mode: self.overview.config.mode,
-					policy_mode: self.overview.config.policy_mode
-				};
+				self.formState = Object.assign({}, self.overview.config);
+				self.syncAuthControls(true);
 			}
 			self.patchDom();
 		}).catch(function(err) {
@@ -468,18 +526,45 @@ return view.extend({
 
 	applySettings: function(enabledOverride) {
 		var self = this;
+		/* Ignore unsaved drafts on stop, including invalid credentials. */
+		var stop = enabledOverride === 0;
+		var cfg = stop ? this.overview.config : this.formState;
 		var nextEnabled = (enabledOverride === 0 || enabledOverride === 1)
 			? enabledOverride
 			: this.overview.config.enabled;
-		var nextMode = (this.formState && this.formState.mode) ? this.formState.mode : 'gpon';
-		var nextPolicy = (this.formState && this.formState.policy_mode === 'surveillance')
-			? 'surveillance' : 'transparent';
-
+		var nextMode = cfg.mode;
+		var nextPolicy = cfg.policy_mode;
+		var r = this.refs;
+		var requireId = cfg.auth_profile === 'custom' && (cfg.auth_mode === 'loid' || cfg.auth_mode === 'loid_pw');
+		var requirePassword = requireId && cfg.auth_mode === 'loid_pw';
+		var loid = !stop && requireId ? r.loid.value : this.overview.config.loid;
+		var password = !stop && requirePassword ? r.loidPassword.value : '';
+		var clear = !stop && !requirePassword && r.clearPassword.checked ? 1 : 0;
+		if (!stop && (!this.overview.configLoaded || cfg.auth_mode === 'invalid')) {
+			api.notify('warning', '请刷新状态并确认下挂认证方式。');
+			return Promise.resolve();
+		}
+		if (!stop && nextMode.indexOf('epon-') === 0 && cfg.auth_mode !== 'legacy') {
+			api.notify('warning', 'EPON 不使用 OMCI，请选择原有接入方式。');
+			return Promise.resolve();
+		}
+		if (!stop && requireId && (!loid || loid.length > 24 || /[^ -~]/.test(loid))) {
+			api.notify('warning', 'LOID 请输入 1 至 24 个可打印的 ASCII 字符。');
+			return Promise.resolve();
+		}
+		if (!stop && requirePassword && ((!password && !cfg.loid_password_set) || password.length > 12 || /[^ -~]/.test(password))) {
+			api.notify('warning', '密码请输入 1 至 12 个可打印的 ASCII 字符。');
+			return Promise.resolve();
+		}
 		this.setBusy(true);
-		return callOltApply(nextEnabled, nextMode, nextPolicy).then(function(res) {
+		r.loidPassword.value = '';
+		var request = stop ? callOltApply(0, nextMode, nextPolicy)
+			: callOltApply(nextEnabled, nextMode, nextPolicy, cfg.auth_mode, cfg.auth_me,
+				cfg.auth_profile, loid, password, clear);
+		return request.then(function(res) {
 			/* A failed start can still save the switch, even if the next status read fails. */
 			var savedConfig = res && res.config_saved === true
-				? { enabled: nextEnabled, mode: nextMode, policy_mode: nextPolicy } : null;
+				? Object.assign({}, cfg, { enabled: nextEnabled, loid: loid }) : null;
 			/* Always verify runtime state via refreshOverview before announcing completion. */
 			return self.refreshOverview(true, savedConfig).then(function() {
 				if (!res || res.ok !== true) {
@@ -517,8 +602,8 @@ return view.extend({
 					api.notify('warning', '配置已保存，当前服务状态为“' + serviceStateMeta(st).text + '”，尚未确认激活。');
 				}
 			});
-		}).catch(function(err) {
-			api.notify('error', (err && err.message) ? err.message : String(err));
+		}).catch(function() {
+			api.notify('error', '提交下联光口配置失败，请刷新状态后重试。');
 			self.setBusy(false);
 		});
 	},
@@ -561,6 +646,33 @@ return view.extend({
 			card.el.className = 'zont-mode-card ont_olt_policy_card' + (isAct ? ' is-active' : '');
 			card.el.setAttribute('aria-checked', isAct ? 'true' : 'false');
 		}
+	},
+
+	syncAuthControls: function(reset) {
+		var r = this.refs;
+		var cfg = this.formState;
+		if (reset) {
+			r.authMode.value = cfg.auth_mode;
+			r.authMe.value = cfg.auth_me;
+			r.authProfile.value = cfg.auth_profile;
+			r.loid.value = cfg.loid;
+			r.loidPassword.value = '';
+			r.loidPassword.placeholder = cfg.loid_password_set ? '••••••••（留空保留）' : '最多 12 个字符';
+			r.clearPassword.checked = false;
+		}
+		var check = cfg.auth_mode === 'loid' || cfg.auth_mode === 'loid_pw';
+		var custom = check && cfg.auth_profile === 'custom';
+		var usePassword = custom && cfg.auth_mode === 'loid_pw';
+		r.authMeRow.style.display = cfg.auth_mode === 'legacy' ? 'none' : '';
+		r.authProfileRow.style.display = check ? '' : 'none';
+		r.loidRow.style.display = custom ? '' : 'none';
+		r.passwordRow.style.display = usePassword ? '' : 'none';
+		r.clearPasswordRow.style.display = cfg.loid_password_set && !usePassword ? '' : 'none';
+		if (!usePassword)
+			r.loidPassword.value = '';
+		else
+			r.clearPassword.checked = false;
+		r.authHint.style.display = cfg.auth_mode === 'accept_any' ? '' : 'none';
 	},
 
 	patchDom: function() {
@@ -705,10 +817,7 @@ return view.extend({
 	render: function(initialData) {
 		var self = this;
 		this.overview = normalizeOverview(initialData);
-		this.formState = {
-			mode: this.overview.config.mode,
-			policy_mode: this.overview.config.policy_mode
-		};
+		this.formState = Object.assign({}, this.overview.config);
 
 		var r = { policyCards: [] };
 		this.refs = r;
@@ -760,6 +869,30 @@ return view.extend({
 		}, OLT_MODE_OPTIONS.map(function(opt) {
 			return E('option', { 'value': opt.value }, opt.label);
 		}));
+
+		function onAuthChange(ev) {
+			self.formState[ev.currentTarget.getAttribute('data-field')] = ev.currentTarget.value;
+			self.syncAuthControls(false);
+		}
+		r.authMode = authSelect('auth_mode', '下挂认证', AUTH_MODES, onAuthChange);
+		r.authMe = authSelect('auth_me', '认证协议', AUTH_MES, onAuthChange);
+		r.authProfile = authSelect('auth_profile', '认证资料', AUTH_PROFILES, onAuthChange);
+		r.loid = E('input', {
+			'type': 'text', 'class': 'ont_olt_select', 'data-field': 'loid', 'aria-label': '逻辑标识',
+			'maxlength': 24, 'autocomplete': 'off', 'placeholder': '最多 24 个字符', 'spellcheck': 'false'
+		});
+		r.loidPassword = E('input', {
+			'type': 'password', 'class': 'ont_olt_select', 'data-field': 'loid_password', 'aria-label': '认证密码',
+			'maxlength': 12, 'autocomplete': 'new-password'
+		});
+		r.clearPassword = E('input', { 'type': 'checkbox', 'data-field': 'clear_loid_password' });
+		r.clearPasswordRow = authRow('已保存的密码', E('label', {}, [ r.clearPassword, ' 清除自定义密码' ]));
+		r.authHint = E('div', { 'class': 'ont_olt_field_hint' }, '尝试读取 LOID，但不核对。自动模式下也允许不支持 LOID 的光猫接入。');
+		r.authMeRow = authRow('认证协议', r.authMe);
+		r.authProfileRow = authRow('认证资料', r.authProfile);
+		r.loidRow = authRow('逻辑标识（LOID）', r.loid);
+		r.passwordRow = authRow('认证密码', r.loidPassword);
+		this.syncAuthControls(true);
 
 		var policyCardEls = OLT_POLICIES.map(function(item) {
 			var cardEl = E('button', {
@@ -826,6 +959,8 @@ return view.extend({
 				E('div', { 'class': 'ont_olt_field_label' }, '下联 PON 制式'),
 				E('div', {}, [ r.modeSelect ])
 			]),
+			authRow('下挂认证', r.authMode, r.authHint),
+			r.authMeRow, r.authProfileRow, r.loidRow, r.passwordRow, r.clearPasswordRow,
 			E('div', { 'class': 'ont_olt_section_label' }, '组网模式'),
 			E('div', { 'class': 'ont_olt_policy_grid', 'role': 'radiogroup', 'aria-label': '组网模式' }, policyCardEls),
 			E('div', { 'class': 'ont_olt_actions' }, [

@@ -90,6 +90,8 @@ v2.0.0 使用原生轻量首页取代原 `quickstart`，用内核级 `ksmbd` 替
 
 接入制式要与运营商线路一致。XG-PON 显示 O5 时还需检查业务就绪和 WAN 地址。FTTR 下行 Mini-OLT 配备 ZX279201 双寄存器硬件激光互锁，服务停止或异常退出时自动关断 1490nm 发射；无物理从光猫接入时无法核对从设备注册与下行转发。各字段的来源和限制见[光猫模块核对记录](docs/PON_VALIDATION_ZH.md)。
 
+**下联从光猫认证**：原生 `zwrt-olt` 默认沿用 `legacy`，升级后不强制认证。GPON / XG(S)-PON 可选仅校验 LOID、同时校验密码或 `accept_any`。自动模式先试电信 CTC 65530（`0xFFFA`），再试 ONU-G 256（`0x0100`）。支持电信 FTTR 预设（`ct_fttr`：`subGateway` / `0000000000`）和自定义资料。`AuthPending` 期间只开放管理通道；密码经 `0600` 文件载入，不在命令行或状态页显示。已通过 `mock_ont` 仿真，仍待中国电信 FTTR 从光猫实机验证。详见[认证流程和放行条件](docs/architecture/03-zx279201-miniolt-and-10gepon.md#downstream-loid)。
+
 ## Wi-Fi 7 与硬件加速
 
 **v1.4.0 默认启用双频 MLD 硬件无线卸载（MLD WOE Direct）与省电协同保护。** 符合条件的单链及 5 GHz 初始关联 MLO 下行流量由 NPU 经 TCF 队列直送无线发送环，CPU 负责回收、接收、省电暂存与管理帧。实际状态以运行时读数为准。

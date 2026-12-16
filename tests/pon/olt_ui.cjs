@@ -61,7 +61,7 @@ assert.deepEqual(menuJson['admin/ont/olt'], {
 // ACL strict non-wildcard boundary
 assert.equal(aclRaw.includes('*'), false, 'ACL must never contain wildcard *');
 assert.deepEqual(aclJson.read.ubus['luci.zte-pon'], ['olt_overview']);
-assert.deepEqual(aclJson.write.ubus['luci.zte-pon'], ['olt_apply', 'olt_discover']);
+assert.deepEqual(aclJson.write.ubus['luci.zte-pon'], ['olt_apply', 'olt_set', 'olt_discover']);
 assert.equal(aclJson.read.ubus['luci.zte-pon'].includes('olt_apply'), false);
 assert.equal(aclJson.read.ubus['luci.zte-pon'].includes('olt_discover'), false);
 assert.equal(Object.keys(aclJson.read.file || {}).some(k => /zwrt-olt/.test(k)), false, 'zwrt-olt must stay behind scoped rpcd plugin');
@@ -71,6 +71,9 @@ assert.equal(Object.keys(aclJson.write.file || {}).some(k => /zwrt-olt/.test(k))
 assert.match(uciCfgRaw, /^\s*option\s+enabled\s+'0'$/m);
 assert.match(uciCfgRaw, /^\s*option\s+mode\s+'gpon'$/m);
 assert.match(uciCfgRaw, /^\s*option\s+policy_mode\s+'transparent'$/m);
+assert.match(uciCfgRaw, /^\s*option\s+auth_mode\s+'legacy'$/m);
+assert.match(uciCfgRaw, /^\s*option\s+auth_me\s+'auto'$/m);
+assert.match(uciCfgRaw, /^\s*option\s+auth_profile\s+'ct_fttr'$/m);
 assert.match(mkRaw, /\/etc\/config\/zwrt-olt/);
 assert.doesNotMatch(mkRaw, /zwrt-olt\s+(?:enable|start)/);
 
@@ -114,6 +117,7 @@ function runRpcdAndInitTests() {
 			'#!/bin/sh',
 			'DB="' + uciFile + '"',
 			'[ "$1" = "-q" ] && shift',
+			'case "$*" in *loid_password=*) touch "$DB.argv-leak"; exit 2 ;; esac',
 			'case "$1" in',
 			'get)',
 			'  awk -F= -v k="$2" \'$1 == k { v = substr($0, length($1)+2) } END { if (v != "") print v }\' "$DB"',
@@ -123,6 +127,18 @@ function runRpcdAndInitTests() {
 			'  grep -v "^${k}=" "$DB" > "$DB.tmp" 2>/dev/null || true',
 			'  printf "%s=%s\\n" "$k" "$v" >> "$DB.tmp"',
 			'  mv "$DB.tmp" "$DB"',
+			'  ;;',
+			'delete)',
+			'  grep -v "^$2=" "$DB" > "$DB.tmp" || true',
+			'  mv "$DB.tmp" "$DB"',
+			'  ;;',
+			'batch)',
+			'  python3 -B -c \'import pathlib, shlex, sys',
+			'db = pathlib.Path(sys.argv[1])',
+			'cmd, assignment = shlex.split(sys.stdin.read())',
+			'assert cmd == "set" and assignment.startswith("zwrt-olt.main.loid_password=")',
+			'lines = [line for line in db.read_text().splitlines() if not line.startswith("zwrt-olt.main.loid_password=")]',
+			'db.write_text("\\n".join(lines + [assignment, ""]))\' "$DB"',
 			'  ;;',
 			'commit)',
 			'  printf "uci commit %s\\n" "$2" >> "' + logFile + '"',
@@ -205,6 +221,7 @@ function runRpcdAndInitTests() {
 		const rpcdEnv = Object.assign({}, process.env, {
 			PATH: binDir + ':' + (process.env.PATH || '/usr/bin:/bin'),
 			UCI_BIN: mockUci,
+			ZWRT_OLT_CONFIG_FILE: uciFile,
 			ZWRT_OLT_BIN: mockOlt,
 			ZWRT_OLT_INIT: mockInit,
 			ZWRT_OLT_STATE_FILE: stateFile,
@@ -225,6 +242,10 @@ function runRpcdAndInitTests() {
 		// 2a. list includes all OLT & legacy methods
 		const listJson = JSON.parse(execFileSync('/bin/sh', [rpcdPath, 'list'], { env: rpcdEnv, encoding: 'utf8' }));
 		assert.ok(listJson.olt_overview && listJson.olt_apply && listJson.olt_discover);
+		assert.deepEqual(listJson.olt_apply, listJson.olt_set);
+		for (const key of ['auth_mode', 'auth_me', 'auth_profile', 'loid', 'loid_password'])
+			assert.equal(listJson.olt_set[key], 'string');
+		assert.equal(listJson.olt_set.clear_loid_password, 0);
 		assert.ok(listJson.status_json && listJson.cleanup_download);
 
 		// 2b. olt_overview when stopped -> single lightweight passive `status` call (never spawns duplicate `diag`!)
@@ -234,7 +255,10 @@ function runRpcdAndInitTests() {
 		assert.equal(ovStopped.running, false);
 		assert.equal(ovStopped.service_state, 'stopped');
 		assert.equal(ovStopped.source, 'on-demand');
-		assert.deepEqual(ovStopped.config, { enabled: 0, mode: 'gpon', policy_mode: 'transparent' });
+		assert.deepEqual(ovStopped.config, {
+			enabled: 0, mode: 'gpon', policy_mode: 'transparent',
+			auth_mode: 'legacy', auth_me: 'auto', auth_profile: 'ct_fttr', loid: '', loid_password_set: false
+		});
 		assert.equal(ovStopped.sysfs.present, true);
 		assert.equal(ovStopped.sysfs.client_isolate, 0);
 		assert.equal(ovStopped.sysfs.isolate_drops, 6);
@@ -265,7 +289,8 @@ function runRpcdAndInitTests() {
 		fs.writeFileSync(stateFile, JSON.stringify({
 			...freshSnapshot('xgpon'),
 			status: { ...freshSnapshot('xgpon').status, '在线从光猫数': 2, '已登记从光猫总数': 2, '已拦截横向帧数': 19, '当前活跃告警数': 1 },
-			onus: { '从光猫列表': [{ '编号': 1, '序列号': 'ZTEG11223344', '厂商识别码': 'ZTEG', '状态': '业务已下发', '已桥接网口数': 4, '光链路健康': '正常', '接收光功率dBm': -17.2, '发射光功率dBm': 2.1 }] },
+			onus: { '从光猫列表': [{ '编号': 1, '序列号': 'ZTEG11223344', '厂商识别码': 'ZTEG', '状态': '业务已下发', '已桥接网口数': 4, '光链路健康': '正常', '接收光功率dBm': -17.2, '发射光功率dBm': 2.1,
+				auth_state: 'authenticated', auth_status: 1, auth_me: 'ctc_65530', loid: 'subGateway' }] },
 			alarms: { '告警列表': [{ '序号': 1, '时间戳秒': 120, '从光猫编号': 2, '序列号': 'HWTC55667788', '类型': '接收光衰预警', '级别': '预警', '当前活跃': true, '描述': '接收光功率偏弱' }] },
 			diag: { '光模块型号': 'UX3326S', '硬件就绪': true, '激光已开启': true, '发射光功率dBm': 2.5, '模块温度C': 45.2, '偏置电流mA': 14.1, '供电电压V': 3.31, '光衰告警级别': '正常', '掉电复位告警': false },
 		}));
@@ -275,6 +300,14 @@ function runRpcdAndInitTests() {
 		assert.equal(ovSnap.service_state, 'running');
 		assert.equal(ovSnap.source, 'snapshot');
 		assert.equal(ovSnap.snapshot.status['在线从光猫数'], 2);
+		const authOnu = ovSnap.snapshot.onus['从光猫列表'][0];
+		assert.deepEqual([authOnu.auth_state, authOnu.auth_status, authOnu.auth_me, authOnu.loid],
+			['authenticated', 1, 'ctc_65530', 'subGateway']);
+		authOnu.loid_password = 'not-public';
+		fs.writeFileSync(stateFile, JSON.stringify(ovSnap.snapshot));
+		const unexpected = callRpcd('olt_overview');
+		assert.equal(unexpected.snapshot, null);
+		assert.doesNotMatch(JSON.stringify(unexpected), /not-public|"loid_password":/);
 		assert.equal(fs.readFileSync(logFile, 'utf8'), '', 'Snapshot mode must not spawn zwrt-olt');
 
 		const snapshot = freshSnapshot('gpon');
@@ -485,6 +518,57 @@ function runRpcdAndInitTests() {
 		assert.match(stopLog, /init stop/);
 		assert.match(stopLog, /zwrt-olt laser-off/);
 
+		// Strict ASCII, presence vs. empty, and stdin-only protected persistence.
+		const base = { enabled: 0, mode: 'gpon', policy_mode: 'transparent' };
+		const custom = { ...base, auth_mode: 'loid_pw', auth_me: 'itu_256', auth_profile: 'custom', loid: 'a'.repeat(24) };
+		const secret = " a'\\#;\"$=x! ";
+		assert.equal(secret.length, 12);
+		const beforeAuth = fs.readFileSync(uciFile, 'utf8');
+		fs.writeFileSync(logFile, '');
+		for (const bad of [
+			{ auth_mode: '' }, { auth_mode: 'bogus' }, { auth_me: 'auto\n' }, { auth_profile: 'unknown' },
+			{ loid: 'a'.repeat(25) }, { loid: '试' }, { loid: 'a\n' }, { loid: 'a\u0000' }, { loid: {} },
+			{ loid_password: 'a'.repeat(13) }, { loid_password: 'a\t' }, { loid_password: 'a\n' },
+			{ loid_password: '\u007f' }, { loid_password: '非' }, { loid_password: [] }, { loid_password: null },
+			{ clear_loid_password: 2 }, { clear_loid_password: 1, loid_password: 'abc' },
+			{ auth_mode: 'loid', auth_profile: 'custom', loid: '' }, { auth_mode: 'loid', mode: 'epon-1g' }, custom
+		]) {
+			const response = callRpcd('olt_set', { ...base, ...bad });
+			assert.equal(response.config_saved, false);
+		}
+		for (const encoded of ['\\u0000', '\\u001f', '\\u007f', '\\u4e00']) {
+			const payload = JSON.stringify(base).slice(0, -1) + ',"loid_password":"x' + encoded + '"}';
+			assert.equal(callRpcd('olt_set', payload).config_saved, false);
+		}
+		assert.equal(fs.readFileSync(uciFile, 'utf8'), beforeAuth);
+		assert.equal(fs.readFileSync(logFile, 'utf8'), '');
+		assert.equal(callRpcd('olt_set', { ...custom, loid_password: secret }).ok, true);
+		assert.equal(fs.statSync(uciFile).mode & 0o777, 0o600);
+		for (const patch of [{}, { loid_password: '' }]) {
+			assert.equal(callRpcd('olt_apply', { ...base, ...patch }).ok, true);
+			const ov = callRpcd('olt_overview');
+			assert.deepEqual(ov.config, { ...custom, loid_password_set: true });
+			assert.equal(JSON.stringify(ov).includes(JSON.stringify(secret)), false);
+			assert.equal(fs.readFileSync(uciFile, 'utf8').includes('zwrt-olt.main.loid_password=' + secret + '\n'), true);
+		}
+		assert.equal(callRpcd('olt_set', { ...base, clear_loid_password: 1 }).config_saved, false);
+		const loidText = ' ID="A"\\$;# ';
+		assert.equal(callRpcd('olt_set', { ...base, auth_mode: 'loid', auth_me: 'ctc_65530', loid: loidText, clear_loid_password: 1 }).ok, true);
+		const cleared = callRpcd('olt_overview').config;
+		assert.equal(cleared.loid, loidText);
+		assert.equal(cleared.loid_password_set, false);
+		assert.equal(fs.readFileSync(uciFile, 'utf8').includes('loid_password='), false);
+		assert.equal(fs.existsSync(uciFile + '.argv-leak'), false);
+		assert.equal(fs.readFileSync(logFile, 'utf8').includes(secret), false);
+		// An invalid persisted policy blocks enabling but must not prevent a stop.
+		fs.writeFileSync(uciFile, beforeAuth + 'zwrt-olt.main.enabled=1\nzwrt-olt.main.auth_mode=invalid\n');
+		const badConfig = callRpcd('olt_overview');
+		assert.equal(badConfig.ok, false);
+		assert.equal(badConfig.config.enabled, 1);
+		assert.equal(callRpcd('olt_apply', { ...base, enabled: 1 }).config_saved, false);
+		assert.equal(callRpcd('olt_apply', base).ok, true);
+		assert.match(fs.readFileSync(uciFile, 'utf8'), /auth_mode=invalid/);
+
 		// 2i. Test real /etc/init.d/zwrt-olt start_service & stop_service:
 		//     enabled=0 -> zero process & zero sysfs touches;
 		//     enabled=1 -> full cold-start provisioning, SerDes/netdev/bridge verify, conflict guard & rollback!
@@ -626,6 +710,9 @@ function runRpcdAndInitTests() {
 		const ipOutSym = fs.readFileSync(ipLog, 'utf8');
 		assert.match(pOutSym, /PROCD_OPEN/);
 		assert.match(pOutSym, /--mode gpon-sym serve --state-file .* --policy transparent --isolate off --enable-laser/);
+		assert.ok(pOutSym.includes('--auth-config ' + path.join(runDir, 'auth.conf')));
+		assert.doesNotMatch(pOutSym, /--loid-password/);
+		assert.equal(fs.statSync(path.join(runDir, 'auth.conf')).mode & 0o777, 0o600);
 		assert.equal(fs.readFileSync(path.join(ethSysfs, 'companion_miniolt_enable'), 'utf8').trim(), '1');
 		assert.equal(fs.readFileSync(path.join(spiDevDir, 'fttr_ctrl'), 'utf8').trim(), 'tx_disable=1');
 		assert.equal(fs.readFileSync(path.join(fttrNetDir, 'fttr_gem_list'), 'utf8'), '\n');
@@ -939,6 +1026,14 @@ async function runFrontendTests() {
 	assert.deepEqual(modeValues, ['gpon', 'gpon-sym', 'xgpon', 'xgspon', 'epon-1g', 'epon-10g']);
 	const gponSymOption = oltView.refs.modeSelect.children.find(o => o.attr.value === 'gpon-sym');
 	assert.equal(gponSymOption.textContent, 'GPON-SYM 2.5G 对称（中兴 FTTR 从机）');
+	assert.deepEqual(oltView.refs.authMode.children.map(o => o.attr.value), ['legacy', 'loid', 'loid_pw', 'accept_any']);
+	assert.deepEqual(oltView.refs.authMe.children.map(o => o.attr.value), ['auto', 'ctc_65530', 'itu_256']);
+	assert.deepEqual(oltView.refs.authProfile.children.map(o => o.attr.value), ['ct_fttr', 'custom']);
+	assert.equal(oltView.refs.authMeRow.style.display, 'none');
+	assert.equal(oltView.refs.loid.attr.maxlength, 24);
+	assert.equal(oltView.refs.loidPassword.attr.maxlength, 12);
+	assert.equal(oltView.refs.loidPassword.attr.type, 'password');
+	const authDefaults = ['legacy', 'auto', 'ct_fttr', '', '', 0];
 
 	// 3b. Running state with UX3326 DDM, power-reset alarm, ONUs, alarms, isolation drops & XSS payload
 	const xss = '<img src=x onerror=alert(1)>';
@@ -983,10 +1078,12 @@ async function runFrontendTests() {
 				'从光猫列表': [
 					{
 						'编号': 1, '序列号': 'ZTEG12345678', '厂商识别码': 'ZTEG', '状态': '业务已下发',
+						auth_state: 'authenticated', auth_status: 1, auth_me: 'ctc_65530', loid: 'subGateway',
 						'已桥接网口数': 4, '光链路健康': '正常', '接收光功率dBm': -18.25, '发射光功率dBm': 2.10
 					},
 					{
 						'编号': 2, '序列号': 'HWTC' + xss, '厂商识别码': 'HWTC', '状态': '已上线',
+						auth_state: 'rejected', auth_status: 4, auth_me: 'itu_256', loid: xss,
 						'已桥接网口数': 1, '光链路健康': '预警', '接收光功率dBm': -28.40, '发射光功率dBm': 1.80
 					}
 				]
@@ -1025,6 +1122,9 @@ async function runFrontendTests() {
 
 	const onuRows = allNodes(r.onuTableWrap).filter(n => n.tag === 'tbody')[0].children;
 	assert.equal(onuRows.length, 2);
+	assert.match(onuRows[0].textContent, /认证通过CTC 65530subGateway/);
+	assert.match(onuRows[1].textContent, /LOID 重复ONU-G 256/);
+	assert.ok(onuRows[1].textContent.includes(xss));
 	assert.equal(allNodes(r.onuTableWrap).some(n => n.tag === 'img'), false, 'XSS payload in SN must never create DOM elements');
 	const alarmRows = allNodes(r.alarmTableWrap).filter(n => n.tag === 'tbody')[0].children;
 	assert.equal(alarmRows.length, 2);
@@ -1042,7 +1142,7 @@ async function runFrontendTests() {
 	rpcCalls.length = 0;
 	await oltView.applySettings(null);
 	const applyCall = rpcCalls.find(c => c.method === 'olt_apply');
-	assert.deepEqual(applyCall.args, [1, 'xgpon', 'transparent']);
+	assert.deepEqual(applyCall.args, [1, 'xgpon', 'transparent', ...authDefaults]);
 
 	// Switch back to surveillance and run discover
 	survCard.click();
@@ -1059,7 +1159,7 @@ async function runFrontendTests() {
 	rpcCalls.length = 0;
 	await oltView.applySettings(1);
 	const symApplyCall = rpcCalls.find(c => c.method === 'olt_apply');
-	assert.deepEqual(symApplyCall.args, [1, 'gpon-sym', 'surveillance']);
+	assert.deepEqual(symApplyCall.args, [1, 'gpon-sym', 'surveillance', ...authDefaults]);
 	assert.match(notices.at(-1)[1], /GPON-SYM 2\.5G 对称（中兴 FTTR 从机）/);
 	assert.match(r.statusText.textContent, /GPON-SYM 2\.5G 对称（中兴 FTTR 从机）/);
 	assert.equal(r.modeSelect.value, 'gpon-sym');
@@ -1168,9 +1268,56 @@ async function runFrontendTests() {
 			await oltView.refreshOverview(true);
 			rpcCalls.length = 0;
 			await applyBtn.attr.click();
-			assert.deepEqual(rpcCalls[0].args, [1, 'gpon', 'transparent'], 'Retry/apply from ' + c.svc);
+			assert.deepEqual(rpcCalls[0].args, [1, 'gpon', 'transparent', ...authDefaults], 'Retry/apply from ' + c.svc);
 		}
 	}
+
+	// Auth fields are conditional. Only the password input holds an unsaved secret.
+	const auth = oltView.refs;
+	const change = (el, value) => { el.value = value; el.trigger('change'); };
+	change(auth.authMode, 'accept_any');
+	assert.equal(auth.authMeRow.style.display, '');
+	assert.equal(auth.authProfileRow.style.display, 'none');
+	assert.equal(auth.authHint.style.display, '');
+	change(auth.authMode, 'loid');
+	change(auth.authMe, 'itu_256');
+	change(auth.authProfile, 'custom');
+	assert.equal(auth.loidRow.style.display, '');
+	assert.equal(auth.passwordRow.style.display, 'none');
+	change(auth.authMode, 'loid_pw');
+	assert.equal(auth.passwordRow.style.display, '');
+	rpcCalls.length = 0;
+	auth.loid.value = 'x'.repeat(25);
+	await oltView.applySettings(1);
+	auth.loid.value = 'x'.repeat(24);
+	auth.loidPassword.value = 'a\r';
+	await oltView.applySettings(1);
+	assert.equal(rpcCalls.length, 0);
+	auth.loidPassword.value = 'q'.repeat(12);
+	assert.equal('loid_password' in oltView.formState, false);
+	await oltView.applySettings(1);
+	assert.deepEqual(rpcCalls[0].args, [1, 'gpon', 'transparent', 'loid_pw', 'itu_256', 'custom',
+		'x'.repeat(24), 'q'.repeat(12), 0]);
+	assert.equal(auth.loidPassword.value, '');
+	assert.equal(JSON.stringify(notices).includes('q'.repeat(12)), false);
+	currentOverview.config = { ...currentOverview.config, auth_mode: 'loid_pw', auth_profile: 'custom',
+		auth_me: 'auto', loid: 'saved-device', loid_password_set: true };
+	await oltView.refreshOverview(true);
+	assert.equal(auth.loid.value, 'saved-device');
+	assert.equal(auth.loidPassword.value, '');
+	assert.match(auth.loidPassword.placeholder, /••••/);
+	change(auth.authMode, 'loid');
+	assert.equal(auth.clearPasswordRow.style.display, '');
+	auth.clearPassword.checked = true;
+	rpcCalls.length = 0;
+	await oltView.applySettings(1);
+	assert.deepEqual(rpcCalls[0].args.slice(3), ['loid', 'auto', 'custom', 'saved-device', '', 1]);
+	change(auth.authMode, 'loid_pw');
+	change(auth.authProfile, 'custom');
+	auth.loid.value = '';
+	rpcCalls.length = 0;
+	await auth.toggleBtn.attr.click();
+	assert.deepEqual(rpcCalls[0].args, [0, 'gpon', 'transparent'], 'Invalid auth draft must not prevent stop');
 
 	// A saved but unsuccessful start must remain reversible if the status read also fails.
 	const submitted = [];

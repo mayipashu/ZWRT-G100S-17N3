@@ -7,6 +7,7 @@
 //! - XG-PON & XGS-PON (ITU-T G.987.3 / G.9807.1) via [`xgpon::XgponMacHal`]
 //! - 1G-EPON & 10G-EPON (IEEE 802.3ah / 802.3av + CTC 3.0) via [`epon::EponMacHal`]
 
+mod auth;
 pub mod bus;
 pub mod daemon;
 pub mod epon;
@@ -199,7 +200,7 @@ fn print_cli_help() {
          \x20 status                                                 输出当前 OLT 状态及光模块 JSON\n\
          \x20 diag                                                   输出 UX3326S 光模块实时诊断 JSON\n\
          \x20 laser-off                                              一次性安全关光并拉低 GPIO6 复位\n\
-         \x20 serve [--state-file 路径] [--policy transparent|surveillance] [--isolate on|off] [--enable-laser]\n\
+         \x20 serve [--state-file 路径] [--auth-config 路径] [--policy transparent|surveillance] [--isolate on|off] [--enable-laser]\n\
          \x20                                                        按需前台运行测距与监控服务（开光须由系统服务监管）\n\
          \x20 onus                                                   列出在线从光猫列表 JSON\n\
          \x20 discover [--state-file 路径]                           向运行中服务转发一次静默发现窗口（离线拒绝）\n\

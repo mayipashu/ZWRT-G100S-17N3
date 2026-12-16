@@ -11,6 +11,7 @@ USE_PROCD=1
 
 ZWRT_OLT_BIN="${ZWRT_OLT_BIN:-/usr/sbin/zwrt-olt}"
 ZWRT_OLT_STATE_DIR="${ZWRT_OLT_STATE_DIR:-/var/run/zwrt-olt}"
+ZWRT_OLT_AUTH_FILE="$ZWRT_OLT_STATE_DIR/auth.conf"
 ZWRT_OLT_STATE_FILE="${ZWRT_OLT_STATE_FILE:-$ZWRT_OLT_STATE_DIR/state.json}"
 ZWRT_OLT_FAULT_FILE="${ZWRT_OLT_FAULT_FILE:-$ZWRT_OLT_STATE_DIR/fault.json}"
 ZWRT_OLT_SPI_ROOT="${ZWRT_OLT_SPI_ROOT:-/sys/bus/spi/drivers/zx279201}"
@@ -74,13 +75,57 @@ clear_olt_fault() {
 	rm -f "$ZWRT_OLT_FAULT_FILE" 2>/dev/null || true
 }
 
-cleanup_olt_runtime_files() {
+clear_olt_state() {
 	local state_dir
 	state_dir="$(dirname "$ZWRT_OLT_STATE_FILE")"
 	rm -f "$ZWRT_OLT_STATE_DIR/supervisor" "$ZWRT_OLT_STATE_DIR/supervisor.tmp" \
 		"$ZWRT_OLT_STATE_FILE" "$ZWRT_OLT_STATE_FILE.tmp" \
 		"$state_dir/discover.req" "$state_dir/discover.active" "$state_dir/discover.resp" 2>/dev/null || true
 }
+
+cleanup_olt_runtime_files() {
+	clear_olt_state
+	rm -f "$ZWRT_OLT_AUTH_FILE"
+}
+
+# UCI values go straight from the pipe to a private file, never through
+# argv, shell tracing, procd parameters or the supervisor's argument record.
+stage_olt_auth_config() (
+	local key tmp
+	umask 077
+	mkdir -p "$ZWRT_OLT_STATE_DIR" || return 1
+	tmp="$(mktemp "$ZWRT_OLT_STATE_DIR/.auth.XXXXXX")" || return 1
+	# Separate the five UCI results with an ASCII record separator. Strip
+	# exactly one UCI line ending: embedded/trailing newlines are invalid.
+	if ! {
+		for key in auth_mode auth_me auth_profile loid loid_password; do
+			# A missing pre-upgrade option returns 1. Other failures invalidate the record.
+			"$UCI_BIN" -q get "zwrt-olt.main.$key" 2>/dev/null || [ "$?" = 1 ] || printf '\001'
+			printf '\036'
+		done
+	} | LC_ALL=C awk -v mode="$1" '
+		BEGIN { RS = "\036"; v[1] = "legacy"; v[2] = "auto"; v[3] = "ct_fttr" }
+		length($0) {
+			sub(/\n$/, "")
+			if (/[^ -~]/) bad = 1
+			v[NR] = $0
+		}
+		END {
+			if (bad || NR != 5 || v[1] !~ /^(legacy|loid|loid_pw|accept_any)$/ ||
+			    v[2] !~ /^(auto|ctc_65530|itu_256)$/ || v[3] !~ /^(ct_fttr|custom)$/ ||
+			    length(v[4]) > 24 || length(v[5]) > 12 ||
+			    (mode ~ /^epon-/ && v[1] != "legacy")) exit 1
+			if (v[3] == "custom" && ((v[1] ~ /^loid/ && !length(v[4])) ||
+			    (v[1] == "loid_pw" && !length(v[5])))) exit 1
+			printf "auth_mode=%s\nauth_me=%s\nauth_profile=%s\nloid=%s\nloid_password=%s\n", \
+				v[1], v[2], v[3], v[4], v[5]
+		}
+	' > "$tmp"; then
+		rm -f "$tmp"
+		return 1
+	fi
+	printf '%s' "$tmp"
+)
 
 acquire_olt_lock() {
 	local parent pid_file old_pid tries=0
@@ -209,6 +254,7 @@ register_olt_instance() {
 	# waiting parent; no respawn after a fault until an explicit new start.
 	procd_set_param command /bin/sh -c '. "$0"; supervise_olt "$@"' \
 		"$(readlink -f "${initscript:-/etc/init.d/zwrt-olt}")" "$@"
+	procd_set_param file "$ZWRT_OLT_AUTH_FILE"
 	procd_set_param term_timeout 10
 	procd_set_param stdout 1
 	procd_set_param stderr 1
@@ -233,7 +279,7 @@ drain_olt_supervisor() (
 )
 
 start_service() {
-	local enabled raw_mode raw_policy mode policy isolate_flag bridge
+	local enabled raw_mode raw_policy mode policy isolate_flag bridge auth_tmp
 	local spi_dir serdes_state eth_en pid owner="$ZWRT_OLT_STATE_DIR/supervisor"
 
 	enabled="$("$UCI_BIN" -q get zwrt-olt.main.enabled || echo 0)"
@@ -272,8 +318,9 @@ start_service() {
 	[ "$policy" = "surveillance" ] && isolate_flag="on"
 
 	spi_dir="$(find_zx201_spi_dir 2>/dev/null || true)"
+	auth_tmp="$(stage_olt_auth_config "$mode")" || auth_tmp=""
 	set -- "$spi_dir" "$bridge" --mode "$mode" serve --state-file "$ZWRT_OLT_STATE_FILE" \
-		--policy "$policy" --isolate "$isolate_flag" --enable-laser
+		--auth-config "$ZWRT_OLT_AUTH_FILE" --policy "$policy" --isolate "$isolate_flag" --enable-laser
 
 	# A repeated procd set does not restart an unchanged instance. Compare
 	# the supervisor's actual argv (including the bridge) under the lifecycle lock.
@@ -285,16 +332,29 @@ start_service() {
 		[ -d "$ZWRT_OLT_NET_ROOT/mini-olt" ] && [ -d "$ZWRT_OLT_NET_ROOT/fttr0" ]
 	}; then
 		# During handoff procd may already be running but not yet have published the owner.
-		if [ -z "$pid" ] || printf '%s\n' "$pid" "$@" | cmp -s - "$owner"; then
+		# A policy-only change must revoke the old grants even though argv is unchanged.
+		if [ -n "$auth_tmp" ] && cmp -s "$auth_tmp" "$ZWRT_OLT_AUTH_FILE" &&
+		   { [ -z "$pid" ] || printf '%s\n' "$pid" "$@" | cmp -s - "$owner"; }; then
+			rm -f "$auth_tmp"
 			register_olt_instance "$@"
 			release_olt_lock
 			return 0
 		fi
-		if ! drain_olt_supervisor || kill -0 "$pid" 2>/dev/null; then
+		if ! drain_olt_supervisor || { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }; then
+			[ -z "$auth_tmp" ] || rm -f "$auth_tmp"
 			release_olt_lock
 			olt_log_err "previous supervisor did not stop"
 			return 1
 		fi
+	fi
+
+	clear_olt_state
+	if [ -z "$auth_tmp" ] || [ -d "$ZWRT_OLT_AUTH_FILE" ] || ! mv -f "$auth_tmp" "$ZWRT_OLT_AUTH_FILE"; then
+		[ -z "$auth_tmp" ] || rm -f "$auth_tmp"
+		rm -f "$ZWRT_OLT_AUTH_FILE"
+		write_olt_fault "下联认证配置无效或写入失败，请检查认证模式和凭据"
+		release_olt_lock
+		return 1
 	fi
 
 	if [ -z "$spi_dir" ] || [ ! -w "$spi_dir/fttr_ctrl" ]; then
@@ -374,12 +434,6 @@ start_service() {
 	fi
 
 	clear_olt_fault
-	cleanup_olt_runtime_files
-	if ! mkdir -p "$ZWRT_OLT_STATE_DIR" 2>/dev/null; then
-		rollback_olt_provisioning "$spi_dir" "创建运行状态目录 $ZWRT_OLT_STATE_DIR 失败"
-		return 1
-	fi
-
 	register_olt_instance "$@"
 
 	release_olt_lock
@@ -403,7 +457,7 @@ shutdown_olt_hardware() {
 	fi
 	clear_olt_gem_list || rc=1
 	teardown_olt_netdevs
-	cleanup_olt_runtime_files
+	cleanup_olt_runtime_files || rc=1
 	return "$rc"
 }
 
@@ -412,8 +466,8 @@ supervise_olt() {
 	local owner="$ZWRT_OLT_STATE_DIR/supervisor"
 	unset LD_PRELOAD
 	# Recheck ownership at the procd handoff, before spawning a hardware owner.
-	oem_olt_running && return 1
-	[ "$("$UCI_BIN" -q get zwrt-olt.main.enabled)" = 1 ] || return 0
+	oem_olt_running && { rm -f "$ZWRT_OLT_AUTH_FILE"; return 1; }
+	[ "$("$UCI_BIN" -q get zwrt-olt.main.enabled)" = 1 ] || { rm -f "$ZWRT_OLT_AUTH_FILE"; return 0; }
 	trap 'stopping=1; [ -z "$child" ] || kill -TERM "$child" 2>/dev/null || :' TERM INT
 	# Publish the parent PID and exact launch configuration before the child can arm.
 	if ! printf '%s\n' "$$" "$@" > "$owner.tmp" || ! mv -f "$owner.tmp" "$owner"; then
@@ -460,6 +514,7 @@ stop_service() {
 	unset LD_PRELOAD
 	acquire_olt_lock || return 1
 	if oem_olt_running; then
+		rm -f "$ZWRT_OLT_AUTH_FILE"
 		release_olt_lock
 		return 0
 	fi

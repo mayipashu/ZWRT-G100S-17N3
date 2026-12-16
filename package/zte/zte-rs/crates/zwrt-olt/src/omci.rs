@@ -62,6 +62,66 @@ pub mod me_class {
     pub const GEM_PORT_NETWORK_CTP: u16 = 268;
     pub const GAL_ETHERNET_PROFILE: u16 = 272;
     pub const VEIP: u16 = 329;
+    pub const CTC_LOID: u16 = 65530;
+}
+
+/// The two credential MEs have the same field widths but different attribute numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LoidMe {
+    Ctc65530,
+    Itu256,
+}
+
+impl LoidMe {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ctc65530 => "ctc_65530",
+            Self::Itu256 => "itu_256",
+        }
+    }
+
+    pub(crate) const fn class_id(self) -> u16 {
+        match self {
+            Self::Ctc65530 => me_class::CTC_LOID,
+            Self::Itu256 => me_class::ONU_G,
+        }
+    }
+
+    // LOID, logical password and status are consecutive attributes (2..4 / 10..12).
+    pub(crate) const fn loid_mask(self) -> u16 {
+        match self {
+            Self::Ctc65530 => 0x4000,
+            Self::Itu256 => 0x0040,
+        }
+    }
+
+    pub(crate) const fn password_mask(self) -> u16 {
+        self.loid_mask() >> 1
+    }
+
+    pub(crate) const fn status_mask(self) -> u16 {
+        self.loid_mask() >> 2
+    }
+}
+
+/// A logical password is compared in place, never displayed or converted to text.
+#[derive(Clone)]
+pub struct LoidPassword(pub(crate) [u8; 12]);
+
+impl LoidPassword {
+    pub fn matches(&self, expected: &[u8; 12]) -> bool {
+        self.0
+            .iter()
+            .zip(expected)
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+    }
+}
+
+impl std::fmt::Debug for LoidPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
 }
 
 /// ITU-T G.988 OMCI 消息类型（低 5 位 MT）。
@@ -171,7 +231,7 @@ pub enum OmciFormat {
 }
 
 /// 解码/构造后的 OMCI 报文结构。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OmciMessage {
     pub tci: u16,
     pub msg_type: OmciMsgType,
@@ -181,6 +241,22 @@ pub struct OmciMessage {
     pub me_class: u16,
     pub me_instance: u16,
     pub contents: Vec<u8>,
+}
+
+// Even a malformed response can contain credentials under the wrong class or mask.
+impl std::fmt::Debug for OmciMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OmciMessage")
+            .field("tci", &self.tci)
+            .field("msg_type", &self.msg_type)
+            .field("ar", &self.ar)
+            .field("ak", &self.ak)
+            .field("format", &self.format)
+            .field("me_class", &self.me_class)
+            .field("me_instance", &self.me_instance)
+            .field("contents_len", &self.contents.len())
+            .finish()
+    }
 }
 
 impl OmciMessage {
@@ -503,6 +579,8 @@ pub fn decode_miniolt_rx_frame(wire: &[u8]) -> Result<(u16, Vec<u8>)> {
 /// 底层 OMCI 传输通道抽象（对接真实 `mini-olt` 原始套接字或离线多品牌仿真器）。
 pub trait OmciTransport: Send + Sync {
     /// 发送单条 OMCI 帧并同步等待对应响应载荷（不含 64B `0x0701` 私有头）。
+    /// The transport must verify the private header's ONU-ID before stripping it:
+    /// the inner OMCI frame has no ONU-ID of its own.
     fn exchange(&self, family: PonFamily, onu_id: u16, tx_omci: &[u8]) -> Result<Vec<u8>>;
 
     /// 轮询从光猫主动上报的异步 OMCI 报文（告警、Test Result 等）。
@@ -678,6 +756,133 @@ impl OmciMaster {
                 code
             )))
         }
+    }
+
+    // Credential exchanges never use the permissive legacy decoder path (e.g. a
+    // truncated GPON frame, a non-zero DB bit or an Extended reply to a Baseline GET).
+    fn loid_exchange(
+        &self,
+        transport: &dyn OmciTransport,
+        family: PonFamily,
+        onu_id: u16,
+        me: LoidMe,
+        op: OmciMsgType,
+        contents: Vec<u8>,
+    ) -> Result<OmciMessage> {
+        let req = OmciMessage::new_request(
+            self.alloc_tci(),
+            op,
+            OmciFormat::Baseline,
+            me.class_id(),
+            0,
+            contents,
+        );
+        let raw = transport.exchange(family, onu_id, &req.encode()?)?;
+        let invalid = || OltError::Protocol("LOID 认证响应帧无效".into());
+        if raw.len() != OMCI_BASELINE_LEN
+            || raw[2] != (0x20 | op as u8) // DB=0, AR=0, AK=1 and exact action
+            || raw[3] != OMCI_DEV_ID_BASELINE
+            || raw[40..44] != OMCI_BASELINE_TRAILER
+        {
+            return Err(invalid());
+        }
+        // GPON uses a CRC; XG(S)-PON carries a MIC in the same four bytes.
+        let resp = OmciMessage::decode(&raw, family.is_gpon()).map_err(|_| invalid())?;
+        if resp.tci != req.tci || resp.me_class != req.me_class || resp.me_instance != 0 {
+            return Err(invalid());
+        }
+        Ok(resp)
+    }
+
+    fn get_credential<const N: usize>(
+        &self,
+        transport: &dyn OmciTransport,
+        family: PonFamily,
+        onu_id: u16,
+        me: LoidMe,
+        mask: u16,
+    ) -> Result<Option<[u8; N]>> {
+        let resp = self.loid_exchange(
+            transport,
+            family,
+            onu_id,
+            me,
+            OmciMsgType::Get,
+            mask.to_be_bytes().to_vec(),
+        )?;
+        let body = &resp.contents;
+        let result = OmciResult::from_u8(body[0]);
+        // Only correlated, unambiguous "unsupported" replies qualify for a
+        // non-LOID ONU. Result 9 may instead report a failed (supported) attribute.
+        match result {
+            OmciResult::NotSupported | OmciResult::UnknownEntity | OmciResult::UnknownInstance
+                if body[1..].iter().all(|&v| v == 0) =>
+            {
+                return Ok(None)
+            }
+            OmciResult::AttrFailedOrUnknown
+                if body[1..28].iter().all(|&v| v == 0)
+                    && body[28..30] == mask.to_be_bytes()
+                    && body[30..] == [0, 0] =>
+            {
+                return Ok(None)
+            }
+            OmciResult::Success => {}
+            _ => return Err(OltError::Protocol("LOID 认证属性读取失败".into())),
+        }
+        // A Baseline GET has no field length octet. The single returned mask fixes
+        // its width; all remaining bytes (including the error masks) must be zero.
+        if body[1..3] != mask.to_be_bytes() || body[3 + N..].iter().any(|&v| v != 0) {
+            return Err(OltError::Protocol("LOID 认证属性掩码或长度不匹配".into()));
+        }
+        let mut field = [0; N];
+        field.copy_from_slice(&body[3..3 + N]);
+        // Keep the exact N bytes (including embedded NULs) for policy comparison.
+        Ok(Some(field))
+    }
+
+    /// None means explicitly unsupported, never a timeout or a malformed reply.
+    pub fn get_loid(
+        &self,
+        transport: &dyn OmciTransport,
+        family: PonFamily,
+        onu_id: u16,
+        me: LoidMe,
+    ) -> Result<Option<[u8; 24]>> {
+        self.get_credential(transport, family, onu_id, me, me.loid_mask())
+    }
+
+    pub fn get_loid_password(
+        &self,
+        transport: &dyn OmciTransport,
+        family: PonFamily,
+        onu_id: u16,
+        me: LoidMe,
+    ) -> Result<LoidPassword> {
+        self.get_credential(transport, family, onu_id, me, me.password_mask())?
+            .map(LoidPassword)
+            .ok_or_else(|| OltError::Protocol("从光猫不支持逻辑密码属性".into()))
+    }
+
+    pub fn set_loid_auth_status(
+        &self,
+        transport: &dyn OmciTransport,
+        family: PonFamily,
+        onu_id: u16,
+        me: LoidMe,
+        status: u8,
+    ) -> Result<()> {
+        if status > 4 {
+            return Err(OltError::InvalidArg("LOID 认证状态无效".into()));
+        }
+        let mut payload = me.status_mask().to_be_bytes().to_vec();
+        payload.push(status);
+        let resp = self.loid_exchange(transport, family, onu_id, me, OmciMsgType::Set, payload)?;
+        // Successful SET acknowledges only result=0, not an echoed GET-style mask.
+        if resp.contents.iter().any(|&v| v != 0) {
+            return Err(OltError::Protocol("从光猫未确认 LOID 认证状态".into()));
+        }
+        Ok(())
     }
 
     /// 步骤 1：`MIB Reset` (ME 2, Instance `0x0000`)。
@@ -1519,4 +1724,100 @@ pub fn encode_optical_test_tlvs(
         out.extend_from_slice(&raw.to_be_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod loid_tests {
+    use super::*;
+
+    // Keep test frames CRC-valid after mutating individual fields, so each
+    // assertion exercises the corresponding check rather than just the CRC.
+    struct Reply(fn(&mut Vec<u8>));
+
+    impl OmciTransport for Reply {
+        fn exchange(&self, family: PonFamily, onu_id: u16, tx: &[u8]) -> Result<Vec<u8>> {
+            assert_eq!((family, onu_id), (PonFamily::Gpon, 7));
+            assert_eq!(tx.len(), 48);
+            let req = OmciMessage::decode(tx, true)?;
+            assert_eq!(req.format, OmciFormat::Baseline);
+            assert!(req.ar && !req.ak && req.me_instance == 0 && req.tci != 0);
+            let mut body = vec![0];
+            if req.msg_type == OmciMsgType::Get {
+                body.extend_from_slice(&req.contents[..2]);
+            }
+            let mut raw =
+                OmciMessage::new_response(req.tci, req.msg_type, req.format, req.me_class, 0, body)
+                    .encode()?;
+            (self.0)(&mut raw);
+            if raw.len() == 48 {
+                let crc = omci_crc32(&raw[..44]);
+                raw[44..].copy_from_slice(&crc.to_be_bytes());
+            }
+            Ok(raw)
+        }
+    }
+
+    #[test]
+    fn rejects_unrelated_or_invalid_frames_for_each_credential_action() {
+        let master = OmciMaster::new();
+        let family = PonFamily::Gpon;
+        for me in [LoidMe::Ctc65530, LoidMe::Itu256] {
+            let ok = Reply(|_| {});
+            assert_eq!(master.get_loid(&ok, family, 7, me).unwrap(), Some([0; 24]));
+            assert!(master
+                .get_loid_password(&ok, family, 7, me)
+                .unwrap()
+                .matches(&[0; 12]));
+            master.set_loid_auth_status(&ok, family, 7, me, 1).unwrap();
+            for bad in [
+                Reply(|r| r[0] ^= 0x80),  // TCI, including the priority bit
+                Reply(|r| r[2] ^= 1),     // action
+                Reply(|r| r[2] |= 0x80),  // DB
+                Reply(|r| r[2] |= 0x40),  // AR
+                Reply(|r| r[2] &= !0x20), // AK
+                Reply(|r| r[3] = 0x0b),
+                Reply(|r| r[4] ^= 1),
+                Reply(|r| r[7] = 1),
+                Reply(|r| r[8] = 1),
+                Reply(|r| r[8] = 7), // InstanceExists is never OK for authentication
+                Reply(|r| r[9] ^= 1), // mismatched mask or unexpected SET payload
+                Reply(|r| r[11 + 24] = 1), // overlong even for a 24-byte LOID
+                Reply(|r| r[39] = 1),
+                Reply(|r| r[43] = 0),
+                Reply(|r| r.truncate(44)),
+                Reply(|r| r.push(0)),
+            ] {
+                assert!(master.get_loid(&bad, family, 7, me).is_err());
+                assert!(master.get_loid_password(&bad, family, 7, me).is_err());
+                assert!(master.set_loid_auth_status(&bad, family, 7, me, 1).is_err());
+            }
+            let long_pw = Reply(|r| r[11 + 12] = 1);
+            assert!(master.get_loid_password(&long_pw, family, 7, me).is_err());
+            assert!(master.set_loid_auth_status(&ok, family, 7, me, 5).is_err());
+        }
+    }
+
+    #[test]
+    fn unsupported_attributes_and_failed_attributes_are_distinct() {
+        let master = OmciMaster::new();
+        let get = |tx: Reply| master.get_loid(&tx, PonFamily::Gpon, 7, LoidMe::Itu256);
+        let unsupported = Reply(|r| {
+            r[8..11].copy_from_slice(&[9, 0, 0]);
+            r[36..38].copy_from_slice(&0x0040u16.to_be_bytes());
+        });
+        assert_eq!(get(unsupported).unwrap(), None);
+        for tx in [
+            Reply(|r| r[8] = 4), // nonzero returned mask on an unknown ME
+            Reply(|r| {
+                r[8..11].copy_from_slice(&[9, 0, 0]);
+                r[37] = 0x20; // different attribute unsupported
+            }),
+            Reply(|r| {
+                r[8..11].copy_from_slice(&[9, 0, 0]);
+                r[39] = 0x40; // execution failed, not unsupported
+            }),
+        ] {
+            assert!(get(tx).is_err());
+        }
+    }
 }

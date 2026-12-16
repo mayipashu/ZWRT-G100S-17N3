@@ -93,6 +93,7 @@
 			"ubus": {
 				"luci.zte-pon": [
 					"olt_apply",
+					"olt_set",
 					"olt_discover"
 				],
 				"file": [

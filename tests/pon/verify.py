@@ -74,6 +74,7 @@ def verify_driver_fields(work):
 
 def verify():
     run("node", ROOT / "tests/pon/pages.cjs")
+    run("node", ROOT / "tests/pon/olt_ui.cjs")
     run("sh", "-n", MGR)
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
