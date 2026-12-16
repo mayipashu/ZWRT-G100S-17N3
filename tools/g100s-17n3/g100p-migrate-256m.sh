@@ -43,8 +43,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 DEVICE="zte_g100p-17n3-256m"
 BOARD_COMPAT="zte,g100p-17n3-256m"
-MIGRATE_NAME="istoreos-zte-zx279133-${DEVICE}-transit-initramfs.itb"
-SYSUPGRADE_NAME="istoreos-zte-zx279133-${DEVICE}-squashfs-sysupgrade.bin"
+MIGRATE_NAME="G100SP-17N3-256M-transit.itb"
+SYSUPGRADE_NAME="G100SP-17N3-256M-sysupgrade.bin"
 SUMS_NAME="SHA256SUMS.txt"
 
 MAX_MIGRATE_BYTES=15728640

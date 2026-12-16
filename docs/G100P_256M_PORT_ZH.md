@@ -18,14 +18,14 @@
 
 ## 编译（Linux 服务器）
 
-要构建本次发布的双板型固件，请使用 [README 中的双板型构建流程](../README.md#软件源与构建)，包括原生 CPU 频率策略和签名校验。以下是单独移植时使用的构建入口。
+三板型共用内核的发布构建见[构建工作流](../.github/workflows/build-istoreos-g100s.yml)，包括原生 CPU 频率策略和签名校验。以下是单独移植时使用的构建入口。
 
 ```bash
 ./tools/g100s-17n3/build-g100p-256m.sh --deps   # 首次运行：安装依赖和 Go bootstrap
 ./tools/g100s-17n3/build-g100p-256m.sh          # 之后
 ```
 
-产物在 `out-g100p-256m/`：`*-squashfs-sysupgrade.bin`、`*-transit-initramfs.itb`、`mtd_write_strict`、`mtd_erase_strict`、`g100p-migrate-256m.sh`、`g100s_mk_env.py`、`tftp_recv.py`、`SHA256SUMS.txt`。
+产物在 `out-g100p-256m/`：`G100SP-17N3-256M-sysupgrade.bin`、`G100SP-17N3-256M-transit.itb`、`G100SP-17N3-256M.manifest`、`mtd_write_strict`、`mtd_erase_strict`、`g100p-migrate-256m.sh`、`g100s_mk_env.py`、`tftp_recv.py`、`SHA256SUMS.txt`。
 
 ## 刷机流程（电脑与光猫在同一网段，电脑 IP 记为 PC）
 

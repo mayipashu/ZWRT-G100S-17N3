@@ -316,13 +316,13 @@ class ReleaseTests(unittest.TestCase):
         files["etc/config/sqm-npu"] = b"option autorate_reflectors '223.5.5.5 119.29.29.29 114.114.114.114'\n"
         files["etc/hotplug.d/net/99-zte-wifi-fw4"] = b"case \"$INTERFACE\" in phy*-ap*|zte-mld[0-9]*) ;; esac\nzx279133-pon g100s-lowlat\n"
         files["etc/uci-defaults/95-g100s-17n3-defaults"] = (
-            b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.2.1/packages.adb\n"
+            b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.3.0/packages.adb\n"
             b"g100s-lowlat zwrt-ttyd-reload ucitrack ksmbd smartd g100s_dns_init\n"
         )
         files["etc/apk/repositories.d/distfeeds.list"] = (
             b"https://downloads.openwrt.org/releases/25.12.6/packages/aarch64_cortex-a53/base/packages.adb\n"
         )
-        files["etc/zwrt_version"] = b"2.2.1\n"
+        files["etc/zwrt_version"] = b"2.3.0\n"
         files["usr/share/luci/menu.d/luci-app-zte-home.json"] = b'{"admin/zwrt-home":{"action":{"type":"view","path":"zte-home/index"}}}\n'
         files["www/luci-static/resources/view/network/zte-sqm.js"] = b"range(1,500) range(1,1000)"
         files["etc/modules.d/mt7996e"] = b"mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1 zte_mru=1\n"
@@ -463,34 +463,34 @@ class ReleaseTests(unittest.TestCase):
 
     def test_lan1_manifest(self):
         _, packages = self.companion_fixture()
-        packages["kernel"] = "7.3.8~" + "a" * 32 + "-r17"
-        packages["kmod-zte-zx279201"] = "7.3.8-r17"
+        packages["kernel"] = "7.3.8~" + "a" * 32 + "-r18"
+        packages["kmod-zte-zx279201"] = "7.3.8-r18"
         for name, ver in (
-            ("kmod-mt7996e", "7.3.8.2026.03.19~39c960c3-r19"),
-            ("kmod-zte-npu", "7.3.8-r17"),
-            ("kmod-zte-npu-pon", "7.3.8-r17"),
-            ("kmod-nf-flow", "7.3.8-r17"),
-            ("kmod-nft-offload", "7.3.8-r17"),
+            ("kmod-mt7996e", "7.3.8.2026.03.19~39c960c3-r20"),
+            ("kmod-zte-npu", "7.3.8-r18"),
+            ("kmod-zte-npu-pon", "7.3.8-r18"),
+            ("kmod-nf-flow", "7.3.8-r18"),
+            ("kmod-nft-offload", "7.3.8-r18"),
             ("kmod-mac80211", "7.3.8.6.18.55-r11"),
             ("wpad-openssl", "2025.08.26-r10"),
             ("usteer", "2025.10.04-r4"),
-            ("zte-core", "2.2.1-r27"),
+            ("zte-core", "2.3.0-r28"),
             ("zte-miniolt", "1.0.0-r4"),
-            ("kmod-npu-tun", "7.3.8-r17"),
-            ("luci-app-zte-home", "2.2.1-r3"),
-            ("luci-theme-zwrt", "2.2.1-r3"),
-            ("luci-app-zte-pon", "4.0.0-r10"),
-            ("luci-app-zte-sqm", "2.2.1-r15"),
+            ("kmod-npu-tun", "7.3.8-r18"),
+            ("luci-app-zte-home", "2.3.0-r4"),
+            ("luci-theme-zwrt", "2.3.0-r4"),
+            ("luci-app-zte-pon", "4.0.0-r11"),
+            ("luci-app-zte-sqm", "2.3.0-r16"),
             ("luci-app-zte-roam", "1.0.0-r5"),
             ("luci-app-zte-iptv", "2.0.0-r12"),
             ("zte-iptv-omcproxy", "1.0.0-r3"),
             ("sqm-npu-policy", "27"),
-            ("zte-pon-tools", "2.1-r14"),
+            ("zte-pon-tools", "2.1-r15"),
             ("zte-iptv-msd", "1.0.0-r4"),
             ("luci-app-store", "1-r1"), ("usign", "1-r1"), ("curl", "8-r1"), ("ca-bundle", "1-r1"),
-            ("btrfs-progs", "1-r1"), ("kmod-fs-btrfs", "7.3.8-r17"),
+            ("btrfs-progs", "1-r1"), ("kmod-fs-btrfs", "7.3.8-r18"),
             ("ksmbd-server", "3.5.3-r1"),
-            ("kmod-fs-ksmbd", "7.3.8-r17"),
+            ("kmod-fs-ksmbd", "7.3.8-r18"),
             ("luci-app-ksmbd", "25.12-r1"),
             ("ttyd", "1.7.7-r1"),
             ("luci-app-ttyd", "25.12-r1"),
@@ -502,26 +502,16 @@ class ReleaseTests(unittest.TestCase):
         path = self.directory / "mock.manifest"
         path.write_text("".join(f"{n} - {v}\n" for n, v in packages.items()))
         self.assertEqual(VERIFY["manifest"](path), packages)
-        with self.subTest(case="stale_kernel"):
-            stale = dict(packages, kernel="7.3.8~" + "a" * 32 + "-r14")
-            path.write_text("".join(f"{n} - {v}\n" for n, v in stale.items()))
-            with self.assertRaisesRegex(ValueError, "Stale package kernel"):
-                VERIFY["manifest"](path)
-        with self.subTest(case="stale_zte_core"):
-            stale = dict(packages, **{"zte-core": "2.1.1-r24"})
-            path.write_text("".join(f"{n} - {v}\n" for n, v in stale.items()))
-            with self.assertRaisesRegex(ValueError, "Stale package zte-core"):
-                VERIFY["manifest"](path)
-        with self.subTest(case="stale_pkg"):
-            stale = dict(packages, **{"zte-miniolt": "1.0.0-r2"})
-            path.write_text("".join(f"{n} - {v}\n" for n, v in stale.items()))
-            with self.assertRaisesRegex(ValueError, "Stale package zte-miniolt"):
-                VERIFY["manifest"](path)
-        with self.subTest(case="stale_mt7996e"):
-            stale = dict(packages, **{"kmod-mt7996e": "7.3.8.2026.03.19~39c960c3-r18"})
-            path.write_text("".join(f"{n} - {v}\n" for n, v in stale.items()))
-            with self.assertRaisesRegex(ValueError, "Stale package kmod-mt7996e"):
-                VERIFY["manifest"](path)
+        for name in ("kernel", "kmod-zte-npu", "kmod-zte-npu-pon", "kmod-zte-zx279201",
+                     "kmod-nf-flow", "kmod-nft-offload", "kmod-npu-tun", "kmod-fs-ksmbd",
+                     "kmod-fs-btrfs", "kmod-mt7996e", "zte-core", "zte-miniolt", "zte-pon-tools",
+                     "luci-app-zte-home", "luci-theme-zwrt", "luci-app-zte-pon", "luci-app-zte-sqm"):
+            with self.subTest(stale=name):
+                version, release = packages[name].rsplit("-r", 1)
+                stale = {**packages, name: f"{version}-r{int(release) - 1}"}
+                path.write_text("".join(f"{n} - {v}\n" for n, v in stale.items()))
+                with self.assertRaisesRegex(ValueError, f"Stale package {name}:"):
+                    VERIFY["manifest"](path)
         for required_v2 in ("luci-app-zte-home", "luci-theme-zwrt", "ksmbd-server", "kmod-fs-ksmbd",
                             "luci-app-ksmbd", "ttyd", "luci-app-ttyd", "luci-i18n-ttyd-zh-cn",
                             "libwebsockets-full", "luci-ssl-openssl"):

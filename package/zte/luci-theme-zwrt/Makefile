@@ -7,8 +7,8 @@ LUCI_DEPENDS:=+luci-base
 LUCI_PKGARCH:=all
 
 PKG_NAME:=luci-theme-zwrt
-PKG_VERSION:=2.2.1
-PKG_RELEASE:=3
+PKG_VERSION:=2.3.0
+PKG_RELEASE:=4
 PKG_LICENSE:=GPL-2.0-only
 
 define Package/luci-theme-zwrt/postinst

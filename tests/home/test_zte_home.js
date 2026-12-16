@@ -434,7 +434,7 @@ function flushMicrotasks() {
 // ── 3. Realistic Live Payloads (including real hardware strings & XSS vectors) ──
 
 const XSS_PAYLOAD = '<img src=x onerror=alert(1)>';
-const XSS_NOTES = 'ZWRT 2.0.1：优化长时间转发稳定性。 ' + XSS_PAYLOAD + ' <script>window.__pwned=1</script>';
+const XSS_NOTES = 'ZWRT 2.3.0：优化长时间转发稳定性。 ' + XSS_PAYLOAD + ' <script>window.__pwned=1</script>';
 
 function makeHomePayload(overrides) {
 	return Object.assign({
@@ -558,7 +558,7 @@ function makeOtaStatus(phase, extraState) {
 			board_label: 'ZTE G100P-17N3',
 			compat_version: '1.0',
 			layout: '256 MiB UBI layout (compat 1.0)',
-			current_version: '2.0.0',
+			current_version: '2.2.1',
 			mem_total_bytes: 400556032,
 			mem_available_bytes: 252706816
 		},
@@ -577,17 +577,17 @@ function makeOtaStatus(phase, extraState) {
 			source: 'direct',
 			board: 'zte,g100p-17n3-256m',
 			compat_version: '1.0',
-			current_version: '2.0.0',
+			current_version: '2.2.1',
 			update_available: true,
-			latest_version: '2.0.1',
+			latest_version: '2.3.0',
 			published_at: '2026-12-15T04:00:00Z',
 			notes: XSS_NOTES,
 			min_version: '1.0.0',
-			filename: 'istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin',
+			filename: 'G100SP-17N3-256M-sysupgrade.bin',
 			size: 34970005,
 			sha256: 'e060cc121fe45e2b61054253742b81b40f2fb9f0e463ab0eb68a31d5d2e2e215',
 			artifact_compat_version: '1.0',
-			download_url: 'https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.1/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin',
+			download_url: 'https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.3.0/G100SP-17N3-256M-sysupgrade.bin',
 			board_supported: true,
 			compat_matched: true,
 			min_version_ok: true,
@@ -604,8 +604,8 @@ function makeOtaStatus(phase, extraState) {
 		state: Object.assign({
 			phase: phase || 'idle',
 			updated_at: 1765771200,
-			version: phase === 'idle' ? null : '2.0.1',
-			filename: phase === 'idle' ? null : 'istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin',
+			version: phase === 'idle' ? null : '2.3.0',
+			filename: phase === 'idle' ? null : 'G100SP-17N3-256M-sysupgrade.bin',
 			expected_sha256: 'e060cc121fe45e2b61054253742b81b40f2fb9f0e463ab0eb68a31d5d2e2e215',
 			actual_sha256: phase === 'ready' ? 'e060cc121fe45e2b61054253742b81b40f2fb9f0e463ab0eb68a31d5d2e2e215' : null,
 			bytes_done: phase === 'ready' ? 34970005 : 0,
@@ -624,8 +624,8 @@ function makeOtaStatus(phase, extraState) {
 			message: null
 		}, extraState || {}),
 		phase: phase || 'idle',
-		current_version: '2.0.0',
-		latest_version: '2.0.1',
+		current_version: '2.2.1',
+		latest_version: '2.3.0',
 		update_available: true,
 		ready_to_flash: phase === 'ready'
 	};
@@ -672,7 +672,7 @@ async function runLiveRenderSuite() {
 					return Promise.resolve(Object.assign({}, curHome, { apps: curApps, update_summary: curOta }));
 				if (spec.object === 'luci.zte-ota') {
 					if (spec.method === 'status') return Promise.resolve(curOta);
-					if (spec.method === 'check') return Promise.resolve({ ok: true, cached: false, update_available: true, current_version: '2.0.0', latest_version: '2.0.1', check: curOta.check });
+					if (spec.method === 'check') return Promise.resolve({ ok: true, cached: false, update_available: true, current_version: '2.2.1', latest_version: '2.3.0', check: curOta.check });
 					if (spec.method === 'config_set') {
 						if (params.mirror_mode) curOta.config.mirror_mode = params.mirror_mode;
 						return Promise.resolve({ ok: true, config: curOta.config });
@@ -688,7 +688,7 @@ async function runLiveRenderSuite() {
 					if (spec.method === 'apply') {
 						curOta = makeOtaStatus('flashing', { keep_config: params.keep_config !== false });
 						return Promise.resolve({ ok: true, phase: 'flashing', keep_config: params.keep_config !== false,
-							transaction_id: 'tx-a', boot_id_before: 'old', target_version: '2.0.1', target_build_id: 'abc' });
+							transaction_id: 'tx-a', boot_id_before: 'old', target_version: '2.3.0', target_build_id: 'abc' });
 					}
 					if (spec.method === 'cancel') {
 						curOta = makeOtaStatus('idle');
@@ -854,14 +854,14 @@ async function runLiveRenderSuite() {
 	// Assert OTA pill visibility & complete OTA modal upgrade lifecycle
 	const otaPill = root.querySelector('#otaPill');
 	assert.equal(otaPill.classList.contains('hide'), false, 'OTA pill must be visible when update_available === true');
-	assert.equal(otaPill.textContent, '新版 v2.0.1');
+	assert.equal(otaPill.textContent, '新版 v2.3.0');
 
 	otaPill.click();
 	await flushMicrotasks();
 	const otaDlg = root.querySelector('#otaDialog');
 	assert.equal(otaDlg.open, true);
-	assert.ok(otaDlg.textContent.includes('v2.0.0'));
-	assert.ok(otaDlg.textContent.includes('v2.0.1'));
+	assert.ok(otaDlg.textContent.includes('v2.2.1'));
+	assert.ok(otaDlg.textContent.includes('v2.3.0'));
 	assert.ok(otaDlg.textContent.includes(XSS_PAYLOAD), 'release notes must render literal text');
 	assert.equal(otaDlg.querySelectorAll('img').length, 0, 'OTA release notes XSS must NOT inject <img>');
 	assert.equal(otaDlg.querySelectorAll('script').length, 0, 'OTA release notes XSS must NOT inject <script>');
@@ -914,9 +914,9 @@ async function runLiveRenderSuite() {
 	assert.ok(otaDlg.textContent.includes('请勿断电'));
 	// An HTTP response, stale boot, wrong transaction, wrong build or version must not finish the upgrade.
 	const confirmed = { available: true, phase: 'confirmed', transaction_id: 'tx-a',
-		boot_id: 'new', current_version: '2.0.1', build_id: 'abc' };
+		boot_id: 'new', current_version: '2.3.0', build_id: 'abc' };
 	for (const overrides of [{ phase: 'flashing' }, { boot_id: 'old' }, { transaction_id: 'tx-b' },
-			{ build_id: 'def' }, { current_version: '2.0.0' }, { available: false }, {}]) {
+			{ build_id: 'def' }, { current_version: '2.2.1' }, { available: false }, {}]) {
 		curOta = Object.assign({}, confirmed, overrides);
 		const probe = timers.filter(t => !t.cleared && [3000, 15000].includes(t.ms)).pop();
 		assert.ok(probe, 'must keep waiting for authenticated boot receipt');

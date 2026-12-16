@@ -1124,11 +1124,15 @@ fn test_bridge_edit_port_swap_and_wan_keep_password_auto_v6() {
 
 #[test]
 fn test_events_with_unix_socket() {
-    use std::os::unix::net::UnixListener;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
     let td = TempDir::new("events-sock");
     td.mkdir("/var/run");
     let sock_path = td.path.join("var/run/zte-pond.sock");
-    let _listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+    // Dispatch checks the socket type, then runs pondctl. Use a real socket
+    // without binding a listening address on the offline test host.
+    let (socket, _peer) = UnixStream::pair().expect("create socket pair");
+    symlink(format!("/dev/fd/{}", socket.as_raw_fd()), &sock_path).expect("link fixture socket");
     td.write_exec(
         "/usr/bin/zte-pondctl",
         "#!/bin/sh\necho \"[{\\\"sequence\\\":1,\\\"args\\\":\\\"$*\\\"}]\"\n",

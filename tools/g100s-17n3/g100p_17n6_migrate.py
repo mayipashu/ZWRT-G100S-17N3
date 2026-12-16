@@ -25,7 +25,7 @@ import ota_signing as signing
 
 BOARD = "zte,g100p-17n6"
 DEVICE = "zte_g100p-17n6"
-PREFIX = "istoreos-zte-zx279133-" + DEVICE
+PREFIX = signing.ASSET_STEMS[BOARD]
 PEB = 0x40000
 FIT_LIMIT = 15 << 20
 # The last row is a read-only, transit-only view of the reserved tail.
@@ -122,8 +122,8 @@ def check_file(directory, name, sums):
 def check_release(directory, installing=False):
     verify = runpy.run_path(str(Path(__file__).with_name("verify-dual-images.py")))
     sums = "SHA256SUMS-17n6.txt"
-    transit, _ = check_file(directory, PREFIX + "-transit-initramfs.itb", sums)
-    image, digest = check_file(directory, PREFIX + "-squashfs-sysupgrade.bin", sums)
+    transit, _ = check_file(directory, PREFIX + "-transit.itb", sums)
+    image, digest = check_file(directory, PREFIX + "-sysupgrade.bin", sums)
     require(transit.stat().st_size <= FIT_LIMIT, "中转镜像过大")
     rescue = verify["fit"](transit.read_bytes(), DEVICE, True)
     # Release staging also checks the unsigned candidate before signing.

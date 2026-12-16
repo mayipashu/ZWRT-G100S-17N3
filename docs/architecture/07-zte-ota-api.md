@@ -618,7 +618,9 @@ return baseclass.extend({
 
 ### 5.2 使用 `tools/g100s-17n3/gen-ota-manifest.py` 生成与校验
 
-该脚本仅依赖 Python 3 标准库，自动校验 `SHA256SUMS.txt`、解析每个 `*-squashfs-sysupgrade.bin` 末尾的 OpenWrt `fwtool`（`FWx0`）元数据并提取归一化板型与 `compat_version`：
+从 v2.3.0 起，发布目录使用 [三种板型的短文件名](../../README.md#选择固件)。生成器解析每个 `*-sysupgrade.bin` 的 `fwtool` 元数据，提取板型和 `compat_version`，有 `SHA256SUMS.txt` 时核对摘要。短文件名只用于下载，不能代替板型校验。签名清单还须核对每个板型对应的文件名与 URL；旧版示例保留原发布文件名。
+
+以下前两条命令仅演示历史格式。正式发布使用步骤 3 和 4，需预先签署三份升级镜像并重新生成校验清单。
 
 ```bash
 # 1. 发布稳定版（stable）清单
@@ -643,12 +645,12 @@ tools/g100s-17n3/gen-ota-manifest.py \
 tools/g100s-17n3/gen-ota-manifest.py \
   --signed \
   --release-dir /path/to/signed-release \
-  --tag v2.0.1 \
+  --tag v2.3.0 \
   --channel stable \
   --public /path/to/release-current.pub \
   --secret /path/to/offline-release.sec \
   --build-id <40-hex-commit> \
-  --sequence 201 \
+  --sequence 230 \
   --expires-at <unix-timestamp> \
   --output ota/latest.json
 

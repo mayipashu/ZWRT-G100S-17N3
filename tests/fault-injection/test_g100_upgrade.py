@@ -237,6 +237,7 @@ class Upgrade(unittest.TestCase):
                 self.make(fail not in {"magic", "broken", "duplicate", "missing", "oversize"}, fail)
                 self.invoke(force=True, expected=74)
 
+    @unittest.skipIf(SigningKey is None and not os.environ.get("CI"), "Release signer requires PyNaCl")
     def test_real_release_signer_to_all_platforms(self):
         fixtures = runpy.run_path(str(ROOT / "tests/ota/test_ota_signing.py"))
         secret = self.d / "ephemeral-seed"
@@ -247,8 +248,11 @@ class Upgrade(unittest.TestCase):
             self.layout()
             unsigned = self.d / "unsigned.bin"
             unsigned.write_bytes(fixtures["image"](board))
-            fixtures["OTA"]["sign_image"](unsigned, self.image, self.pub.read_bytes(), secret,
-                                            "pynacl", "2.0.1", "a" * 40, 201)
+            ota = fixtures["OTA"]
+            asset = self.d / (ota["ASSET_STEMS"][board] + "-sysupgrade.bin")
+            ota["sign_image"](unsigned, asset, self.pub.read_bytes(), secret,
+                              "pynacl", "2.3.0", "a" * 40, 230)
+            asset.replace(self.image)  # The client always downloads to firmware.bin.
             self.invoke(online=True)
             self.image.write_bytes(self.image.read_bytes().replace(b"K" * 50, b"x" * 50, 1))
             self.invoke(online=True, force=True, expected=74)

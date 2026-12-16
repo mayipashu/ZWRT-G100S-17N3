@@ -17,7 +17,8 @@ KERNEL_PATCHVER:=7.3
 # v2.1.1 adds 776 sw flowtable direct-xmit encap accounting and 766 FTTR hardening.
 # v2.2.0 hardens 765 TOP CRM ioctl write-block and adds 777 explicit-only Wi-Fi WMM QoS gate.
 # v2.2.1 adds 778 MLD retire diagnostics/rearm and 765 readback-failure hardening.
-LINUX_RELEASE:=17
+# v2.3.0 adds the G100P-17N6 device trees and port mapping (779).
+LINUX_RELEASE:=18
 
 DEVICE_TYPE:=basic
 

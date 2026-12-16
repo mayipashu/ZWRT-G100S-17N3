@@ -24,9 +24,8 @@ ALLOW_NO_SUMS=0
 FORCE_BACKUP_MATCH=0
 SKIP_MTD7_BACKUP=0
 
-MIGRATE_NAME="istoreos-zte-zx279133-zte_g100s-17n3-transit-464m-initramfs.itb"
-SYSUPGRADE_NAME="istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin"
-SYSUPGRADE_NAME_ALT="immortalwrt-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin"
+MIGRATE_NAME="G100SP-17N3-512M-transit.itb"
+SYSUPGRADE_NAME="G100SP-17N3-512M-sysupgrade.bin"
 SUMS_NAME="SHA256SUMS.txt"
 
 # Unified 15 MiB (0xf00000) ceiling across U-Boot zwrt_load_k, KERNEL_SIZE (15360k),
@@ -242,9 +241,6 @@ done
 [ -d "$FW_DIR" ] || die "Firmware directory does not exist: $FW_DIR"
 
 MIGRATE_PATH="${FW_DIR}/${MIGRATE_NAME}"
-if [ ! -f "${FW_DIR}/${SYSUPGRADE_NAME}" ] && [ -f "${FW_DIR}/${SYSUPGRADE_NAME_ALT}" ]; then
-	SYSUPGRADE_NAME="${SYSUPGRADE_NAME_ALT}"
-fi
 SYSUPGRADE_PATH="${FW_DIR}/${SYSUPGRADE_NAME}"
 SUMS_PATH="${FW_DIR}/${SUMS_NAME}"
 
@@ -668,7 +664,7 @@ STAGE 2 LAUNCHED (ssh exit=${rc})!
    - cat /sys/class/ubi/ubi0/mtd_num   (expect 8)
    - uci get system.@system[0].compat_version   (expect 2.0)
 4. Future 464 MiB updates can be flashed directly via Web UI
-   (System -> Backup / Flash Firmware) using *-squashfs-sysupgrade.bin.
+   (System -> Backup / Flash Firmware) using ${SYSUPGRADE_NAME}.
 ====================================================================
 EOF
 }

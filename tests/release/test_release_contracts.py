@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Source, build and release identity invariants. Does not read a developer's private keys."""
 import base64
+import importlib.util
+import os
 from pathlib import Path
 import runpy
 import struct
@@ -19,6 +21,11 @@ class Contract(unittest.TestCase):
         expected = {'zte,g100s-17n3': '2.0', 'zte,g100p-17n3-256m': '1.0', 'zte,g100p-17n6': '2.0'}
         self.assertEqual(VERIFY['ota_signing']()['LAYOUTS'], expected)
         self.assertEqual({k.replace('_', ','): v[0] for k, v in VERIFY['BOARDS'].items()}, expected)
+        self.assertEqual(VERIFY['RELEASE_STEMS'], {
+            'zte_g100s-17n3': 'G100SP-17N3-512M',
+            'zte_g100p-17n3-256m': 'G100SP-17N3-256M',
+            'zte_g100p-17n6': 'G100SP-17N6-512M',
+        })
         profiles = (ROOT / 'target/linux/zte/image/pon-onus.mk').read_text()
         stage = (TOOLS / 'stage-dual-release.sh').read_text()
         rescue = (TOOLS / 'build-rescue-itb.sh').read_text()
@@ -29,6 +36,7 @@ class Contract(unittest.TestCase):
             with self.subTest(board=board):
                 self.assertIn('TARGET_DEVICE_zte_zx279133_DEVICE_' + device, workflow)
                 self.assertIn(device, stage)
+                self.assertIn(VERIFY['RELEASE_STEMS'][device], stage)
                 self.assertIn('zx279133-' + board.replace(',', '-') + '-migrate.dtb', rescue)
                 self.assertTrue((ROOT / 'configs' / (device[4:] + '-istoreos-25.12.defconfig')).is_file())
                 for suffix in ('', '-migrate'):
@@ -53,27 +61,40 @@ class Contract(unittest.TestCase):
                 with self.subTest(data=raw), self.assertRaises(ValueError):
                     VERIFY['source_public_key'](pub)
 
-    def test_ota_key_pin_and_build(self):
+    def test_ota_build_and_sequence(self):
+        etc = ROOT / 'target/linux/zte/zx279133/base-files/etc'
+        self.assertEqual((etc / 'zwrt_version').read_text().strip(), VERIFY['VERSION'])
+        self.assertEqual((VERIFY['VERSION'], VERIFY['SEQUENCE']), ('2.3.0', 230))
+        build = 'cafe' * 10
+        rom = {'etc/zwrt_sequence': (etc / 'zwrt_sequence').read_bytes(), 'etc/zwrt_build': build.encode()}
+        check = VERIFY['check_ota_payload']
+        self.assertEqual(check(rom.__getitem__, None, build), build)
+        for name, data in (('etc/zwrt_build', b'1' * 40), ('etc/zwrt_build', b'0' * 40),
+                           ('etc/zwrt_sequence', b'221')):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                check({**rom, name: data}.__getitem__, None, build)
+
+    @unittest.skipUnless(os.environ.get('CI') or importlib.util.find_spec('nacl'),
+                         'OTA key fixture requires PyNaCl')
+    def test_ota_key_pin(self):
         from nacl.signing import SigningKey
         def key():
             return b'untrusted comment: generated in memory\n' + base64.b64encode(
                 b'Ed' + bytes(range(8)) + bytes(SigningKey.generate().verify_key)) + b'\n'
         public, wrong = key(), key()
         build = 'cafe' * 10
-        rom = {'etc/zwrt_sequence': b'221\n', 'etc/zwrt_build': build.encode(), VERIFY['OTA_KEY']: public}
+        rom = {'etc/zwrt_sequence': b'230\n', 'etc/zwrt_build': build.encode(), VERIFY['OTA_KEY']: public}
         check = VERIFY['check_ota_payload']
         self.assertEqual(check(rom.__getitem__, public, build), build)
-        for name, data in ((VERIFY['OTA_KEY'], wrong), ('etc/zwrt_build', b'1' * 40),
-                           ('etc/zwrt_build', b'0' * 40), ('etc/zwrt_sequence', b'212')):
-            with self.subTest(name=name), self.assertRaises(ValueError):
-                check({**rom, name: data}.__getitem__, public, build)
+        with self.assertRaisesRegex(ValueError, 'Wrong OTA public key'):
+            check({**rom, VERIFY['OTA_KEY']: wrong}.__getitem__, public, build)
 
     def test_production_graph_and_links(self):
         crates = {p.parent.name: tomllib.loads(p.read_text()) for p in (RUST / 'crates').glob('*/Cargo.toml')}
         lock = tomllib.loads((RUST / 'Cargo.lock').read_text())['package']
         self.assertEqual({p['name'] for p in lock}, set(crates))
         version = tomllib.loads((RUST / 'Cargo.toml').read_text())['workspace']['package']['version']
-        self.assertEqual(version, '2.2.1')
+        self.assertEqual(version, '2.3.0')
         for row in lock:
             crate = crates[row['name']]
             ver = crate['package']['version']
@@ -161,7 +182,7 @@ class Contract(unittest.TestCase):
                            'iptables-mod-ipopt', 'iptables-mod-filter'):
                 self.assertIn(f'CONFIG_PACKAGE_{compat}=m', text)
                 self.assertNotIn(f'CONFIG_PACKAGE_{compat}=y', text)
-            self.assertIn('CONFIG_VERSION_CODE="ZWRT-2.2.1"', text)
+            self.assertIn('CONFIG_VERSION_CODE="ZWRT-2.3.0"', text)
         base_files_mk = (ROOT / 'target/linux/zte/zx279133/base-files.mk').read_text()
         self.assertIn('Package/base-files/postinst', base_files_mk)
         self.assertIn('/targets\\/zte\\/zx279133\\//d', base_files_mk)

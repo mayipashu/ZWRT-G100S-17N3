@@ -18,13 +18,12 @@ import tempfile
 import zlib
 from pathlib import Path
 
-PREFIX = "istoreos-zte-zx279133-"
 LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "2.2.1"
-SEQUENCE = 221
+VERSION = "2.3.0"
+SEQUENCE = 230
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -92,11 +91,11 @@ WORLD_FILES = (
     "www/luci-static/resources/view/ttyd/zwrt-config.js",
 )
 WORLD_DIR_PREFIXES = ("usr/share/", "www/", "etc/hotplug.d/", "lib/preinit/")
-# Device, fwtool compatibility, env offset, kernel offset, UBI size, transit suffix
+# Device, fwtool compatibility, env offset, kernel offset, UBI size
 BOARDS = {
-    "zte_g100s-17n3": ("2.0", 0x300000, 0x1c00000, 0x1d000000, "transit-464m"),
-    "zte_g100p-17n3-256m": ("1.0", 0x280000, 0x1700000, 0xd500000, "transit"),
-    "zte_g100p-17n6": ("2.0", 0x300000, 0x1c00000, 0x1d000000, "transit"),
+    "zte_g100s-17n3": ("2.0", 0x300000, 0x1c00000, 0x1d000000),
+    "zte_g100p-17n3-256m": ("1.0", 0x280000, 0x1700000, 0xd500000),
+    "zte_g100p-17n6": ("2.0", 0x300000, 0x1c00000, 0x1d000000),
 }
 
 
@@ -107,6 +106,11 @@ def require(ok, message):
 
 def ota_signing():
     return runpy.run_path(str(Path(__file__).with_name("ota_signing.py")))
+
+
+# Build profiles and sysupgrade tar members keep the OpenWrt identifiers.
+RELEASE_STEMS = {board.replace(",", "_"): stem
+                 for board, stem in ota_signing()["ASSET_STEMS"].items()}
 
 
 def source_public_key(path=SOURCE_KEY):
@@ -144,7 +148,7 @@ def check_signed_channel(path, directory, key, build):
             (VERSION, SEQUENCE, build), "Stale OTA release")
     require(set(stable["boards"]) == {b.replace("_", ",") for b in BOARDS}, "Wrong OTA board set")
     for board in BOARDS:
-        name = PREFIX + board + "-squashfs-sysupgrade.bin"
+        name = RELEASE_STEMS[board] + "-sysupgrade.bin"
         file = directory / name
         row = stable["boards"][board.replace("_", ",")]
         require((row["filename"], row["size"], row["sha256"], row["compat_version"]) ==
@@ -208,7 +212,7 @@ def tree(data):
 
 
 def check_layout(nodes, board, transit):
-    _, env, kernel, size, _ = BOARDS[board]
+    _, env, kernel, size = BOARDS[board]
     compat = board.replace("_", ",").encode()
     require(nodes[""]["compatible"] == compat + b"\0zte,zx279133\0", "DTB board mismatch")
     for label, reg in {"u-boot-env": (env, 0x80000), "kernel": (kernel, 0x1000000),
@@ -439,18 +443,18 @@ def manifest(path):
         require(forbidden not in packages, f"Forbidden legacy package in manifest: {forbidden}")
     for feed_only in sorted(FEED_COMPAT_PACKAGES):
         require(feed_only not in packages, f"Feed-only compat package in ROM manifest: {feed_only}")
-    # Kernel and in-tree Linux kmods share LINUX_RELEASE (r17 for v2.2.1);
-    # out-of-tree kmod-mac80211 (PKG_RELEASE:=11) and kmod-mt7996e (PKG_RELEASE:=19)
+    # Kernel and in-tree Linux kmods share LINUX_RELEASE (r18 for v2.3.0);
+    # out-of-tree kmod-mac80211 (PKG_RELEASE:=11) and kmod-mt7996e (PKG_RELEASE:=20)
     # carry their own package release counters.
-    for name, minimum in (("kernel", 17), ("kmod-zte-npu", 17), ("kmod-zte-npu-pon", 17),
-                          ("kmod-zte-zx279201", 17), ("kmod-nf-flow", 17),
-                          ("kmod-nft-offload", 17), ("kmod-npu-tun", 17),
-                          ("kmod-fs-ksmbd", 17),
-                          ("kmod-mt7996e", 19), ("kmod-mac80211", 11), ("wpad-openssl", 10),
-                          ("usteer", 4), ("zte-core", 27), ("zte-miniolt", 4),
-                          ("zte-pon-tools", 14), ("luci-app-zte-home", 3),
-                          ("luci-theme-zwrt", 3),
-                          ("luci-app-zte-pon", 10), ("luci-app-zte-sqm", 15),
+    for name, minimum in (("kernel", 18), ("kmod-zte-npu", 18), ("kmod-zte-npu-pon", 18),
+                          ("kmod-zte-zx279201", 18), ("kmod-nf-flow", 18),
+                          ("kmod-nft-offload", 18), ("kmod-npu-tun", 18),
+                          ("kmod-fs-ksmbd", 18), ("kmod-fs-btrfs", 18),
+                          ("kmod-mt7996e", 20), ("kmod-mac80211", 11), ("wpad-openssl", 10),
+                          ("usteer", 4), ("zte-core", 28), ("zte-miniolt", 4),
+                          ("zte-pon-tools", 15), ("luci-app-zte-home", 4),
+                          ("luci-theme-zwrt", 4),
+                          ("luci-app-zte-pon", 11), ("luci-app-zte-sqm", 16),
                           ("luci-app-zte-roam", 5), ("luci-app-zte-iptv", 12),
                           ("zte-iptv-omcproxy", 3), ("sqm-npu-policy", 27),
                           ("zte-iptv-msd", 4)):
@@ -530,8 +534,8 @@ def check_ui_helpers(listing, read):
             b"g100s-lowlat" in fw4_hotplug,
             "Missing zte-mld MLO, PON IRQ, or lowlat reload hook in 99-zte-wifi-fw4")
     defaults_95 = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    require(b"kmods/v2.2.1/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
-            "Missing v2.2.1 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
+    require(b"kmods/v2.3.0/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
+            "Missing v2.3.0 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
     require(b"/etc/init.d/ttyd disable" not in defaults_95,
             "95-g100s-17n3-defaults must not disable /etc/init.d/ttyd")
     require(b"zwrt-ttyd-reload" in defaults_95 and b"ucitrack" in defaults_95 and
@@ -604,7 +608,7 @@ def check_ui_helpers(listing, read):
     require(b"/base/packages.adb" in distfeeds and b"/targets/zte/zx279133/" not in distfeeds,
             "ROM distfeeds.list contains 404 targets/zte/zx279133 entry or lacks base feed")
     require(read("etc/zwrt_version").strip() == VERSION.encode(),
-            "Missing or unexpected etc/zwrt_version (expected 2.2.1)")
+            "Missing or unexpected etc/zwrt_version (expected 2.3.0)")
     home_menu = read("usr/share/luci/menu.d/luci-app-zte-home.json")
     require(b'"admin/zwrt-home"' in home_menu and b'"zte-home/index"' in home_menu,
             "Missing or invalid luci-app-zte-home menu descriptor")
@@ -818,8 +822,8 @@ def check_board_gates(board, read, files):
 
 
 def check_board(directory, board, public=None, expected_build=None, signed=False):
-    base = PREFIX + board
-    sysfile = directory / (base + "-squashfs-sysupgrade.bin")
+    base = RELEASE_STEMS[board]
+    sysfile = directory / (base + "-sysupgrade.bin")
     packages = manifest(directory / (base + ".manifest"))
     revision, key, read, system_kernel = sysupgrade(sysfile, board)
     build = check_ota_payload(read, public, expected_build)
@@ -828,7 +832,7 @@ def check_board(directory, board, public=None, expected_build=None, signed=False
         require((desc["board"], desc["version"], desc["build_id"], desc["release_sequence"]) ==
                 (board.replace("_", ","), VERSION, build, SEQUENCE), "Descriptor does not match ROM")
     check_companion(read, packages)
-    transit = directory / (base + "-" + BOARDS[board][-1] + "-initramfs.itb")
+    transit = directory / (base + "-transit.itb")
     transit_key, files, rescue_kernel = transit_info(transit.read_bytes(), board)
     require(system_kernel == rescue_kernel, "Transit kernel does not match sysupgrade")
     require(key == transit_key, "Transit key does not match sysupgrade")
@@ -946,8 +950,8 @@ def main():
         print("OTA source public key OK")
         return
     require(args.release is not None, "A release directory is required")
-    required = {PREFIX + board + suffix for board, spec in BOARDS.items()
-                for suffix in ("-squashfs-sysupgrade.bin", ".manifest", "-"+spec[-1]+"-initramfs.itb")}
+    required = {RELEASE_STEMS[board] + suffix for board in BOARDS
+                for suffix in ("-sysupgrade.bin", ".manifest", "-transit.itb")}
     checksums(args.release, required)
     first = None
     for board in BOARDS:

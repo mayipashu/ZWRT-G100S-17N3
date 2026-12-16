@@ -67,24 +67,29 @@ feed=$out/kmods
 mkdir "$release" "$feed"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-prefix=istoreos-zte-zx279133-
-s=${prefix}zte_g100s-17n3
-p=${prefix}zte_g100p-17n3-256m
-n=${prefix}zte_g100p-17n6
-images=("$s" "$p" "$n")
-[[ $(grep -c '^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_.*=y$' .config) == ${#images[@]} ]] ||
+# Only rename the release copies. Check each short name against the original
+# OpenWrt profile, fwtool metadata and sysupgrade tar directory below.
+s=G100SP-17N3-512M
+p=G100SP-17N3-256M
+n=G100SP-17N6-512M
+boards=()
+stage_image() {
+    local board=$1 image=$2-sysupgrade.bin
+    grep -Fxq "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_${board}=y" .config ||
+        die "Missing device profile: $board"
+    install -m 0644 "$target/istoreos-zte-zx279133-$board-squashfs-sysupgrade.bin" "$release/$image"
+    "$top/staging_dir/host/bin/fwtool" -i "$work/$board.json" "$release/$image"
+    boards+=("$board")
+}
+stage_image zte_g100s-17n3 "$s"
+stage_image zte_g100p-17n3-256m "$p"
+stage_image zte_g100p-17n6 "$n"
+[[ $(grep -c '^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_.*=y$' .config) == ${#boards[@]} ]] ||
     die "Unexpected device profile count"
-for name in "${images[@]}"; do
-    grep -Fxq "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_${name#"$prefix"}=y" .config ||
-        die "Missing device profile: $name"
-    image=$name-squashfs-sysupgrade.bin
-    install -m 0644 "$target/$image" "$release/"
-    "$top/staging_dir/host/bin/fwtool" -i "$work/$name.json" "$release/$image"
-done
 
 # OpenWrt emits one shared manifest for this profile. Derive each board's
 # manifest from its actual squashfs, then require a matching build manifest.
-python3 -B - "$target" "$release" "$work" "$tools" "${images[@]}" <<'PY'
+python3 -B - "$target" "$release" "$work" "$tools" "${boards[@]}" <<'PY'
 import json
 from pathlib import Path
 import runpy
@@ -95,14 +100,14 @@ import tarfile
 target, dest, work, tools = map(Path, sys.argv[1:5])
 verify = runpy.run_path(str(tools / "verify-dual-images.py"))
 boards = verify["BOARDS"]
-if sorted(sys.argv[5:]) != sorted(verify["PREFIX"] + board for board in boards):
+if sorted(sys.argv[5:]) != sorted(boards):
     sys.exit("Missing or duplicate release profile")
 expected_module = ["mt7996e", "zte_woe_en=1", "zte_mld5_direct=1", "zte_mld5_all=1", "zte_mld5_mlo=1", "zte_mld2=1", "zte_mru=1"]
 manifests = [sorted(p.read_text().splitlines()) for p in target.glob("istoreos-zte-zx279133*.manifest")]
-for name in sys.argv[5:]:
-    board = name.removeprefix(verify["PREFIX"])
-    path = dest / (name + "-squashfs-sysupgrade.bin")
-    meta = json.loads((work / (name + ".json")).read_text())
+for board in sys.argv[5:]:
+    name = verify["RELEASE_STEMS"][board]
+    path = dest / (name + "-sysupgrade.bin")
+    meta = json.loads((work / (board + ".json")).read_text())
     verify["check_metadata"](meta, board)
     with tarfile.open(path, "r:") as archive:
         offset = archive.getmember("sysupgrade-" + board + "/root").offset_data
@@ -126,7 +131,7 @@ for name in sys.argv[5:]:
                row.endswith(" squashfs-root/usr/libexec/rpcd/luci.zte-ota")
                for row in listing.splitlines()):
         sys.exit(f"Missing or non-executable usr/libexec/rpcd/luci.zte-ota in {board}")
-    if read("etc/zwrt_version").strip() != "2.2.1":
+    if read("etc/zwrt_version").strip() != "2.3.0":
         sys.exit(f"Missing or invalid etc/zwrt_version in {board}")
     home_menu = json.loads(read("usr/share/luci/menu.d/luci-app-zte-home.json"))
     if "admin/zwrt-home" not in home_menu:
@@ -140,15 +145,15 @@ for name in sys.argv[5:]:
         sys.exit(f"No build manifest matches {board}")
     (dest / (name + ".manifest")).write_text("\n".join(sorted(lines)) + "\n")
     defaults = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.2.1/packages.adb" not in defaults:
-        sys.exit(f"Missing v2.2.1 feed in {board}")
+    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v2.3.0/packages.adb" not in defaults:
+        sys.exit(f"Missing v2.3.0 feed in {board}")
     distfeeds = read("etc/apk/repositories.d/distfeeds.list")
     if "/targets/zte/zx279133/" in distfeeds or "/base/packages.adb" not in distfeeds:
         sys.exit(f"Invalid ROM distfeeds.list in {board}")
 PY
-G100_VARIANT=464m "$tools/build-rescue-itb.sh" "$release/$s-transit-464m-initramfs.itb"
-G100_VARIANT=256m "$tools/build-rescue-itb.sh" "$release/$p-transit-initramfs.itb"
-G100_VARIANT=17n6 "$tools/build-rescue-itb.sh" "$release/$n-transit-initramfs.itb"
+G100_VARIANT=464m "$tools/build-rescue-itb.sh" "$release/$s-transit.itb"
+G100_VARIANT=256m "$tools/build-rescue-itb.sh" "$release/$p-transit.itb"
+G100_VARIANT=17n6 "$tools/build-rescue-itb.sh" "$release/$n-transit.itb"
 
 export STAGING_DIR="$top/staging_dir"
 ccs=("$STAGING_DIR"/toolchain-aarch64_*/bin/aarch64-openwrt-linux-musl-gcc)

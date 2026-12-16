@@ -307,6 +307,10 @@ def validate_channel(channel_name: str, channel: object) -> None:
             isinstance(filename, str) and bool(FILENAME_RE.fullmatch(filename)),
             f"Board {board_name!r} has invalid filename: {filename!r}",
         )
+        if filename.startswith("G100SP-") and not has_signed_metadata(channel):
+            stem = signing()["ASSET_STEMS"].get(board_name)
+            require(stem and filename == stem + "-sysupgrade.bin",
+                    f"Wrong release artifact for {board_name}")
         size = info["size"]
         require(
             isinstance(size, int) and not isinstance(size, bool) and size > 0,
@@ -330,13 +334,21 @@ def has_signed_metadata(entry: dict) -> bool:
 
 
 def validate_signed_channel_fields(channel_name: str, entry: dict) -> None:
-    layouts = signing()["LAYOUTS"]
-    require(set(entry["boards"]) == set(layouts), "All three production boards are required")
-    for board, compat in layouts.items():
+    ota = signing()
+    layouts = ota["LAYOUTS"]
+    # A previously signed channel may be preserved by --merge-existing.
+    legacy = (entry["version"], entry.get("release_sequence")) in (("2.2.0", 220), ("2.2.1", 221))
+    if legacy:
+        require(set(entry["boards"]) == {"zte,g100s-17n3", "zte,g100p-17n3-256m"},
+                "Both legacy production boards are required")
+    else:
+        require(set(entry["boards"]) == set(layouts), "All three production boards are required")
+    for board in entry["boards"]:
         image = entry["boards"][board]
-        require(image["compat_version"] == compat, f"Layout mismatch for {board}")
-        suffix = board.replace(",", "_") + "-squashfs-sysupgrade.bin"
-        require(image["filename"].endswith(suffix) and image["url"].endswith("/" + image["filename"]),
+        require(image["compat_version"] == layouts[board], f"Layout mismatch for {board}")
+        name = ("istoreos-zte-zx279133-" + board.replace(",", "_") + "-squashfs-sysupgrade.bin"
+                if legacy else ota["ASSET_STEMS"][board] + "-sysupgrade.bin")
+        require(image["filename"] == name and image["url"].endswith("/" + name),
                 f"Wrong signed artifact for {board}")
     require(
         isinstance(entry.get("build_id"), str)
@@ -440,8 +452,8 @@ def build_manifest(
     else:
         validate_timestamp(now_iso, "timestamp")
 
-    images = sorted(release_dir.glob("*-squashfs-sysupgrade.bin"))
-    require(bool(images), f"No *-squashfs-sysupgrade.bin files found in {release_dir}")
+    images = sorted(release_dir.glob("*-sysupgrade.bin"))
+    require(bool(images), f"No *-sysupgrade.bin files found in {release_dir}")
 
     sums_path = release_dir / "SHA256SUMS.txt"
     expected_sums = parse_sha256sums(sums_path) if sums_path.is_file() else None
@@ -576,7 +588,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--release-dir",
         type=Path,
-        help="Staged release directory containing *-squashfs-sysupgrade.bin images.",
+        help="Staged release directory containing *-sysupgrade.bin images.",
     )
     parser.add_argument(
         "--tag",

@@ -84,14 +84,16 @@ make download -j"$JOBS"
 make -j"$JOBS" || make -j1 V=s
 
 BIN="$TOPDIR/bin/targets/zte/zx279133"
-SYSUP="istoreos-zte-zx279133-${DEV}-squashfs-sysupgrade.bin"
-TRANSIT="istoreos-zte-zx279133-${DEV}-transit-initramfs.itb"
-[ -f "$BIN/$SYSUP" ] || { echo "Missing $BIN/$SYSUP" >&2; ls "$BIN" >&2; exit 1; }
+BUILD="istoreos-zte-zx279133-${DEV}"
+ASSET="G100SP-17N3-256M"
+SYSUP="$ASSET-sysupgrade.bin"
+TRANSIT="$ASSET-transit.itb"
+[ -f "$BIN/$BUILD-squashfs-sysupgrade.bin" ] || { echo "Missing $BUILD-squashfs-sysupgrade.bin" >&2; ls "$BIN" >&2; exit 1; }
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
-cp -a "$BIN/$SYSUP" "$OUT/"
-cp -a "$BIN/istoreos-zte-zx279133-${DEV}.manifest" "$OUT/" 2>/dev/null || true
+cp -a "$BIN/$BUILD-squashfs-sysupgrade.bin" "$OUT/$SYSUP"
+cp -a "$BIN/$BUILD.manifest" "$OUT/$ASSET.manifest"
 G100_VARIANT=256m ./tools/g100s-17n3/build-rescue-itb.sh "$OUT/$TRANSIT"
 
 # DTB sanity: final DTB must carry the 256M partitions, migrate DTB must not auto-attach UBI

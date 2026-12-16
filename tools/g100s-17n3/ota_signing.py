@@ -22,6 +22,12 @@ LAYOUTS = {
     "zte,g100p-17n3-256m": "1.0",
     "zte,g100p-17n6": "2.0",
 }
+# Public basenames only. The signed descriptor, fwtool and tar use board IDs.
+ASSET_STEMS = {
+    "zte,g100s-17n3": "G100SP-17N3-512M",
+    "zte,g100p-17n3-256m": "G100SP-17N3-256M",
+    "zte,g100p-17n6": "G100SP-17N6-512M",
+}
 ID = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?")
 

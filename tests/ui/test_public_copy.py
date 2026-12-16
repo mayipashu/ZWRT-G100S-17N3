@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import re
+import runpy
 import unittest
 
 
@@ -47,6 +48,28 @@ def public_lines():
 
 
 class PublicCopy(unittest.TestCase):
+    def test_readme_release_links_and_guides(self):
+        readme = (REPO / "README.md").read_text()
+        version = (REPO / "target/linux/zte/zx279133/base-files/etc/zwrt_version").read_text().strip()
+        ota = runpy.run_path(str(REPO / "tools/g100s-17n3/gen-ota-manifest.py"))
+        base = ota["DEFAULT_BASE_URL_TEMPLATE"].format(tag="v" + version)
+        refs = dict(re.findall(r"^\[([^\]]+)\]: (\S+)$", readme, re.M))
+
+        def links(text):
+            inline = set(re.findall(r"\]\(([^)]+)\)", text))
+            return inline | {refs[key] for key in re.findall(r"\]\[([^\]]+)\]", text)}
+
+        urls = links(readme)
+        self.assertIn(f"{base}/SHA256SUMS.txt", urls)
+        for board, stem in ota["signing"]()["ASSET_STEMS"].items():
+            with self.subTest(board=board):
+                row = next((line for line in readme.splitlines() if line.startswith("|") and board in line), "")
+                images = {url for url in links(row) if url.endswith((".bin", ".itb"))}
+                self.assertEqual(images, {f"{base}/{stem}-sysupgrade.bin", f"{base}/{stem}-transit.itb"})
+                self.assertIn(f"{base}/{stem}.manifest", urls)
+        for guide in (REPO / "docs").rglob("*.md"):
+            self.assertIn(guide.relative_to(REPO).as_posix(), urls)
+
     def test_no_internal_labels_in_user_messages(self):
         bad = [f"{path.relative_to(REPO)}:{n}" for path, n, text in public_lines() if PRIVATE.search(text)]
         self.assertEqual(bad, [])
@@ -56,7 +79,7 @@ class PublicCopy(unittest.TestCase):
             for path in app.rglob("*"):
                 if path.is_file() and path.suffix in {".lua", ".js", ".css", ".json", ".ut"}:
                     self.assertNotIn("quickstart", path.read_text().lower(), str(path))
-        for board in ("g100s-17n3", "g100p-17n3-256m"):
+        for board in ("g100s-17n3", "g100p-17n3-256m", "g100p-17n6"):
             cfg = (REPO / f"configs/{board}-istoreos-25.12.defconfig").read_text()
             self.assertIn("CONFIG_PACKAGE_luci-app-store=y", cfg)
             self.assertNotRegex(cfg, r"(?m)^CONFIG_PACKAGE_(?:luci-app-)?quickstart=[ym]$")

@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import stat
 import struct
 import subprocess
@@ -86,7 +87,7 @@ class TestGenOtaManifest(unittest.TestCase):
         release_dir = self.tmp / subdir
         release_dir.mkdir(parents=True, exist_ok=True)
 
-        g100s_name = "istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin"
+        g100s_name = "G100SP-17N3-512M-sysupgrade.bin"
         g100s_dev = "zte,zxen-g100s-17n3" if g100s_alias else "zte,g100s-17n3"
         g100s_meta = {
             "metadata_version": "1.1",
@@ -106,7 +107,7 @@ class TestGenOtaManifest(unittest.TestCase):
         g100s_bytes = make_fwtool_image(b"G100S-SYSUPGRADE-" + payload_suffix, g100s_meta)
         (release_dir / g100s_name).write_bytes(g100s_bytes)
 
-        g100p_name = "istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin"
+        g100p_name = "G100SP-17N3-256M-sysupgrade.bin"
         g100p_meta = {
             "metadata_version": "1.1",
             "compat_version": "1.0",
@@ -122,7 +123,7 @@ class TestGenOtaManifest(unittest.TestCase):
         g100p_bytes = make_fwtool_image(b"G100P-SYSUPGRADE-" + payload_suffix, g100p_meta)
         (release_dir / g100p_name).write_bytes(g100p_bytes)
 
-        n6_name = "istoreos-zte-zx279133-zte_g100p-17n6-squashfs-sysupgrade.bin"
+        n6_name = "G100SP-17N6-512M-sysupgrade.bin"
         n6_bytes = make_fwtool_image(b"N6-SYSUPGRADE-" + payload_suffix, {
             "metadata_version": "1.1",
             "compat_version": "2.0",
@@ -171,8 +172,8 @@ class TestGenOtaManifest(unittest.TestCase):
 
         res = run_gen(
             "--release-dir", str(release_dir),
-            "--tag", "v2.0.0",
-            "--notes", "ZWRT 2.0.0 iStoreOS Edition: 性能优化与稳定性提升",
+            "--tag", "v2.3.0",
+            "--notes", "ZWRT 2.3.0 iStoreOS Edition: 性能优化与稳定性提升",
             "--output", str(out_path),
         )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -184,9 +185,9 @@ class TestGenOtaManifest(unittest.TestCase):
         self.assertIsNone(manifest["channels"]["beta"])
 
         stable = manifest["channels"]["stable"]
-        self.assertEqual(stable["version"], "2.0.0")
+        self.assertEqual(stable["version"], "2.3.0")
         self.assertEqual(stable["min_version"], "1.0.0")
-        self.assertEqual(stable["notes"], "ZWRT 2.0.0 iStoreOS Edition: 性能优化与稳定性提升")
+        self.assertEqual(stable["notes"], "ZWRT 2.3.0 iStoreOS Edition: 性能优化与稳定性提升")
         self.assertEqual(sorted(stable["boards"]), ["zte,g100p-17n3-256m", "zte,g100p-17n6", "zte,g100s-17n3"])
 
         for board, exp in expected.items():
@@ -197,7 +198,7 @@ class TestGenOtaManifest(unittest.TestCase):
             self.assertEqual(got["compat_version"], exp["compat_version"])
             self.assertEqual(
                 got["url"],
-                f"https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.0/{exp['filename']}",
+                f"https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.3.0/{exp['filename']}",
             )
 
         verify_res = run_gen("--verify", str(out_path))
@@ -207,14 +208,45 @@ class TestGenOtaManifest(unittest.TestCase):
     def test_n6_rejects_same_layout_g100s_identity(self):
         release = self.tmp / "mixed"
         release.mkdir()
-        path = release / "zte_g100p-17n6-squashfs-sysupgrade.bin"
+        path = release / "G100SP-17N6-512M-sysupgrade.bin"
         for changes in ({"new_supported_devices": ["zte,g100p-17n6", "zte,g100s-17n3"]},
+                        {"new_supported_devices": ["zte,g100s-17n3"]},
                         {"compat_version": "1.0"},
                         {"version": {"board": "zte_g100s-17n3"}}):
             meta = {"new_supported_devices": ["zte,g100p-17n6"], "compat_version": "2.0", **changes}
             path.write_bytes(make_fwtool_image(b"test", meta))
-            result = run_gen("--release-dir", str(release), "--tag", "v2.2.0", "--output", "-")
+            result = run_gen("--release-dir", str(release), "--tag", "v2.3.0", "--output", "-")
             self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_signed_channel_naming_and_legacy_compatibility(self):
+        gen = runpy.run_path(str(GEN_SCRIPT))
+        release, _ = self._stage_synthetic_release()
+        data = gen["build_manifest"](release, "v2.3.0", now_iso="2026-01-01T00:00:00Z")
+        stable = data["channels"]["stable"]
+        stable.update(build_id="a" * 40, release_sequence=230, expires_at=1900000000)
+        validate = gen["validate_manifest"]
+        validate(data, signed=True)
+        for version, sequence in (("2.2.0", 220), ("2.2.1", 221)):
+            old = copy.deepcopy(stable)
+            old.update(version=version, release_sequence=sequence)
+            old["boards"].pop("zte,g100p-17n6")
+            for board, row in old["boards"].items():
+                name = "istoreos-zte-zx279133-" + board.replace(",", "_") + "-squashfs-sysupgrade.bin"
+                row.update(filename=name, url=f"https://example.org/v{version}/{name}")
+            data["channels"]["beta"] = old
+            validate(data, signed=True)
+            old.update(version="2.3.0", release_sequence=230)
+            with self.assertRaisesRegex(ValueError, "three production boards"):
+                validate(data, signed=True)
+        data["channels"]["beta"] = None
+        s = stable["boards"]["zte,g100s-17n3"]
+        n6 = stable["boards"]["zte,g100p-17n6"]
+        s["url"] = n6["url"]
+        with self.assertRaisesRegex(ValueError, "Wrong signed artifact"):
+            validate(data, signed=True)
+        s["filename"] = n6["filename"]
+        with self.assertRaisesRegex(ValueError, "Wrong signed artifact"):
+            validate(data, signed=True)
 
     def test_chained_fwtool_signature_trailer(self):
         release_dir = self.tmp / "signed-rel"
@@ -320,7 +352,7 @@ class TestGenOtaManifest(unittest.TestCase):
         sums_path = release_dir / "SHA256SUMS.txt"
         bad_lines = []
         for line in sums_path.read_text(encoding="utf-8").splitlines():
-            if "zte_g100s-17n3" in line:
+            if "G100SP-17N3-512M" in line:
                 bad_lines.append("0" * 64 + line[64:])
             else:
                 bad_lines.append(line)
@@ -338,7 +370,7 @@ class TestGenOtaManifest(unittest.TestCase):
 
         # Also fail if SHA256SUMS.txt exists but omits one of the sysupgrade images.
         sums_path.write_text(
-            "\n".join(line for line in bad_lines if "zte_g100s-17n3" not in line) + "\n",
+            "\n".join(line for line in bad_lines if "G100SP-17N3-512M" not in line) + "\n",
             encoding="utf-8",
         )
         res_missing = run_gen(
@@ -412,13 +444,13 @@ class TestGenOtaManifest(unittest.TestCase):
                 lambda m, f=missing_field: m["channels"]["stable"]["boards"]["zte,g100s-17n3"].pop(f),
             )
 
-    @unittest.skipUnless(REAL_RELEASE_DIR and REAL_RELEASE_DIR.is_dir(), "Set ZWRT_OTA_TEST_RELEASE to test a staged v2.0.0 release")
+    @unittest.skipUnless(REAL_RELEASE_DIR and REAL_RELEASE_DIR.is_dir(), "Set ZWRT_OTA_TEST_RELEASE to test a staged v2.3.0 release")
     def test_real_staged_release_dry_run(self):
         out_path = self.tmp / "real-latest.json"
         res = run_gen(
             "--release-dir", str(REAL_RELEASE_DIR),
-            "--tag", "v2.0.0",
-            "--notes", "ZWRT 2.0.0 iStoreOS Edition",
+            "--tag", "v2.3.0",
+            "--notes", "ZWRT 2.3.0 iStoreOS Edition",
             "--output", str(out_path),
         )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -426,16 +458,19 @@ class TestGenOtaManifest(unittest.TestCase):
         manifest = json.loads(out_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema"], "zwrt-ota-manifest/v1")
         boards = manifest["channels"]["stable"]["boards"]
-        self.assertEqual(sorted(boards.keys()), ["zte,g100p-17n3-256m", "zte,g100s-17n3"])
-
-        g100s = boards["zte,g100s-17n3"]
-        g100p = boards["zte,g100p-17n3-256m"]
-        self.assertEqual(g100s["compat_version"], "2.0")
-        self.assertEqual(g100p["compat_version"], "1.0")
-        self.assertEqual(g100s["size"], (REAL_RELEASE_DIR / g100s["filename"]).stat().st_size)
-        self.assertEqual(g100p["size"], (REAL_RELEASE_DIR / g100p["filename"]).stat().st_size)
-        self.assertTrue(g100s["url"].startswith("https://"))
-        self.assertTrue(g100p["url"].startswith("https://"))
+        expected = {
+            "zte,g100s-17n3": ("G100SP-17N3-512M-sysupgrade.bin", "2.0"),
+            "zte,g100p-17n3-256m": ("G100SP-17N3-256M-sysupgrade.bin", "1.0"),
+            "zte,g100p-17n6": ("G100SP-17N6-512M-sysupgrade.bin", "2.0"),
+        }
+        self.assertEqual(boards.keys(), expected.keys())
+        for board, (name, compat) in expected.items():
+            with self.subTest(board=board):
+                row = boards[board]
+                self.assertEqual(row["filename"], name)
+                self.assertEqual(row["compat_version"], compat)
+                self.assertEqual(row["size"], (REAL_RELEASE_DIR / name).stat().st_size)
+                self.assertEqual(row["url"], f"https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.3.0/{name}")
 
         verify_res = run_gen("--verify", str(out_path))
         self.assertEqual(verify_res.returncode, 0, verify_res.stderr)

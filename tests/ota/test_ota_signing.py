@@ -17,7 +17,12 @@ import time
 import unittest
 import zlib
 
-from nacl.signing import SigningKey
+try:
+    from nacl.signing import SigningKey
+except ModuleNotFoundError as exc:
+    if exc.name != "nacl" or os.environ.get("CI"):
+        raise
+    SigningKey = None
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools/g100s-17n3"
 SIGN = TOOLS / "sign-ota-release.py"
@@ -50,6 +55,7 @@ def image(board, *, duplicate=False, kernel=b"\xd0\x0d\xfe\xed" + b"K" * 2200):
     return fwtool(data.getvalue(), {key: [board], "compat_version": compat})
 
 
+@unittest.skipIf(SigningKey is None, "Offline release signing requires PyNaCl")
 class SignedRelease(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -65,7 +71,7 @@ class SignedRelease(unittest.TestCase):
                                      hashlib.sha512(key).digest()[:8] + fp + key))
         self.pub.write_bytes(wire(b"Ed" + fp + bytes(self.key.verify_key)))
         self.args = ["--public", self.pub, "--secret", self.secret, "--backend", "pynacl"]
-        self.build = ["--build-id", BUILD, "--sequence", "221"]
+        self.build = ["--build-id", BUILD, "--sequence", "230"]
 
     def cli(self, *args, success=True):
         res = subprocess.run([sys.executable, *map(str, args)], capture_output=True, text=True)
@@ -76,8 +82,8 @@ class SignedRelease(unittest.TestCase):
         for board in OTA["LAYOUTS"]:
             source = self.tmp / "raw"
             source.write_bytes(image(board))
-            signed = self.release / (board.replace(",", "_") + "-squashfs-sysupgrade.bin")
-            self.cli(SIGN, "image", source, signed, "--version", "2.2.1", *self.build, *self.args)
+            signed = self.release / (OTA["ASSET_STEMS"][board] + "-sysupgrade.bin")
+            self.cli(SIGN, "image", source, signed, "--version", "2.3.0", *self.build, *self.args)
             desc = OTA["verify_image"](signed, self.pub.read_bytes())
             self.assertEqual(desc["board"], board)
             self.assertEqual(desc["build_id"], BUILD)
@@ -87,10 +93,8 @@ class SignedRelease(unittest.TestCase):
     def test_final_release_binds_all_files_and_source_id(self):
         verifier = runpy.run_path(str(SIGN.with_name("verify-dual-images.py")))
         self.stage()
-        for image_file in list(self.release.glob("*.bin")):
-            image_file.rename(self.release / (verifier["PREFIX"] + image_file.name))
         latest = self.tmp / "latest.json"
-        self.cli(GEN, "--signed", "--release-dir", self.release, "--tag", "v2.2.1",
+        self.cli(GEN, "--signed", "--release-dir", self.release, "--tag", "v2.3.0",
                  "--public", self.pub, "--output", latest, "--expires-at", int(time.time()) + 3600,
                  *self.build)
         self.cli(SIGN, "sign", latest, str(latest) + ".sig", *self.args)
@@ -107,7 +111,7 @@ class SignedRelease(unittest.TestCase):
         self.stage()
         latest = self.tmp / "latest.json"
         expires = int(time.time()) + 3600
-        common = ["--release-dir", self.release, "--tag", "v2.2.1", "--public", self.pub,
+        common = ["--release-dir", self.release, "--tag", "v2.3.0", "--public", self.pub,
                   "--output", latest, *self.build]
         self.cli(GEN, "--signed", *common, "--expires-at", "100", success=False)
         self.cli(GEN, "--signed", *common, success=False)
@@ -118,7 +122,7 @@ class SignedRelease(unittest.TestCase):
         self.assertEqual({k: v["compat_version"] for k, v in stable["boards"].items()}, {
             "zte,g100s-17n3": "2.0", "zte,g100p-17n3-256m": "1.0", "zte,g100p-17n6": "2.0",
         })
-        self.assertEqual(stable["release_sequence"], 221)
+        self.assertEqual(stable["release_sequence"], 230)
         self.assertEqual(stable["build_id"], BUILD)
         self.assertEqual(stable["expires_at"], expires)
         self.cli(GEN, "--verify", latest, success=False)
@@ -128,20 +132,20 @@ class SignedRelease(unittest.TestCase):
 
         # Direct one-step --signed --secret writes both manifest and detached .sig.
         direct = self.tmp / "direct-latest.json"
-        self.cli(GEN, "--signed", "--release-dir", self.release, "--tag", "v2.2.1",
+        self.cli(GEN, "--signed", "--release-dir", self.release, "--tag", "v2.3.0",
                  "--channel", "beta", "--merge-existing", latest,
                  "--output", direct, "--expires-at", expires, *self.build, *self.args)
         self.assertTrue(Path(str(direct) + ".sig").is_file())
         self.cli(GEN, "--verify", direct, "--signed", "--public", self.pub)
         merged = json.loads(direct.read_bytes())
         self.assertEqual(merged["schema"], "zwrt-ota-manifest/v1")
-        self.assertEqual(merged["channels"]["stable"]["release_sequence"], 221)
-        self.assertEqual(merged["channels"]["beta"]["release_sequence"], 221)
+        self.assertEqual(merged["channels"]["stable"]["release_sequence"], 230)
+        self.assertEqual(merged["channels"]["beta"]["release_sequence"], 230)
 
         # Merging an unsigned manifest into --signed must fail.
         unsigned = self.tmp / "unsigned.json"
-        self.cli(GEN, "--release-dir", self.release, "--tag", "v2.2.1", "--output", unsigned)
-        self.cli(GEN, "--signed", "--release-dir", self.release, "--tag", "v2.2.1",
+        self.cli(GEN, "--release-dir", self.release, "--tag", "v2.3.0", "--output", unsigned)
+        self.cli(GEN, "--signed", "--release-dir", self.release, "--tag", "v2.3.0",
                  "--channel", "beta", "--merge-existing", unsigned, "--public", self.pub,
                  "--output", self.tmp / "bad-merge.json", "--expires-at", expires,
                  *self.build, success=False)
@@ -151,14 +155,14 @@ class SignedRelease(unittest.TestCase):
 
     def test_signed_channel_rejects_missing_or_swapped_n6(self):
         self.stage()
-        n6 = self.release / "zte_g100p-17n6-squashfs-sysupgrade.bin"
+        n6 = self.release / "G100SP-17N6-512M-sysupgrade.bin"
         missing = self.tmp / n6.name
         n6.rename(missing)
-        args = [GEN, "--signed", "--release-dir", self.release, "--tag", "v2.2.0",
+        args = [GEN, "--signed", "--release-dir", self.release, "--tag", "v2.3.0",
                 "--public", self.pub, "--output", self.tmp / "latest.json",
                 "--expires-at", int(time.time()) + 3600, *self.build]
         self.assertIn("three production boards", self.cli(*args, success=False).stderr)
-        s = self.release / "zte_g100s-17n3-squashfs-sysupgrade.bin"
+        s = self.release / "G100SP-17N3-512M-sysupgrade.bin"
         s.rename(n6)
         missing.rename(s)
         self.assertIn("Wrong signed artifact", self.cli(*args, success=False).stderr)
@@ -170,7 +174,7 @@ class SignedRelease(unittest.TestCase):
         for devices in (["zte,g100p-17n6"], ["zte,g100s-17n3", "zte,g100p-17n6"]):
             source.write_bytes(fwtool(raw[:-length], {"new_supported_devices": devices,
                                                       "compat_version": "2.0"}))
-            self.cli(SIGN, "image", source, self.tmp / "out", "--version", "2.2.0",
+            self.cli(SIGN, "image", source, self.tmp / "out", "--version", "2.3.0",
                      *self.build, *self.args, success=False)
             self.assertFalse((self.tmp / "out").exists())
 
@@ -189,7 +193,7 @@ class SignedRelease(unittest.TestCase):
         source = self.tmp / "bad"
         for bad in [image("zte,g100s-17n3", duplicate=True), image("zte,g100s-17n3", kernel=b"bad")]:
             source.write_bytes(bad)
-            self.cli(SIGN, "image", source, self.tmp / "out", "--version", "2.2.1",
+            self.cli(SIGN, "image", source, self.tmp / "out", "--version", "2.3.0",
                      *self.build, *self.args, success=False)
             self.assertFalse((self.tmp / "out").exists())
 
