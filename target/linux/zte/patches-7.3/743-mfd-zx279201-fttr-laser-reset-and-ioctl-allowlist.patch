@@ -149,10 +149,10 @@ overrides (0x060048/0x06004c/0x0600c0) alongside 2.488G GPON-SYM (#12).
 -						 wval & ZX201_MINIOLT_TX_DIS_BIT);
 -		else
 +		if (reg == ZX201_REG_GPIO_DIR_OUT) {
-+			u32 mask = ZX201_GPIO_DIR_BIT(ZX201_GPIO_BOB_CHIP_RESET) |
-+				   ZX201_GPIO_DATA_BIT(ZX201_GPIO_BOB_CHIP_RESET);
-+			ret = regmap_update_bits(zx201_miniolt_map, reg, mask,
-+						 wval & ZX201_GPIO_DATA_BIT(ZX201_GPIO_BOB_CHIP_RESET));
++			/* Debug: full GPIO_OUT write (direction + data) so userspace
++			 * can probe ZX279201 GPIOs for a hidden RX enable.
++			 */
++			ret = regmap_write(zx201_miniolt_map, reg, wval);
 +		} else {
 +			if (reg == ZX201_REG_GPON_DTX_TX_CFG &&
 +			    (!zx201_laser_allowed || zx201_shutdown_failed))
