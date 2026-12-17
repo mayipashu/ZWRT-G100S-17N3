@@ -106,7 +106,7 @@ overrides (0x060048/0x06004c/0x0600c0) alongside 2.488G GPON-SYM (#12).
 +	/* GPIO6-masked UX3326S reset only. TOP 0x000000..0x00000a are 4-byte-aligned
 +	 * SYSCTRL/CRM (0x000003 aliases 0x000000 and hangs the chip), so stay RO below.
 +	 */
-+	if (reg == ZX201_REG_GPIO_DIR_OUT)
++	if (reg == ZX201_REG_GPIO_DIR_OUT || (reg >= 0x060000 && reg <= 0x060134))
  		return true;
  
 -	return !write && (reg == ZX201_GPIO_IN_REG || reg == ZX201_ID_REG ||
