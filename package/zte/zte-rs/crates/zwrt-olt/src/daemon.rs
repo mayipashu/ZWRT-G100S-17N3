@@ -42,11 +42,11 @@ use crate::ux3326::{Ux3326DiagSnapshot, Ux3326Transceiver};
 /// Live-verified 150 ms fast ranging poll interval while ONUs are in O2-O4 discovery/ranging.
 pub const FAST_RANGING_POLL_MS: u64 = 150;
 /// Bound retries when an assigned ONU never replies to a ranging grant.
-const RANGING_TIMEOUT_SECS: u64 = 15;
+const RANGING_TIMEOUT_SECS: u64 = 30;
 /// Active ONUs that stay silent beyond this are treated as lost (3x optical poll interval).
 const ACTIVE_SILENCE_TIMEOUT_SECS: u64 = 90;
 /// Hold the first activation briefly so slower O2/O3 ONUs can answer the broadcast SN window.
-const DISCOVERY_HOLD_SECS: u64 = 3;
+const DISCOVERY_HOLD_SECS: u64 = 6;
 /// Steady-state polling interval when ONUs are online or recently active.
 pub const STEADY_POLL_MS: u64 = 2_000;
 /// Medium idle backoff polling interval when no slave ONU responds.
