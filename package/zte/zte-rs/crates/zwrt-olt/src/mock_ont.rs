@@ -1021,7 +1021,7 @@ impl MockGponLink {
             || read(reg::GURX_PONRST) != 0xa62e_9939
             || read(reg::TDBA_ASC_CFG) != 0x0012_fc04
             || read(reg::TDBA_SYM_GPON_CFG) & 3 != 0
-            || read(reg::TDBA_SU_CFG3) & 0x1f_ffff != 0x970b
+            || read(reg::TDBA_SU_CFG3) & 0x1f_ffff != 0x10970b
             || read(reg::TDBA_PLOAM_CTRL) != 3
             || read(reg::TDBA_PLO_BYTE1_G) != 0x3101_3100
             || read(reg::TDBA_PLO_BYTE1_G2) != 0x5101_4200
