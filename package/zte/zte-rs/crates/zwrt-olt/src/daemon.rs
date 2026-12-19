@@ -43,6 +43,8 @@ use crate::ux3326::{Ux3326DiagSnapshot, Ux3326Transceiver};
 pub const FAST_RANGING_POLL_MS: u64 = 150;
 /// Bound retries when an assigned ONU never replies to a ranging grant.
 const RANGING_TIMEOUT_SECS: u64 = 10;
+/// Active ONUs that stay silent beyond this are treated as lost (3x optical poll interval).
+const ACTIVE_SILENCE_TIMEOUT_SECS: u64 = 90;
 /// Steady-state polling interval when ONUs are online or recently active.
 pub const STEADY_POLL_MS: u64 = 2_000;
 /// Medium idle backoff polling interval when no slave ONU responds.
@@ -1379,6 +1381,22 @@ impl OltEngine {
             self.deactivate_unresponsive_onu(onu_id, &mut summary)?;
         }
 
+        // Active/data-carrying ONUs that stay silent beyond the optical poll interval
+        // are treated as lost. This clears a stale session after an ONU reboot so a
+        // new Serial_Number_ONU can be processed without restarting the OLT.
+        let silent: Vec<_> = self
+            .onus
+            .values()
+            .filter(|onu| {
+                onu.carries_data()
+                    && now_secs.saturating_sub(onu.last_seen_secs) >= ACTIVE_SILENCE_TIMEOUT_SECS
+            })
+            .map(|onu| onu.onu_id)
+            .collect();
+        for onu_id in silent {
+            self.deactivate_unresponsive_onu(onu_id, &mut summary)?;
+        }
+
         // 若到达光功率巡检周期，对所有已下发业务的在线光猫采集光功率/偏置/温度
         if self.now_secs.saturating_sub(self.last_optical_poll_secs)
             >= self.optical_poll_interval_secs
@@ -1424,6 +1442,9 @@ impl OltEngine {
                         diag,
                         self.now_secs,
                     );
+                    if let Some(rec) = self.onus.get_mut(&onu_id) {
+                        rec.last_seen_secs = self.now_secs;
+                    }
                     summary.optical_polled.push(onu_id);
                     summary.alarms_raised.extend(raised);
                 }
