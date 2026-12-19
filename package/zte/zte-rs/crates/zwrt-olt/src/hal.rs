@@ -459,6 +459,10 @@ pub trait PonMacHal: Send + Sync {
     fn resume_cba(&self, _pon: u8) -> Result<()> {
         Ok(())
     }
+    /// Clear a stuck SN_START strobe before activating an already-ranged ONU.
+    fn clear_sn_start(&self, _pon: u8) -> Result<()> {
+        Ok(())
+    }
     fn bind_alloc(&self, pon: u8, alloc_id: u16, onu_id: u16, enable: bool) -> Result<()>;
     fn bind_gem_ds(&self, pon: u8, gem_id: u16, onu_id: u16, aes_en: bool) -> Result<()>;
     /// Restore the all-zero GPON/XG(S)-PON downstream table entry. ONU 0 is
