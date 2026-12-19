@@ -833,7 +833,6 @@ impl GponMacHal {
         const GAP: u32 = 128;
         const FEC_MIN: u32 = 85;
         const FRAMES: u32 = 4;
-        let remaining = (DBA_FRAME_BYTES - GAP - FEC_MIN) * FRAMES;
         let during_sn = DBA_FRAME_BYTES * (FRAMES - 2) - (GAP + FEC_MIN) * (FRAMES - 3);
         self.update_fields(pon, reg::TDBA_ACCESS1, 0x003f_fffe, (GAP << 11) | (384 << 1))?;
         self.update_fields(pon, reg::TDBA_ACCESS2, 0xff00_00ff, (FEC_MIN << 24) | 44)?;
@@ -852,10 +851,13 @@ impl GponMacHal {
         self.bus.write32(regs::pon_reg(reg::TDBA_SYM_GPON_CFG, pon), 0)?;
         self.bus.write32(regs::pon_reg(reg::TDBA_PLOAM_CTRL, pon), 3)?;
 
-        // Sub_InitDbaManagerByLink: disable short-window insertion, then
-        // program the normal and SN budgets calculated by Dba_UsBwInit_Gpon.
-        self.update_fields(pon, reg::TDBA_SU_CFG3, 1 << 20, 0)?;
-        self.update_fields(pon, reg::TDBA_SU_CFG2, 0x000f_ffff, remaining)?;
+        // OEM Dba_UsBwInit_Gpon with SN-insert mode enabled (Drv_DbaSetSnInsertMode
+        // -> Drv_279200_DbaSetSnInsertMode): `reg2ba_sn_insert` (TDBA_SU_CFG3 bit 20)
+        // is set and the normal DBA cycle budget is reduced to the during-SN budget,
+        // reserving an SN slot in every cycle so the MAC can insert a discovery
+        // window while the CBA map keeps serving the online ONUs.
+        self.update_fields(pon, reg::TDBA_SU_CFG3, 1 << 20, 1 << 20)?;
+        self.update_fields(pon, reg::TDBA_SU_CFG2, 0x000f_ffff, during_sn)?;
         self.update_fields(pon, reg::TDBA_SU_CFG3, 0x000f_ffff, during_sn)?;
 
         // Sub_DbaManagerEnable: Drv_Tcont_FuncSet(link, 1) enables `dba_tcont_en.tcont_func_en[0]`
@@ -1747,9 +1749,9 @@ mod tests {
                     (0x030ad4, 0x3101_3100),
                     (0x030a8c, 0),
                     (0x030ad2, 3),
-                    (0x030ac9, 0),
-                    (0x030ac8, 0x112c6c),
-                    (0x030ac9, 0x970b),
+                    (0x030ac9, 0x100000),
+                    (0x030ac8, 0x10970b),
+                    (0x030ac9, 0x10970b),
                     (0x030ad3, 3),
                     (0x030aca, 1),
                     (0x030a44, 0),
