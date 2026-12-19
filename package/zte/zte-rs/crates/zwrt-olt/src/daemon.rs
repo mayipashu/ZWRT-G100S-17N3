@@ -1370,9 +1370,21 @@ impl OltEngine {
     /// clears `SN_START`. Pause the traffic map for a short gap, open the window, then
     /// restore the normal upstream grants.
     fn open_discovery_window_safe(&mut self, target_alloc: Option<u16>) -> Result<()> {
-        // Keep the traffic A/B map active and trigger the one-shot SN/ranging window
-        // directly, matching the OEM Sub_RangingWriteMapToHWBySnMem behavior. The
-        // active ONU silence timeout handles stale sessions separately.
+        // With GPON ONUs online, the long-cycle traffic CBA map (up to 4095
+        // frames) keeps the TDBA busy and the one-shot SN/ranging window cannot
+        // execute (SN_START stays set). Install the idle/quiet BWmap for the
+        // duration of the window (the same state as boot where discovery works),
+        // then restore the provisioning map.
+        if matches!(self.family(), PonFamily::Gpon | PonFamily::GponSym)
+            && self.online_onu_count() > 0
+        {
+            // OEM Sub_Sn_Acquisition uses LLSW1: program the short-SN switch
+            // table (swtbl_cfg/access RAM + timing registers); hardware then
+            // inserts the SN window into the running CBA map by itself.
+            return self.hal.llsw_short_sn_window(self.pon_port);
+        }
+        // Otherwise keep the traffic A/B map active and trigger the one-shot
+        // SN/ranging window directly, matching Sub_RangingWriteMapToHWBySnMem.
         self.hal.open_discovery_window(self.pon_port, target_alloc)
     }
 
