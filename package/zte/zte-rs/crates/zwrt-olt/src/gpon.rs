@@ -549,9 +549,15 @@ impl GponMacHal {
     /// the active traffic bank. Never arm a partial or mismatched readback.
     fn commit_sn_window(&self, pon: u8, entries: [GponBwmapEntry; 4]) -> Result<()> {
         if let Err(e) = self.wait_sn_idle(pon) {
+            // Clear a stuck SN_START before retriggering; the hardware does not
+            // clear it while the traffic CBA map is active.
+            let cpu_ctrl = regs::pon_reg(reg::TDBA_CPU_CTRL, pon);
+            if let Ok(ctrl) = self.bus.read32(cpu_ctrl) {
+                let _ = self.bus.write32(cpu_ctrl, ctrl & !reg::TDBA_SN_START);
+            }
             // Match the OEM: log a busy SN memory config and continue to rewrite
             // the SN memory and re-trigger the one-shot window.
-            eprintln!("zwrt-olt: sn initial wait busy, retriggering: {e}");
+            eprintln!("zwrt-olt: sn initial wait busy, cleared and retriggering: {e}");
         }
         let words = entries.map(|entry| entry.encode_words());
         for attempt in 0..2 {
@@ -582,14 +588,10 @@ impl GponMacHal {
             cpu_ctrl,
             "GPON SN 控制读取",
         )?;
-        // The SN_START bit is edge-triggered: clear the SN fields, program the
-        // send count / last index while SN_START is low, then assert SN_START as a
-        // clean 0->1 transition.
-        let base = ctrl & !reg::TDBA_SN_FIELDS;
-        let fields = (1 << 11) | ((words.len() as u32 - 1) << 5);
-        self.bus.write32(cpu_ctrl, base)?;
-        self.bus.write32(cpu_ctrl, base | fields)?;
-        self.bus.write32(cpu_ctrl, base | fields | reg::TDBA_SN_START)?;
+        // Match the OEM ZX279000_Set_Cpu_Ctrl_State one-write sequence: program the
+        // send count / last index and assert SN_START in the same register write.
+        let trigger = (1 << 11) | ((words.len() as u32 - 1) << 5) | reg::TDBA_SN_START;
+        self.bus.write32(cpu_ctrl, (ctrl & !reg::TDBA_SN_FIELDS) | trigger)?;
         // The OEM driver (Sub_RangingWriteMapToHWBySnMem) triggers the SN window and
         // returns without waiting for SN_START to clear; the hardware completes the
         // one-shot window asynchronously. Do not block here or treat the still-set
@@ -1125,6 +1127,14 @@ impl PonMacHal for GponMacHal {
         let tmctrl = regs::pon_reg(reg::TDBA_TMCTRL, pon);
         // Match Sub_DbaManagerEnable -> DbaClockEnable -> Drv_DbaClockStart.
         self.bus.write32(tmctrl, reg::TDBA_TMCTRL_EN)?;
+        Ok(())
+    }
+
+    fn clear_sn_start(&self, pon: u8) -> Result<()> {
+        fabric::validate_pon_port(pon)?;
+        let cpu_ctrl = regs::pon_reg(reg::TDBA_CPU_CTRL, pon);
+        let ctrl = self.bus.read32(cpu_ctrl)?;
+        self.bus.write32(cpu_ctrl, ctrl & !reg::TDBA_SN_START)?;
         Ok(())
     }
 
