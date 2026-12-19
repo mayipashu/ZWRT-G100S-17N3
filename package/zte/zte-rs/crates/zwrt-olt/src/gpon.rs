@@ -667,9 +667,6 @@ impl GponMacHal {
         // 5. Program cycle repeat count and trigger atomic Ping-Pong switch (`0x0001_0101`)
         self.bus.write32(cyc_reg, cycles.max(1))?;
         self.bus.write32(cbac, reg::TDBA_CBAC_SWOVR_EN)?;
-        // Leave software override after the Ping-Pong switch; keeping swovr asserted
-        // blocks one-shot SN/ranging windows while the traffic map is active.
-        self.bus.write32(cbac, 1)?;
 
         // 6. Release BWmap write bus back to hardware DTX (`0x030aca = 0`)
         self.bus.write32(cpu_ctrl, 0)?;
