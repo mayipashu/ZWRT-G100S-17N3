@@ -451,6 +451,14 @@ pub trait PonMacHal: Send + Sync {
     fn poll_control(&self, pon: u8) -> Result<Option<(ControlMsg, RangingMeta)>>;
     fn open_discovery_window(&self, pon: u8, target_alloc: Option<u16>) -> Result<()>;
     fn program_bwmap(&self, pon: u8, grants: &[GrantEntry]) -> Result<()>;
+    /// Temporarily disable the hardware CBA engine while a discovery window is armed.
+    fn pause_cba(&self, _pon: u8) -> Result<()> {
+        Ok(())
+    }
+    /// Re-enable the CBA engine after a discovery window.
+    fn resume_cba(&self, _pon: u8) -> Result<()> {
+        Ok(())
+    }
     fn bind_alloc(&self, pon: u8, alloc_id: u16, onu_id: u16, enable: bool) -> Result<()>;
     fn bind_gem_ds(&self, pon: u8, gem_id: u16, onu_id: u16, aes_en: bool) -> Result<()>;
     /// Restore the all-zero GPON/XG(S)-PON downstream table entry. ONU 0 is
