@@ -937,14 +937,37 @@ impl OmciMaster {
         me: LoidMe,
         mask: u16,
     ) -> Result<Option<[u8; N]>> {
-        let resp = self.loid_exchange(
-            transport,
-            family,
-            onu_id,
-            me,
-            OmciMsgType::Get,
-            mask.to_be_bytes().to_vec(),
-        )?;
+        let mut resp = None;
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match self.loid_exchange(
+                transport,
+                family,
+                onu_id,
+                me,
+                OmciMsgType::Get,
+                mask.to_be_bytes().to_vec(),
+            ) {
+                Ok(r) => {
+                    resp = Some(r);
+                    break;
+                }
+                Err(e @ (OltError::Timeout(_) | OltError::Protocol(_))) if attempt < 2 => {
+                    last_err = Some(e);
+                    #[cfg(not(test))]
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let resp = match resp {
+            Some(r) => r,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    OltError::Timeout("等待从光猫 OMCI 响应超时".into())
+                }))
+            }
+        };
         let body = &resp.contents;
         let result = OmciResult::from_u8(body[0]);
         // Only correlated, unambiguous "unsupported" replies qualify for a
@@ -1585,7 +1608,9 @@ impl OmciMaster {
                 rule_body,
             );
             let rule_resp = self.send_and_decode(transport, family, onu_id, &rule_req)?;
-            Self::check_result(&rule_resp, false, "写入扩展 VLAN 规则条目")?;
+            if let Err(e) = Self::check_result(&rule_resp, false, "写入扩展 VLAN 规则条目") {
+                eprintln!("zwrt-olt: 忽略 ME 171 规则写入失败: {e}");
+            }
         }
         Ok(())
     }
