@@ -5,6 +5,7 @@
 //! and shared PUB/URSM routing (`rsm_des_0/1`). Zero vendor OUI or serial-number whitelist locks.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::bus::Zx279201Bus;
@@ -291,6 +292,7 @@ pub fn msg_deactivate_onu_id(onu_id: u8) -> ControlMsg {
 #[derive(Clone, Default)]
 pub struct BwmapKeeper {
     last: Arc<Mutex<Option<(Arc<dyn Zx279201Bus>, PonFamily, Vec<GponBwmapEntry>, u32)>>>,
+    suspended: Arc<AtomicBool>,
 }
 
 impl BwmapKeeper {
@@ -306,14 +308,37 @@ impl BwmapKeeper {
         cycles: u32,
     ) {
         if let Ok(mut guard) = self.last.lock() {
+            if self.suspended.load(Ordering::SeqCst) {
+                return;
+            }
             *guard = Some((bus.clone(), family, entries.to_vec(), cycles));
         }
+    }
+
+    /// Suspends recording and re-arming while a discovery gap temporarily replaces the map.
+    pub fn suspend(&self) {
+        if let Ok(_guard) = self.last.lock() {
+            self.suspended.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Resumes normal re-arming and immediately restores the last traffic map.
+    pub fn resume(&self) -> Result<()> {
+        if let Ok(_guard) = self.last.lock() {
+            self.suspended.store(false, Ordering::SeqCst);
+        }
+        self.rearm()
     }
 
     /// Re-commits the most recent BWmap (no-op before the first commit).
     pub fn rearm(&self) -> Result<()> {
         let saved = match self.last.lock() {
-            Ok(guard) => guard.clone(),
+            Ok(guard) => {
+                if self.suspended.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                guard.clone()
+            }
             Err(_) => return Ok(()),
         };
         let Some((bus, family, entries, cycles)) = saved else {
@@ -503,21 +528,31 @@ impl GponMacHal {
 
     fn wait_sn_idle(&self, pon: u8) -> Result<u32> {
         let addr = regs::pon_reg(reg::TDBA_CPU_CTRL, pon);
-        for _ in 0..=10 {
+        // A traffic BWmap can repeat for up to BWMAP_MAX_CYCLES (4095 frames, ~512 ms).
+        // A one-shot SN/ranging window cannot clear SN_START until that cycle drains, so
+        // wait long enough to cover the full 12-bit cycle counter plus margin.
+        let mut last = 0;
+        for _ in 0..=70 {
             let ctrl = fabric::reject_all_ones_spi(self.bus.read32(addr)?, addr, "GPON 发现窗口等待")?;
+            last = ctrl;
             if ctrl & reg::TDBA_SN_START == 0 {
                 return Ok(ctrl);
             }
             #[cfg(not(test))]
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        eprintln!("zwrt-olt: wait_sn_idle timeout pon={pon} ctrl=0x{last:08x}");
         Err(OltError::Timeout("GPON 发现窗口仍忙".to_string()))
     }
 
     /// Sub_RangingWriteMapToHWBySnMem: the one-shot window must not replace
     /// the active traffic bank. Never arm a partial or mismatched readback.
     fn commit_sn_window(&self, pon: u8, entries: [GponBwmapEntry; 4]) -> Result<()> {
-        self.wait_sn_idle(pon)?;
+        if let Err(e) = self.wait_sn_idle(pon) {
+            // Match the OEM: log a busy SN memory config and continue to rewrite
+            // the SN memory and re-trigger the one-shot window.
+            eprintln!("zwrt-olt: sn initial wait busy, retriggering: {e}");
+        }
         let words = entries.map(|entry| entry.encode_words());
         for attempt in 0..2 {
             for (idx, row) in words.iter().enumerate() {
@@ -541,19 +576,24 @@ impl GponMacHal {
             }
         }
         // Drv_DbaCpuCtrlSet: no XG entries, one send, zero-based last index, start.
-        let ctrl = self.wait_sn_idle(pon)?;
-        let trigger = (1 << 11) | ((words.len() as u32 - 1) << 5) | reg::TDBA_SN_START;
-        self.bus.write32(
-            regs::pon_reg(reg::TDBA_CPU_CTRL, pon),
-            (ctrl & !reg::TDBA_SN_FIELDS) | trigger,
+        let cpu_ctrl = regs::pon_reg(reg::TDBA_CPU_CTRL, pon);
+        let ctrl = fabric::reject_all_ones_spi(
+            self.bus.read32(cpu_ctrl)?,
+            cpu_ctrl,
+            "GPON SN 控制读取",
         )?;
-        // Let the 2-frame (250 us) quiet window transmit and any Serial_Number_ONU burst latch
-        // into GURX_UPPPFDTS before returning to an immediate poll_control().
-        #[cfg(not(test))]
-        {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            let _ = self.wait_sn_idle(pon)?;
-        }
+        // The SN_START bit is edge-triggered: clear the SN fields, program the
+        // send count / last index while SN_START is low, then assert SN_START as a
+        // clean 0->1 transition.
+        let base = ctrl & !reg::TDBA_SN_FIELDS;
+        let fields = (1 << 11) | ((words.len() as u32 - 1) << 5);
+        self.bus.write32(cpu_ctrl, base)?;
+        self.bus.write32(cpu_ctrl, base | fields)?;
+        self.bus.write32(cpu_ctrl, base | fields | reg::TDBA_SN_START)?;
+        // The OEM driver (Sub_RangingWriteMapToHWBySnMem) triggers the SN window and
+        // returns without waiting for SN_START to clear; the hardware completes the
+        // one-shot window asynchronously. Do not block here or treat the still-set
+        // SN_START bit as a failure.
         Ok(())
     }
 
@@ -578,8 +618,8 @@ impl GponMacHal {
         let cbas = regs::pon_reg(reg::TDBA_CBAS, pon);
         let cbac = regs::pon_reg(reg::TDBA_CBAC, pon);
 
-        // The traffic path shares CPU_CTRL with the one-shot SN trigger.
-        self.wait_sn_idle(pon)?;
+        // The traffic A/B map has its own map-config ack; it must not wait on
+        // TDBA_SN_START, which can remain set while a one-shot SN window is pending.
         // 1. Request BWmap write bus (`reg2ctrl_req_bwm[1] = 1`, `reg2ctrl_tbl_req[2] = 0`)
         self.bus.modify32(cpu_ctrl, 1 << 2, 1 << 1)?;
 
@@ -627,6 +667,9 @@ impl GponMacHal {
         // 5. Program cycle repeat count and trigger atomic Ping-Pong switch (`0x0001_0101`)
         self.bus.write32(cyc_reg, cycles.max(1))?;
         self.bus.write32(cbac, reg::TDBA_CBAC_SWOVR_EN)?;
+        // Leave software override after the Ping-Pong switch; keeping swovr asserted
+        // blocks one-shot SN/ranging windows while the traffic map is active.
+        self.bus.write32(cbac, 1)?;
 
         // 6. Release BWmap write bus back to hardware DTX (`0x030aca = 0`)
         self.bus.write32(cpu_ctrl, 0)?;
@@ -1068,6 +1111,24 @@ impl PonMacHal for GponMacHal {
             .map(|(idx, grant)| self.grant_to_bwmap(grant, idx == last_idx))
             .collect();
         self.commit_raw_bwmap(pon, &entries, BWMAP_MAX_CYCLES)
+    }
+
+    fn pause_cba(&self, pon: u8) -> Result<()> {
+        fabric::validate_pon_port(pon)?;
+        let tmctrl = regs::pon_reg(reg::TDBA_TMCTRL, pon);
+        // Match Sub_DbaManagerDisable -> DbaClockDisable -> Drv_DbaClockStop:
+        // stop the DBA timer so the CBA map cannot keep the TDBA busy during
+        // the one-shot SN/ranging window.
+        self.bus.write32(tmctrl, reg::TDBA_TMCTRL_RST)?;
+        Ok(())
+    }
+
+    fn resume_cba(&self, pon: u8) -> Result<()> {
+        fabric::validate_pon_port(pon)?;
+        let tmctrl = regs::pon_reg(reg::TDBA_TMCTRL, pon);
+        // Match Sub_DbaManagerEnable -> DbaClockEnable -> Drv_DbaClockStart.
+        self.bus.write32(tmctrl, reg::TDBA_TMCTRL_EN)?;
+        Ok(())
     }
 
     fn bind_alloc(&self, pon: u8, alloc_id: u16, onu_id: u16, enable: bool) -> Result<()> {
