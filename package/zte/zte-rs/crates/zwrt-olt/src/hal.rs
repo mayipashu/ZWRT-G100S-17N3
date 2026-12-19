@@ -463,6 +463,14 @@ pub trait PonMacHal: Send + Sync {
     fn clear_sn_start(&self, _pon: u8) -> Result<()> {
         Ok(())
     }
+    /// Wait until the one-shot SN/ranging window completes (`SN_START` clears).
+    fn wait_sn_window_done(&self, _pon: u8) -> Result<()> {
+        Ok(())
+    }
+    /// OEM LLSW1(link, 1, 2, 1, 0) short-SN switch-table window setup.
+    fn llsw_short_sn_window(&self, _pon: u8) -> Result<()> {
+        Ok(())
+    }
     fn bind_alloc(&self, pon: u8, alloc_id: u16, onu_id: u16, enable: bool) -> Result<()>;
     fn bind_gem_ds(&self, pon: u8, gem_id: u16, onu_id: u16, aes_en: bool) -> Result<()>;
     /// Restore the all-zero GPON/XG(S)-PON downstream table entry. ONU 0 is
