@@ -1140,6 +1140,109 @@ impl PonMacHal for GponMacHal {
         Ok(())
     }
 
+    /// OEM `LLSW1(link, p1=1, p2=2, flag=1, 0)` for GPON `Sub_Sn_Acquisition`:
+    /// arms the swtbl (short-SN switch table) RAMs and the short-SN timing
+    /// registers so a discovery window can be inserted while ONUs are online.
+    fn llsw_short_sn_window(&self, pon: u8) -> Result<()> {
+        fabric::validate_pon_port(pon)?;
+        let ctrl = regs::pon_reg(reg::TDBA_CTRL, pon);
+        let chs = regs::pon_reg(reg::TDBA_TDBA_CHS, pon);
+        let ld = regs::pon_reg(reg::TDBA_LD_CTRL, pon);
+        let swc = regs::pon_reg(reg::TDBA_SW_ACCESS_CFG, pon);
+
+        // set_tdba_ctrl(link, 0, 1): shortsn_start=0, swtbl_req=1
+        self.bus.write32(ctrl, 1 << 2)?;
+        // SwtblOptWait: wait for swtbl_ack[1] in tdba_chs
+        let mut acked = false;
+        for _ in 0..2000 {
+            let v = fabric::reject_all_ones_spi(self.bus.read32(chs)?, chs, "swtbl ack")?;
+            if (v & 0x2) != 0 {
+                acked = true;
+                break;
+            }
+            #[cfg(not(test))]
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if !acked {
+            eprintln!(
+                "zwrt-olt: swtbl ack timeout chs={:#x}",
+                self.bus.read32(chs)?
+            );
+        }
+
+        // write_tdmdba_swtbl_cfg_ram: 2 entries x 2 words
+        // (fields subfr_num@49, eof@42, sw_accessnum@41, stoptime@31, starttime@15)
+        self.bus.pon_indir_write(
+            IndirBase::GponTdba,
+            pon,
+            reg::SUB_TDBA_SWTBL_CFG,
+            0,
+            &[0x0, 0x0000_1e78],
+        )?;
+        self.bus.pon_indir_write(
+            IndirBase::GponTdba,
+            pon,
+            reg::SUB_TDBA_SWTBL_CFG,
+            1,
+            &[0x9efb_8000, 0x0002_27f7],
+        )?;
+        // write_tdmdba_swtbl_access_ram: 2 entries x 3 words
+        // (fields sw_access0@31, sw_access1@63, end_of_subframe@64,
+        //  start_of_subframe@65, subfr_num1@71)
+        self.bus.pon_indir_write(
+            IndirBase::GponTdba,
+            pon,
+            reg::SUB_TDBA_SWTBL_ACCESS,
+            0,
+            &[0x0, 0x0, 0x6008_0001],
+        )?;
+        self.bus.pon_indir_write(
+            IndirBase::GponTdba,
+            pon,
+            reg::SUB_TDBA_SWTBL_ACCESS,
+            1,
+            &[0x8000_0000, 0x1efb_9efb, 0x7008_0081],
+        )?;
+        // set_sw_access_num_per_frame_cfg(link, 7, 2):
+        // shortsn_sw_access_num=7@19, frame_sw_access_num=2@9
+        self.bus.write32(swc, 0x0038_0400)?;
+        // set_dbg_su_cfg3(link, 1, 0x970b): sn_insert=1, tcont_sleft1=0x970b
+        self.update_fields(
+            pon,
+            reg::TDBA_SU_CFG3,
+            (1 << 20) | 0x000f_ffff,
+            (1 << 20) | 0x970b,
+        )?;
+        // set_tdba_ld_ctrl(link, 2, 1, 1):
+        // subframe_num=2@26, shortsn_suframe_cnt=1@19, ld_mode=1@0
+        self.bus.write32(ld, 0x0808_0001)?;
+        // set_tdba_ctrl(link, 0, 0)
+        self.bus.write32(ctrl, 0)?;
+        Ok(())
+    }
+
+    fn wait_sn_window_done(&self, pon: u8) -> Result<()> {
+        fabric::validate_pon_port(pon)?;
+        let cpu_ctrl = regs::pon_reg(reg::TDBA_CPU_CTRL, pon);
+        // The previous traffic map may still have up to 4095 cycles (~512 ms)
+        // to finish before the map switch takes effect, then the one-shot SN
+        // window needs a few more cycles.
+        for _ in 0..=600 {
+            let ctrl = fabric::reject_all_ones_spi(
+                self.bus.read32(cpu_ctrl)?,
+                cpu_ctrl,
+                "GPON SN 窗口完成等待",
+            )?;
+            if ctrl & reg::TDBA_SN_START == 0 {
+                return Ok(());
+            }
+            #[cfg(not(test))]
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        eprintln!("zwrt-olt: sn window did not complete before traffic map restore");
+        Ok(())
+    }
+
     fn bind_alloc(&self, pon: u8, alloc_id: u16, onu_id: u16, enable: bool) -> Result<()> {
         fabric::validate_pon_port(pon)?;
         if alloc_id > GPON_MAX_TCONT_IDX {
