@@ -581,7 +581,10 @@ pub mod gpon {
     pub const TDBA_PLO_BYTE1_G: u32 = 0x030ad4;
     pub const TDBA_PLO_BYTE1_G2: u32 = 0x030adc;
     pub const TDBA_CHS: u32 = 0x030b00; // sn_end[2], tbl_ack[1], ch_sel[0]
-    pub const TDBA_CTRL: u32 = 0x030b23; // shortsn_start[4]
+    pub const TDBA_CTRL: u32 = 0x030b23; // shortsn_start[4], swtbl_req[2]
+    pub const TDBA_TDBA_CHS: u32 = 0x030b24; // shortsn_end[2], swtbl_ack[1]
+    pub const TDBA_LD_CTRL: u32 = 0x030b25; // subframe_num[32:26], shortsn_suframe_cnt[26:19], ld_mode[0]
+    pub const TDBA_SW_ACCESS_CFG: u32 = 0x030b26; // shortsn_sw_access_num[28:19], frame_sw_access_num[18:9]
 
     // TDBA indirect sub-table IDs
     pub const SUB_TDBA_MAPA: u8 = 0; // REG 2547, wcnt=2, n=1280
@@ -589,6 +592,10 @@ pub mod gpon {
     pub const SUB_TDBA_TCONT_CFG: u8 = 2; // REG 2551, wcnt=7, n=3840
     pub const SUB_TDBA_SN_MEM: u8 = 3; // REG 2552, wcnt=2, n=65
     pub const SUB_TDBA_TCONT_DYN: u8 = 4; // REG 2554, wcnt=1, n=3840
+    /// OEM FPP `swtbl_cfg_ram` (REG 2560, mem id 0x26): short-SN switch table config.
+    pub const SUB_TDBA_SWTBL_CFG: u8 = 0x26;
+    /// OEM FPP `swtbl_access_ram` (REG 2561, mem id 0x37): short-SN switch table access.
+    pub const SUB_TDBA_SWTBL_ACCESS: u8 = 0x37;
 }
 
 /// XG-PON / XGS-PON (`XGURX`, `XGDTX`, `ODBA`) registers & sub-table IDs.
