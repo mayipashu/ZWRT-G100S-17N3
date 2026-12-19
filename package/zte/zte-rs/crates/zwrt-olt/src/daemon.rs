@@ -42,9 +42,11 @@ use crate::ux3326::{Ux3326DiagSnapshot, Ux3326Transceiver};
 /// Live-verified 150 ms fast ranging poll interval while ONUs are in O2-O4 discovery/ranging.
 pub const FAST_RANGING_POLL_MS: u64 = 150;
 /// Bound retries when an assigned ONU never replies to a ranging grant.
-const RANGING_TIMEOUT_SECS: u64 = 10;
+const RANGING_TIMEOUT_SECS: u64 = 15;
 /// Active ONUs that stay silent beyond this are treated as lost (3x optical poll interval).
 const ACTIVE_SILENCE_TIMEOUT_SECS: u64 = 90;
+/// Hold the first activation briefly so slower O2/O3 ONUs can answer the broadcast SN window.
+const DISCOVERY_HOLD_SECS: u64 = 3;
 /// Steady-state polling interval when ONUs are online or recently active.
 pub const STEADY_POLL_MS: u64 = 2_000;
 /// Medium idle backoff polling interval when no slave ONU responds.
@@ -579,6 +581,7 @@ pub struct OltEngine {
     last_optical_poll_secs: u64,
     optical_poll_interval_secs: u64,
     poll_tick: u64,
+    discovery_hold_until: u64,
 }
 
 impl OltEngine {
@@ -613,6 +616,7 @@ impl OltEngine {
             last_optical_poll_secs: 0,
             optical_poll_interval_secs: 30,
             poll_tick: 0,
+            discovery_hold_until: 0,
         }
     }
 
@@ -1063,22 +1067,72 @@ impl OltEngine {
         };
 
         if self.laser_enabled {
+            if self.discovery_hold_until > 0 && self.now_secs >= self.discovery_hold_until {
+                let pending: Vec<(u16, u32, u32)> = self
+                    .onus
+                    .values()
+                    .filter(|o| o.state == OnuState::Ranging && o.rtt_bits != 0)
+                    .map(|o| (o.onu_id, o.rtt_bits, o.eqd))
+                    .collect();
+                for &(onu_id, _rtt_bits, eqd) in &pending {
+                    if let Err(e) = self.send_gpon_activation_ploam(onu_id, eqd) {
+                        eprintln!("zwrt-olt: pending activation PLOAM ONU {} failed: {e}", onu_id);
+                    }
+                }
+                for (onu_id, rtt_bits, eqd) in pending {
+                    if let Err(e) = self.enable_onu_tables_and_provision_omci(
+                        onu_id,
+                        rtt_bits,
+                        eqd,
+                        &mut summary,
+                    ) {
+                        eprintln!("zwrt-olt: pending activation enable ONU {} failed: {e}", onu_id);
+                    }
+                }
+                self.discovery_hold_until = 0;
+            }
             let ranging_ids: Vec<u16> = self
                 .onus
                 .values()
-                .filter(|o| matches!(o.state, OnuState::Ranging))
+                .filter(|o| matches!(o.state, OnuState::Ranging) && o.rtt_bits == 0)
                 .map(|o| o.onu_id)
                 .collect();
 
-            if !ranging_ids.is_empty() {
-                for onu_id in ranging_ids {
-                    // This call programs the MAC; a hardware timeout here is not ONU silence.
+            let pending_activation = self
+                .onus
+                .values()
+                .any(|o| o.state == OnuState::Ranging && o.rtt_bits != 0);
+            if pending_activation {
+                // Ranging is complete for the discovered ONUs; wait for the hold and
+                // pending activation without re-triggering the SN window (which would
+                // re-set SN_START and block the activation PLOAM/OMCI path).
+            } else if !ranging_ids.is_empty() {
+                // While at least one ONU is ranging and no ONU carries data yet,
+                // alternate the broadcast SN window with directed ranging windows.
+                // Otherwise the first ONU that enters Ranging takes the branch and
+                // the broadcast SN window stops, so slower O2/O3 ONUs are never found.
+                let broadcast_due = self.online_onu_count() == 0 && self.poll_tick % 2 == 0;
+                if broadcast_due {
+                    if self.poll_tick % 20 == 0 {
+                        self.send_broadcast_overhead()?;
+                    }
+                    if let Err(e) = self.open_discovery_window_safe(None) {
+                        eprintln!("zwrt-olt: 发现窗口打开失败: {e}");
+                    } else {
+                        let follow = self.tick(now_secs)?;
+                        merge_tick_summary(&mut summary, follow);
+                    }
+                } else {
+                    // Rotate one directed ranging window per tick so multiple Ranging
+                    // ONUs share the SN window without retrigger storms.
+                    let idx = (self.poll_tick as usize) % ranging_ids.len();
+                    let onu_id = ranging_ids[idx];
                     if let Err(e) = self.open_discovery_window_safe(Some(onu_id)) {
                         eprintln!("zwrt-olt: 测距窗口打开失败: {e}");
-                        continue;
+                    } else {
+                        let follow = self.tick(now_secs)?;
+                        merge_tick_summary(&mut summary, follow);
                     }
-                    let follow = self.tick(now_secs)?;
-                    merge_tick_summary(&mut summary, follow);
                 }
             } else if self.online_onu_count() == 0 {
                 // Broadcast Upstream_Overhead + Extended_Burst_Length every 3 steady ticks (~6 s)
@@ -1316,9 +1370,9 @@ impl OltEngine {
     /// clears `SN_START`. Pause the traffic map for a short gap, open the window, then
     /// restore the normal upstream grants.
     fn open_discovery_window_safe(&mut self, target_alloc: Option<u16>) -> Result<()> {
-        // The OEM driver writes the SN memory and triggers the one-shot window while
-        // the traffic A/B map stays active; it does not replace the traffic map or
-        // wait for SN_START. Keep the same behavior here.
+        // Keep the traffic A/B map active and trigger the one-shot SN/ranging window
+        // directly, matching the OEM Sub_RangingWriteMapToHWBySnMem behavior. The
+        // active ONU silence timeout handles stale sessions separately.
         self.hal.open_discovery_window(self.pon_port, target_alloc)
     }
 
@@ -1955,6 +2009,9 @@ impl OltEngine {
                     return Ok(());
                 }
                 if !is_ranging_resp {
+                    if self.online_onu_count() == 0 && self.discovery_hold_until == 0 {
+                        self.discovery_hold_until = self.now_secs + DISCOVERY_HOLD_SECS;
+                    }
                     let assigned = self.register_or_reuse_onu(sn, None)?;
                     summary.newly_discovered.push(assigned);
 
@@ -1967,6 +2024,7 @@ impl OltEngine {
                         msg_id: ploam::DS_ASSIGN_ONU_ID,
                         data: assign_data,
                     };
+                    self.hal.clear_sn_start(self.pon_port)?;
                     self.hal.send_control(self.pon_port, &assign, 3)?;
 
                     // 开放定向测距窗口
@@ -2007,6 +2065,45 @@ impl OltEngine {
         eqd: u32,
         summary: &mut TickSummary,
     ) -> Result<()> {
+        if self.now_secs < self.discovery_hold_until {
+            if let Some(rec) = self.onus.get_mut(&onu_id) {
+                rec.rtt_bits = rtt_bits;
+                rec.eqd = eqd;
+                rec.last_seen_secs = self.now_secs;
+            }
+            return Ok(());
+        }
+        self.send_gpon_activation_ploam(onu_id, eqd)?;
+        self.enable_onu_tables_and_provision_omci(onu_id, rtt_bits, eqd, summary)
+    }
+
+    /// Send the directed GPON activation PLOAM sequence without touching the
+    /// traffic tables. The multi-ONU pending path sends this for every ONU first,
+    /// so one ONU's traffic CBA map cannot block the others' activation downlink.
+    fn send_gpon_activation_ploam(&mut self, onu_id: u16, eqd: u32) -> Result<()> {
+        // The SN window may have left SN_START asserted; clear it so the activation
+        // PLOAM/OMCI path is not blocked.
+        self.hal.clear_sn_start(self.pon_port)?;
+        let serial = self
+            .onus
+            .get(&onu_id)
+            .map(|o| o.serial.0)
+            .ok_or_else(|| OltError::Protocol(format!("未知 GPON ONU {}", onu_id)))?;
+        // Re-send Assign_ONU-ID before the directed activation messages: an ONU that
+        // missed the first Assign (blocked by the SN window) is still at O3 and would
+        // otherwise ignore the directed Ranging_Time / Configure_Port / Assign_Alloc.
+        let mut assign_data = [0u8; 10];
+        assign_data[0] = onu_id as u8;
+        assign_data[1..9].copy_from_slice(&serial);
+        self.hal.send_control(
+            self.pon_port,
+            &ControlMsg::GponPloam {
+                onu_id: ploam::GPON_ONU_BROADCAST,
+                msg_id: ploam::DS_ASSIGN_ONU_ID,
+                data: assign_data,
+            },
+            3,
+        )?;
         let plan = self
             .onus
             .get(&onu_id)
@@ -2057,7 +2154,7 @@ impl OltEngine {
             3,
         )?;
 
-        self.enable_onu_tables_and_provision_omci(onu_id, rtt_bits, eqd, summary)
+        Ok(())
     }
 
     fn handle_xgpon_ploam(
@@ -2084,6 +2181,9 @@ impl OltEngine {
                     return Ok(());
                 }
                 if !is_ranging_resp {
+                    if self.online_onu_count() == 0 && self.discovery_hold_until == 0 {
+                        self.discovery_hold_until = self.now_secs + DISCOVERY_HOLD_SECS;
+                    }
                     let assigned = self.register_or_reuse_onu(sn, None)?;
                     summary.newly_discovered.push(assigned);
 
@@ -2097,6 +2197,7 @@ impl OltEngine {
                         body: assign_body,
                         mic: [0u8; 8],
                     };
+                    self.hal.clear_sn_start(self.pon_port)?;
                     self.hal.send_control(self.pon_port, &assign, 3)?;
 
                     if let Some(rec) = self.onus.get_mut(&assigned) {
