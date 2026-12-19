@@ -555,6 +555,10 @@ pub mod gpon {
     pub const TDBA_CYCMAPB_XG: u32 = 0x030a43;
     pub const TDBA_CBAC: u32 = 0x030a44; // cbardy_g[16], cbardy_xg[15], swovr[8], cbae[0]
     pub const TDBA_CBAC_SWOVR_EN: u32 = 0x0001_0101;
+    /// Clear cbae without asserting swovr (swovr=1 would toggle the active Ping-Pong map).
+    pub const TDBA_CBAC_CBA_DISABLE: u32 = 0x0001_0000;
+    /// Set cbae without asserting swovr, preserving the current active map.
+    pub const TDBA_CBAC_CBA_ENABLE: u32 = 0x0001_0001;
     pub const TDBA_TMCTRL: u32 = 0x030a45; // timer_cnt[31:17], tmrsel[1], tmren[0]
     pub const TDBA_TMCTRL_RST: u32 = 0;
     pub const TDBA_TMCTRL_EN: u32 = 1;
