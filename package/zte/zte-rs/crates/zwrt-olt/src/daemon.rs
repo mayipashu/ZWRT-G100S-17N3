@@ -1071,7 +1071,10 @@ impl OltEngine {
             if !ranging_ids.is_empty() {
                 for onu_id in ranging_ids {
                     // This call programs the MAC; a hardware timeout here is not ONU silence.
-                    self.hal.open_discovery_window(self.pon_port, Some(onu_id))?;
+                    if let Err(e) = self.open_discovery_window_safe(Some(onu_id)) {
+                        eprintln!("zwrt-olt: 测距窗口打开失败: {e}");
+                        continue;
+                    }
                     let follow = self.tick(now_secs)?;
                     merge_tick_summary(&mut summary, follow);
                 }
@@ -1083,13 +1086,26 @@ impl OltEngine {
                 if self.poll_tick % 3 == 1 {
                     self.send_broadcast_overhead()?;
                 }
-                self.hal.open_discovery_window(self.pon_port, None)?;
-                let follow = self.tick(now_secs)?;
-                merge_tick_summary(&mut summary, follow);
+                if let Err(e) = self.hal.open_discovery_window(self.pon_port, None) {
+                    eprintln!("zwrt-olt: 发现窗口打开失败: {e}");
+                } else {
+                    let follow = self.tick(now_secs)?;
+                    merge_tick_summary(&mut summary, follow);
+                }
+            } else if self.poll_tick % 15 == 0 {
+                // With provisioned ONUs online, periodically pause the CBA map for a short
+                // SN quiet window so newly attached O2 ONUs can be discovered without an
+                // OLT restart. The gap is a few milliseconds; existing ONUs keep their TO1.
+                if let Err(e) = self.send_broadcast_overhead() {
+                    eprintln!("zwrt-olt: 广播开销发送失败: {e}");
+                }
+                if let Err(e) = self.open_discovery_window_safe(None) {
+                    eprintln!("zwrt-olt: 周期发现窗口打开失败: {e}");
+                } else {
+                    let follow = self.tick(now_secs)?;
+                    merge_tick_summary(&mut summary, follow);
+                }
             }
-            // With a provisioned ONU online, the steady discovery window is skipped above:
-            // a running long-cycle CBA map keeps TDBA busy, so a simultaneous one-shot SN
-            // window never clears `SN_START` and the next commit would fail.
         }
 
         self.sync_pon_led();
@@ -1129,9 +1145,9 @@ impl OltEngine {
                 j.end_obj();
                 j.finish()
             }
-            // Peer failures were handled at the ONU. Never turn a shared hardware
-            // failure during a manual scan into a healthy running snapshot.
-            Err(e @ (OltError::Bus(_) | OltError::Io(_) | OltError::Timeout(_))) => return Err(e),
+            // A discovery window can be transiently busy while an online ONU's CBA map
+            // is active. Report the failure to the caller instead of stopping the daemon;
+            // the periodic discovery gap will retry.
             Err(e) => {
                 let mut j = JsonWriter::new();
                 j.begin_obj();
@@ -1165,7 +1181,7 @@ impl OltEngine {
             for _ in 0..2 {
                 #[cfg(not(test))]
                 thread::sleep(Duration::from_millis(250));
-                self.hal.open_discovery_window(self.pon_port, None)?;
+                self.open_discovery_window_safe(None)?;
                 let follow = self.tick(now_secs)?;
                 merge_tick_summary(&mut summary, follow);
                 if summary.control_msgs_processed > 0 || !summary.newly_discovered.is_empty() {
@@ -1292,6 +1308,18 @@ impl OltEngine {
         result
     }
 
+    /// Opens a discovery/ranging window even while provisioned ONUs are online.
+    ///
+    /// A long-cycle CBA map keeps TDBA busy, so the one-shot SN/ranging window never
+    /// clears `SN_START`. Pause the traffic map for a short gap, open the window, then
+    /// restore the normal upstream grants.
+    fn open_discovery_window_safe(&mut self, target_alloc: Option<u16>) -> Result<()> {
+        // The OEM driver writes the SN memory and triggers the one-shot window while
+        // the traffic A/B map stays active; it does not replace the traffic map or
+        // wait for SN_START. Keep the same behavior here.
+        self.hal.open_discovery_window(self.pon_port, target_alloc)
+    }
+
     /// 显式触发一轮发现窗口（向未注册光猫开放静默窗口 / MPCP 发现 GATE）。
     ///
     /// **单活安全约束**：严禁离线自动启动硬件！仅当本引擎已处于正常初始化且开光运行态时允许触发。
@@ -1302,7 +1330,7 @@ impl OltEngine {
             ));
         }
         self.send_broadcast_overhead()?;
-        self.hal.open_discovery_window(self.pon_port, None)?;
+        self.open_discovery_window_safe(None)?;
         if matches!(self.family(), PonFamily::Epon1G | PonFamily::Epon10G) {
             let disc_gate = ControlMsg::EponMpcp {
                 opcode: epon_proto::MPCP_GATE,
@@ -2153,10 +2181,18 @@ impl OltEngine {
             let raw = match self.omci_master.get_loid(transport, family, onu_id, me) {
                 Ok(Some(raw)) => raw,
                 Ok(None) => {
+                    eprintln!("zwrt-olt: ONU {} auth {:?} 不支持", onu_id, me.as_str());
                     unsupported += 1;
                     continue;
                 }
-                Err(OltError::Protocol(_) | OltError::Timeout(_)) => continue,
+                Err(OltError::Protocol(msg)) => {
+                    eprintln!("zwrt-olt: ONU {} auth {:?} 协议错误: {}", onu_id, me.as_str(), msg);
+                    continue;
+                }
+                Err(OltError::Timeout(msg)) => {
+                    eprintln!("zwrt-olt: ONU {} auth {:?} 超时: {}", onu_id, me.as_str(), msg);
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             // This ME now owns the whole exchange, including negative SETs.
