@@ -408,6 +408,14 @@ start_service() {
 
 	# 3. Verify /dev/peripheral, downstream PON SerDes PLL lock, and mini-olt / fttr0 netdevs.
 	if ! olt_peripheral_ready; then
+		peripheral_wait=0
+		while [ "$peripheral_wait" -lt 30 ]; do
+			sleep 1
+			olt_peripheral_ready && break
+			peripheral_wait=$((peripheral_wait + 1))
+		done
+	fi
+	if ! olt_peripheral_ready; then
 		rollback_olt_provisioning "$spi_dir" "激活后未检测到控制设备 $ZWRT_OLT_PERIPHERAL_DEV"
 		return 1
 	fi
@@ -416,6 +424,15 @@ start_service() {
 		return 1
 	fi
 	if [ -r "$spi_dir/miniolt_serdes" ]; then
+		pll_wait=0
+		while [ "$pll_wait" -lt 30 ]; do
+			serdes_state="$(cat "$spi_dir/miniolt_serdes" 2>/dev/null | tr '\n' ' ')"
+			case "$serdes_state" in
+			*enabled=1*pll_locked=1*) break ;;
+			esac
+			sleep 1
+			pll_wait=$((pll_wait + 1))
+		done
 		serdes_state="$(cat "$spi_dir/miniolt_serdes" 2>/dev/null | tr '\n' ' ')"
 		case "$serdes_state" in
 		*enabled=1*pll_locked=1*) ;;
