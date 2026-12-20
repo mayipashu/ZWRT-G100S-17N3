@@ -792,10 +792,13 @@ impl AgentServer {
         if let Some(old) = self.conns.remove(&fd) {
             if old.is_sse() {
                 self.sse_count = self.sse_count.saturating_sub(1);
+                // Disarm the SSE timer before publishing sse_clients == 0, so an
+                // observer that sees the last client gone also sees the timer
+                // disarmed (no race between the two metrics).
+                self.sync_sse_timer();
                 self.metrics
                     .sse_clients
                     .store(self.sse_count, Ordering::Relaxed);
-                self.sync_sse_timer();
             } else if old.is_unix() {
                 self.unix_count = self.unix_count.saturating_sub(1);
             }
