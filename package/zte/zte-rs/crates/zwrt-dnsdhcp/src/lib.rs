@@ -313,8 +313,24 @@ pub fn run_self_test() -> io::Result<SelfTestReport> {
         details.push("DHCPINFORM did not return ACK".to_string());
     }
 
-    // Verify atomic leases.json contains both static `nas` and dynamic `laptop`
-    let leases_text = fs::read_to_string(&leases_path).unwrap_or_default();
+    // Verify atomic leases.json contains both static `nas` and dynamic `laptop`.
+    // The server exports dirty leases at the end of its epoll step, so the reply
+    // can arrive before the export; poll briefly instead of racing it.
+    let mut leases_text = String::new();
+    let lease_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        leases_text = fs::read_to_string(&leases_path).unwrap_or_default();
+        if leases_text.contains("\"hostname\":\"laptop\"")
+            && leases_text.contains("\"hostname\":\"nas\"")
+            && leases_text.contains(&ack_ip.to_string())
+        {
+            break;
+        }
+        if std::time::Instant::now() >= lease_deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
     let dhcp_leases_file_ok = leases_text.contains("\"hostname\":\"laptop\"")
         && leases_text.contains("\"hostname\":\"nas\"")
         && leases_text.contains(&ack_ip.to_string());
