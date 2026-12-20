@@ -1,0 +1,22 @@
+#!/bin/sh
+# Include the FTTR downlink netdev in fw4's hardware flowtable.
+#
+# fw4 builds the flowtable device list from the zone devices. fttr0 is
+# enslaved to br-lan by the OLT init script (ip link set master), not by
+# netifd, so netifd's bridge status does not list it and fw4 never puts it
+# into the flowtable. Add fttr0 to the lan zone device list once, keeping
+# any explicit user configuration.
+[ -x /sbin/uci ] || exit 0
+
+zones=$(uci -q show firewall 2>/dev/null | sed -n "s/^firewall\.\(@zone\[[0-9]*\]\)\.name='lan'$/\1/p")
+for z in $zones; do
+	case " $(uci -q get firewall.$z.device) " in
+	*" fttr0 "*) ;;
+	*)
+		uci -q add_list firewall.$z.device='fttr0' || continue
+		uci -q commit firewall || continue
+		;;
+	esac
+done
+
+exit 0
